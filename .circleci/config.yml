@@ -1,0 +1,103 @@
+version: 2.1
+
+executors:
+  node:
+    docker:
+      - image: cimg/node:22.0
+    working_directory: ~/project
+
+commands:
+  install-deps:
+    steps:
+      - run:
+          name: Install dependencies
+          command: npm ci
+
+jobs:
+  lint:
+    executor: node
+    steps:
+      - checkout
+      - install-deps
+      - run:
+          name: Run ESLint
+          command: npm run lint
+
+  typecheck:
+    executor: node
+    steps:
+      - checkout
+      - install-deps
+      - run:
+          name: Run TypeScript typecheck
+          command: npm run type-check
+
+  test-unit:
+    executor: node
+    steps:
+      - checkout
+      - install-deps
+      - run:
+          name: Run unit tests
+          command: npm run test:unit
+
+  test-contracts:
+    executor: node
+    steps:
+      - checkout
+      - install-deps
+      - run:
+          name: Run contract tests
+          command: npm run build && ./node_modules/.bin/jest --testPathPattern="contract"
+
+  test-protocol-security:
+    executor: node
+    steps:
+      - checkout
+      - install-deps
+      - run:
+          name: Run protocol security tests
+          command: npm run build && ./node_modules/.bin/jest --testPathPattern="protocol"
+
+  test-slo-gates:
+    executor: node
+    steps:
+      - checkout
+      - install-deps
+      - run:
+          name: Check SLO gates and model sources
+          command: npm run build && npm run models:check
+
+  build:
+    executor: node
+    steps:
+      - checkout
+      - install-deps
+      - run:
+          name: Build project
+          command: npm run build
+
+  sovereign-verify:
+    executor: node
+    steps:
+      - checkout
+      - install-deps
+      - run:
+          name: Build and verify artifacts
+          command: npm run build && npm run sharing:check && npm run models:check
+
+workflows:
+  test-and-build:
+    jobs:
+      - lint
+      - typecheck
+      - test-unit
+      - test-contracts
+      - test-protocol-security
+      - test-slo-gates
+      - build
+
+  sovereign-verification:
+    jobs:
+      - sovereign-verify
+      - build
