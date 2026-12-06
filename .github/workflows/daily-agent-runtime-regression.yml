@@ -118,7 +118,7 @@ jobs:
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.25.0'
           cache-dependency-path: guest/microvm-supervisor/go.mod
@@ -557,6 +557,8 @@ jobs:
         run: |
           sudo install -d -m 0711 -o root -g root /var/lib/awf-enclave-smoke-export
           sudo install -m 0600 -o root -g root scripts/ci/collect-enclave-smoke-debug.cjs /var/lib/awf-enclave-smoke-export/collector.cjs
+          sudo install -d -m 0700 -o root -g root /var/lib/awf-enclave-smoke-export/collect-enclave-smoke-debug
+          sudo install -m 0600 -o root -g root scripts/ci/collect-enclave-smoke-debug/*.cjs /var/lib/awf-enclave-smoke-export/collect-enclave-smoke-debug/
           sudo install -m 0600 -o root -g root dist/cloud-hypervisor/host-preflight-schema.js /var/lib/awf-enclave-smoke-export/host-preflight-schema.cjs
           sudo node /var/lib/awf-enclave-smoke-export/collector.cjs prepare "$RUNTIME" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$(id -u)" "$(id -g)"
       - name: Run real coding agent inside enclave

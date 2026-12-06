@@ -1,5 +1,13 @@
 # Usage Guide
 
+Domain entries in `--allow-domains` and `--allow-domains-file` accept bare domains
+or wildcard patterns, optionally prefixed with `http://` or `https://`
+(case-insensitive). A single trailing `/` is accepted. Ports, URL paths, queries,
+user information, and other schemes are rejected rather than silently stripped.
+Use a bare domain without a port, or `--allow-urls` with `--ssl-bump` for URL
+path filtering. For host-service ports, use `--allow-host-ports` with
+`--enable-host-access`; domain entries do not configure ports.
+
 ## Command-Line Options
 
 ```
@@ -192,7 +200,7 @@ Commands:
 same absolute path as on the host (typically `$GITHUB_WORKSPACE`).
 
 AWF makes sure that directory is actually reachable inside the sandbox: if it is
-not already covered by the workspace mount, `/tmp`, a read-only system mount, a
+not already covered by the workspace mount, a read-only system mount, a
 mounted `$HOME` tool directory, or an explicit `--mount`, AWF bind-mounts it as
 well. This keeps the in-container path identical to the host path, so agents
 that were told where the repository lives can `cd` into it directly instead of

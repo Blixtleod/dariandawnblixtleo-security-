@@ -10,11 +10,15 @@
  */
 
 const metrics = require('./metrics');
+const { posix } = require('path');
 const { logRequest, sanitizeForLog } = require('./logging');
 const { writeBlockedRequestDiag } = require('./blocked-request-diagnostics');
 const { buildCommonGuardChecks } = require('./guards/common-guard-checks');
 const { evaluateModelEligibility, buildEligibilityError, getAliasEligibilityRejection } = require('./model-eligibility');
 const { getRequestModel } = require('./model-fallback-chain');
+const { getPricingEndpoint } = require('./proxy-utils');
+const { isInferenceRequest } = require('./upstream-log');
+const { getReasoningScope } = require('./model-reasoning');
 const {
   getMaxRunsBlockState,
   buildMaxRunsExceededError,
@@ -43,6 +47,8 @@ const {
 const {
   getModelPolicyBlockState,
   buildModelPolicyError,
+  ALLOWED_MODELS,
+  DISALLOWED_MODELS,
 } = require('./guards/model-policy-guard');
 
 // ── Optional OTEL tracing (graceful degradation when not bundled) ─────────────
@@ -70,24 +76,37 @@ try {
 // ── Guard enforcement ─────────────────────────────────────────────────────────
 
 /**
- * Attempt to extract the `model` field from a JSON request body.
- * Returns null for non-JSON bodies, bodies without a string `model` field,
- * or any parse failures.
+ * Identify JSON inference routes independently of client Content-Type.
+ * Keep legacy completions/embeddings here without changing max-runs accounting.
  *
- * @param {Buffer} body
- * @returns {string|null}
+ * @param {string} path
+ * @param {object} scope
+ * @returns {boolean}
  */
-function extractModelFromBody(body) {
-  if (!body || body.length === 0) return null;
+function isModelPolicyInferencePath(pathname, scope) {
+  return isInferenceRequest('POST', pathname, scope) ||
+    /\/(?:completions|embeddings|systemone)\/*$/.test(pathname) ||
+    /\/(?:images\/generations|audio\/speech)\/*$/.test(pathname) ||
+    /\/serving-endpoints\/[^/]+\/invocations\/*$/.test(pathname) ||
+    /^\/messages\/*$/.test(pathname) ||
+    (scope.provider === 'anthropic' && /\/messages\/*$/.test(pathname));
+}
+
+function getModelPolicyPath(path) {
   try {
-    const parsed = JSON.parse(body.toString('utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return typeof parsed.model === 'string' ? parsed.model : null;
-    }
-    return null;
+    const pathname = decodeURIComponent(new URL(path, 'http://localhost').pathname);
+    return posix.normalize(pathname.replace(/\\/g, '/'));
   } catch {
     return null;
   }
+}
+
+function getNativeInferenceModel(pathname) {
+  if (!pathname) return null;
+  if (/\/publishers\/anthropic\/models\/count-tokens:(?:rawPredict|streamRawPredict)\/*$/.test(pathname)) return null;
+  const match = pathname.match(/\/models\/(.*?):[^/]+\/*$/) ||
+    pathname.match(/\/model(?:\/(.*?))?\/(?:invoke|invoke-with-response-stream|converse|converse-stream)\/*$/);
+  return match ? { model: match[1] || '', location: 'path' } : null;
 }
 
 /**
@@ -171,16 +190,60 @@ function getCurrentGuardChecks(model, provider, pricingOptions) {
   }, model, provider);
 }
 
-function enforceGuards({ body, provider, req, res, requestId, startTime, span, inboundBytes }) {
+function enforceGuards({ body, provider, req, res, requestId, startTime, span, inboundBytes, upstreamPath, targetHost, targetScheme = 'https' }) {
   const checkModelMultiplier = req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH';
-  const model = checkModelMultiplier ? extractModelFromBody(body) : null;
+  const requestPath = upstreamPath || req.url;
+  const pathname = getModelPolicyPath(requestPath);
+  const incomingPathname = getModelPolicyPath(req.url);
+  const pathModel = getNativeInferenceModel(pathname);
+  const model = checkModelMultiplier
+    ? pathModel ? pathModel.model : getRequestModel(body)?.model || null
+    : null;
 
-  const pricingOptions = Object.hasOwn(req, 'awfCatalogue')
-    ? { catalogue: req.awfCatalogue, runtimeCatalog: req.awfRuntimePricing } : undefined;
+  const pricingOptions = {
+    ...(Object.hasOwn(req, 'awfCatalogue') ? { catalogue: req.awfCatalogue, runtimeCatalog: req.awfRuntimePricing } : {}),
+    ...(upstreamPath ? { endpoint: getPricingEndpoint(upstreamPath) } : {}),
+    ...(req.awfRequestContext?.purpose === 'routing_classification'
+      ? { purpose: req.awfRequestContext.purpose, upstreamPath } : {}),
+    ...(provider === 'copilot' && targetHost ? {
+      githubCopilotBackend: getReasoningScope(provider, targetHost, targetScheme).deployment === undefined,
+    } : {}),
+  };
   const guardChecks = getCurrentGuardChecks(model, provider, pricingOptions);
+  if (checkModelMultiplier && (ALLOWED_MODELS || DISALLOWED_MODELS || provider === 'copilot') &&
+      (!pathname || !incomingPathname || (!model?.trim() && (pathModel ||
+        [pathname, incomingPathname].some(path =>
+          isModelPolicyInferencePath(path, { provider, targetHost, targetScheme })))))) {
+    guardChecks.push({
+      block: { model: null, reason: 'model_unverifiable' },
+      isBlocked: () => true,
+      statusCode: 403,
+      eventName: 'model_policy_violation',
+      buildError: buildModelPolicyError,
+      buildLogFields: block => ({ model: block.model, reason: block.reason }),
+    });
+  }
 
+  const deferLocalFallbackGuard = Boolean(
+    req.awfLocalFallbackState &&
+    req.awfLocalFallbackState.provider === provider &&
+    req.awfLocalFallbackState.model === model,
+  );
   for (const guard of guardChecks) {
     if (!guard.isBlocked(guard.block)) continue;
+    if (
+      deferLocalFallbackGuard &&
+      guard.block?.reason !== 'model_unverifiable' &&
+      guard.block?.reason !== 'dynamic_model_unverifiable' &&
+      (
+        guard.eventName === 'retired_model' ||
+        guard.eventName === 'model_policy_violation' ||
+        guard.eventName === 'model_multiplier_cap_exceeded' ||
+        guard.eventName === 'pricing_resolution_error'
+      )
+    ) {
+      continue;
+    }
     sendGuardBlockedResponse(guard.block, {
       req,
       res,
@@ -199,7 +262,9 @@ function enforceGuards({ body, provider, req, res, requestId, startTime, span, i
   }
 
   const eligibilityModel = checkModelMultiplier
-    ? getRequestModel(null, req.url) || getRequestModel(body, req.url)
+    ? pathModel || (/\/publishers\/anthropic\/models\/count-tokens:(?:rawPredict|streamRawPredict)\/*$/.test(pathname || '')
+      ? getRequestModel(body)
+      : getRequestModel(null, req.url) || getRequestModel(body, req.url))
     : null;
   const aliasRejection = eligibilityModel?.location === 'body'
     ? getAliasEligibilityRejection(eligibilityModel.model, provider, req)

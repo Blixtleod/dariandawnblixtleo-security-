@@ -18,6 +18,34 @@ import (
 var publishedSchemas = map[string]string{
 	"routing-table.v1.schema.json": "c76de15239db5d6ee9bfc3fa4f4b797887efe04f40334e2ca9e8afe5377461cd",
 	"routing-table.v2.schema.json": "f9e8b9fc5927b88f11beb25c9b369b43f30e80f1602a1c0cd9bc0cfca9b1b142",
+	"routing-table.v3.schema.json": "22e3b3afa2cec358c7cab2a294fe8f68f2f4141a8e783ccec6d6be2cbc6e98ca",
+}
+
+func TestDecisionSchemaMatchesRuntime(t *testing.T) {
+	var schema struct {
+		Defs map[string]struct {
+			Pattern string `json:"pattern"`
+		} `json:"$defs"`
+	}
+	data, err := os.ReadFile(filepath.Join("schemas", "routing-table.v3.schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+	pattern := regexp.MustCompile(schema.Defs["decisionIdentity"].Pattern)
+	for _, identity := range append(decisionDocument()["decision_classifier_choices"].([]string),
+		"openai/gpt-6-luna:low", "openai/gpt-6-luna ", "openai/gpt-6-luna\n", "openai/gpt-6/luna", "gpt-6-luna",
+		"openai/gpt-6-luna?effort=low", "openai/gpt-6-luna#fragment",
+	) {
+		doc := decisionDocument()
+		doc["decision_classifier_choices"] = []string{identity}
+		_, err := ParseTable(marshal(t, doc))
+		if got := pattern.MatchString(identity); got != (err == nil) {
+			t.Errorf("%q: schema pattern accepts = %v, parser error = %v", identity, got, err)
+		}
+	}
 }
 
 func TestPublishedSchemasAreFrozen(t *testing.T) {
@@ -86,8 +114,10 @@ func TestSchemaMatchesRuntime(t *testing.T) {
 			profiles = append(profiles, Profile{Goal: goal, Mode: mode})
 		}
 	}
-	if !slices.Equal(profiles, Profiles) {
-		t.Errorf("schema profiles %v, want %v", profiles, Profiles)
+	for _, p := range Profiles {
+		if !slices.Contains(profiles, p) {
+			t.Errorf("frozen schema profiles %v do not include runtime profile %v", profiles, p)
+		}
 	}
 
 	labelPattern := schema.Defs["labelKey"].Pattern
@@ -110,9 +140,9 @@ func TestSchemaMatchesRuntime(t *testing.T) {
 	for name, doc := range contractDocuments() {
 		docs["contract "+name] = doc
 	}
-	bundled, _ := filepath.Glob(filepath.Join("routing", "cost-*.json"))
-	if len(bundled) == 0 {
-		t.Fatal("no bundled tables in routing/")
+	bundled, _ := filepath.Glob(filepath.Join("routing", "*.json"))
+	if len(bundled) != len(Profiles) {
+		t.Fatalf("routing/ holds %d JSON tables (%v), want %d cost tables", len(bundled), bundled, len(Profiles))
 	}
 	for _, path := range bundled {
 		data, err := os.ReadFile(path)

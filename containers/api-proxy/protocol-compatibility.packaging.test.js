@@ -23,6 +23,7 @@ test('contracts and declarations load with translators from the actual Docker CO
     const dockerfile = fs.readFileSync(path.join(__dirname, 'Dockerfile'), 'utf8').replace(/\\\n/g, ' ');
     const copies = dockerfile.split('\n').map(line => /^COPY (.+) (\.\/\S*)$/.exec(line)).filter(Boolean);
     expect(copies.some(copy => copy[1] === 'protocol-compatibility/')).toBe(true);
+    expect(copies.some(copy => copy[1] === 'management/')).toBe(true);
     for (const [, sources, destination] of copies) {
       for (const source of sources.trim().split(/\s+/)) {
         const names = source === 'package*.json'
@@ -37,8 +38,24 @@ test('contracts and declarations load with translators from the actual Docker CO
     }
     expect(fs.existsSync(path.join(root, 'protocol-compatibility', 'index.d.ts'))).toBe(true);
     expect(fs.existsSync(path.join(root, 'fixtures'))).toBe(false);
+    for (const name of ['shared', 'request-translation', 'response-translation', 'sse-transforms']) {
+      expect(fs.existsSync(path.join(root, 'wire-api', `${name}.js`))).toBe(true);
+    }
+    for (const name of [
+      'upstream-dispatch', 'upstream-dispatch-guards', 'upstream-dispatch-transport',
+      'upstream-dispatch-response', 'upstream-dispatch-retry',
+      'upstream-attempt-recovery', 'upstream-protocol-translation',
+      'fallback-origin', 'fallback-candidate-selection',
+      'upstream-response-buffering', 'upstream-response-transforms',
+      'tier-model-selector', 'tier-selector-validation',
+      'tier-selector-ranking', 'tier-selector-proxy-auto',
+    ]) {
+      expect(fs.existsSync(path.join(root, `${name}.js`))).toBe(true);
+    }
     const result = spawnSync(process.execPath, ['-e', `
       const assert = require('assert/strict');
+      assert.equal(typeof require('./upstream-response-buffering').bufferUpstreamResponse, 'function');
+      assert.equal(typeof require('./upstream-response-transforms').selectCompatibilityTransforms, 'function');
       const { CONTRACTS, assessFeature } = require('./protocol-compatibility');
       const wire = require('./wire-api-compat');
       const messages = require('./anthropic-chat-compat');
@@ -79,6 +96,9 @@ test('contracts and declarations load with translators from the actual Docker CO
       const {transformProtocolResponseBody} = require('./cross-provider-fallback');
       const {createModelDecisionObservation} = require('./model-decision-observation');
       const {createManagementHandlers} = require('./management');
+      const {validateSelectModelRequest, selectModelForManagement} = require('./tier-model-selector');
+      assert.equal(typeof selectModelForManagement, 'function');
+      assert.equal(validateSelectModelRequest({provider:'openai',supported_efforts:['medium']}).provider, 'openai');
       const {createProxyEligibilityStore} = require('./model-eligibility');
       const models = {copilot:['origin'],anthropic:['candidate'],
         openai:['native','gpt-5.4-mini','gpt-5.4-mini-preview']};

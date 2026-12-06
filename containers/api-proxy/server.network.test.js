@@ -10,6 +10,7 @@ const { EventEmitter } = require('events');
 
 const { httpProbe, fetchJson, extractModelIds, fetchStartupModels, reflectEndpoints, cachedModels, resetModelCacheState } = require('./server');
 const { createCopilotAdapter } = require('./providers/copilot');
+const { bearerAuthHeaders, buildStaticAuthHeaderFn } = require('./providers/auth-headers');
 
 function createModelsAdapter(name, config) {
   return {
@@ -145,6 +146,62 @@ describe('fetchJson', () => {
     expect(result).toEqual({ data: [{ id: 'gpt-4o' }] });
   });
 
+  it.each(['databricks-bearer', 'custom-static-scheme'])('redacts %s credential echoes before model IDs or metadata reach caches', async authKind => {
+    const secret = 'synthetic-model-discovery-secret';
+    const headers = authKind === 'databricks-bearer' ? bearerAuthHeaders(secret)
+      : buildStaticAuthHeaderFn({ scheme: 'Basic', headerName: 'X-Workspace-Key' })(secret);
+    const wireAuth = Object.values(headers)[0];
+    await startServer(200, JSON.stringify({
+      data: [{ id: secret, name: wireAuth }, { id: 'safe-model', metadata: { echo: secret } }],
+    }));
+    const result = await fetchJson(`http://127.0.0.1:${serverPort}/v1/models`, {
+      method: 'GET', headers,
+    }, 5000);
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(extractModelIds(result)).toContain('safe-model');
+    expect(result.data[1].metadata.echo).not.toBe(secret);
+  });
+
+  it.each(['databricks-bearer', 'custom-static-scheme'])('redacts JSON-escaped %s credentials in keys and values', async authKind => {
+    const secret = 's3cr/et-42';
+    const headers = authKind === 'databricks-bearer' ? bearerAuthHeaders(secret)
+      : buildStaticAuthHeaderFn({ scheme: 'Basic', headerName: 'X-Workspace-Key' })(secret);
+    const scheme = authKind === 'databricks-bearer' ? 'Bearer' : 'Basic';
+    const escaped = 's\\u0033cr\\/et-\\u0034\\u0032';
+    await startServer(200, `{"data":[{"id":"${escaped}","metadata":{"prefix-${escaped}":"${scheme} ${escaped}"}},{"id":"safe-model"}],"nested":["${escaped}",{"${escaped}":"ok"}]}`);
+    const result = await fetchJson(`http://127.0.0.1:${serverPort}/v1/models`, {
+      method: 'GET', headers,
+    }, 5000);
+    expect(result).not.toBeNull();
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(result.data[0].id).not.toBe(secret);
+    expect(Object.keys(result.data[0].metadata)[0]).not.toContain(secret);
+    expect(result.data[0].metadata[Object.keys(result.data[0].metadata)[0]]).not.toContain(secret);
+    expect(result.nested[0]).not.toBe(secret);
+    expect(Object.keys(result.nested[1])[0]).not.toBe(secret);
+    expect(extractModelIds(result)).toContain('safe-model');
+  });
+
+  it('redacts decoded strings without changing JSON primitives or special property names', async () => {
+    await startServer(200, '{"data":[{"id":"safe-model"}],"__proto__":{"value":"\\u0074rue"},"flag":true,"number":123,"empty":null}');
+    const result = await fetchJson(`http://127.0.0.1:${serverPort}/v1/models`, {
+      method: 'GET', headers: bearerAuthHeaders('true'),
+    }, 5000);
+    expect(Object.hasOwn(result, '__proto__')).toBe(true);
+    expect(result.__proto__.value).not.toBe('true');
+    expect(result.flag).not.toBe(true);
+    expect(result).toMatchObject({ number: 123, empty: null });
+  });
+
+  it('redacts numeric credential echoes represented as JSON numbers', async () => {
+    const secret = '123456789012345';
+    await startServer(200, `{"data":[{"id":${secret}}]}`);
+    const result = await fetchJson(`http://127.0.0.1:${serverPort}/v1/models`, {
+      method: 'GET', headers: bearerAuthHeaders(secret),
+    }, 5000);
+    expect(JSON.stringify(result)).not.toContain(secret);
+  });
+
   it('should return null for a non-2xx response', async () => {
     await startServer(401, '{"error":"unauthorized"}');
     const result = await fetchJson(`http://127.0.0.1:${serverPort}/v1/models`, {
@@ -163,6 +220,24 @@ describe('fetchJson', () => {
     expect(result).toBeNull();
   });
 
+  it('bounds response bytes for chunked model responses', async () => {
+    const limit = 4 * 1024 * 1024;
+    await startServer(200, JSON.stringify({ data: [], padding: 'x'.repeat(limit) }));
+    await expect(fetchJson(`http://127.0.0.1:${serverPort}/v1/models`, {
+      method: 'GET', headers: {},
+    }, 5000)).resolves.toBeNull();
+  });
+
+  it('accepts a response exactly at the byte limit', async () => {
+    const prefix = '{"padding":"';
+    const suffix = '"}';
+    await startServer(200, prefix + 'x'.repeat(4 * 1024 * 1024 - prefix.length - suffix.length) + suffix);
+    const result = await fetchJson(`http://127.0.0.1:${serverPort}/v1/models`, {
+      method: 'GET', headers: {},
+    }, 5000);
+    expect(result.padding.length).toBe(4 * 1024 * 1024 - prefix.length - suffix.length);
+  });
+
   it('should return null on timeout', async () => {
     server = http.createServer(() => {
       // intentionally never respond
@@ -178,6 +253,38 @@ describe('fetchJson', () => {
       headers: {},
     }, 100);
     expect(result).toBeNull();
+  }, 5000);
+
+  it('should return null on wall-clock timeout even when a slow response keeps trickling data', async () => {
+    const timers = [];
+    server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('{"data":[');
+      const interval = setInterval(() => {
+        if (res.destroyed || res.writableEnded) {
+          clearInterval(interval);
+          return;
+        }
+        res.write('{"id":"m"},');
+      }, 30);
+      timers.push(interval);
+      res.on('close', () => clearInterval(interval));
+    });
+    await new Promise((resolve) => {
+      server.listen(0, '127.0.0.1', () => {
+        serverPort = server.address().port;
+        resolve();
+      });
+    });
+    try {
+      const result = await fetchJson(`http://127.0.0.1:${serverPort}/trickle`, {
+        method: 'GET',
+        headers: {},
+      }, 120);
+      expect(result).toBeNull();
+    } finally {
+      for (const timer of timers) clearInterval(timer);
+    }
   }, 5000);
 
   it('should return null for an invalid URL', async () => {
@@ -238,8 +345,9 @@ describe('extractModelIds', () => {
     expect(extractModelIds(null)).toBeNull();
   });
 
-  it('should return null for empty data array', () => {
-    expect(extractModelIds({ data: [] })).toBeNull();
+  it('should return an empty array for empty data or models arrays', () => {
+    expect(extractModelIds({ data: [] })).toEqual([]);
+    expect(extractModelIds({ models: [] })).toEqual([]);
   });
 
   it('should return null for unrecognized format', () => {
@@ -517,6 +625,88 @@ describe('reflectEndpoints', () => {
     ]));
   });
 
+  it('scopes routing.endpoints reflection metadata in server.js to the configured provider and tolerates malformed routing config', () => {
+    const inspectReflect = rawRoutingConfig => {
+      const saved = process.env.AWF_ROUTING_CONFIG;
+      if (rawRoutingConfig === undefined) {
+        delete process.env.AWF_ROUTING_CONFIG;
+      } else {
+        process.env.AWF_ROUTING_CONFIG = rawRoutingConfig;
+      }
+      try {
+        let reflected;
+        jest.isolateModules(() => {
+          const isolatedServer = require('./server');
+          const { replaceRuntimeModels, clearRuntimeModels } = require('./runtime-model-catalog');
+          try {
+            isolatedServer.cachedModels.copilot = ['effortless-v1', 'effortless-bare'];
+            isolatedServer.cachedModels.openai = ['effortless-openai'];
+            replaceRuntimeModels('copilot', [
+              { id: 'effortless-v1', supportedReasoningEfforts: [], supportedEndpoints: ['/v1/responses'] },
+              { id: 'effortless-bare', supportedReasoningEfforts: [], supportedEndpoints: ['responses'] },
+            ]);
+            replaceRuntimeModels('openai', [
+              { id: 'effortless-openai', supportedReasoningEfforts: [], supportedEndpoints: ['/responses'] },
+            ]);
+            reflected = isolatedServer.reflectEndpoints();
+          } finally {
+            clearRuntimeModels();
+            isolatedServer.resetModelCacheState();
+          }
+        });
+        return reflected;
+      } finally {
+        if (saved === undefined) delete process.env.AWF_ROUTING_CONFIG;
+        else process.env.AWF_ROUTING_CONFIG = saved;
+      }
+    };
+
+    const withCopilotEndpoints = inspectReflect(JSON.stringify({
+      provider: 'copilot',
+      endpoints: ['/responses'],
+      objective: { goal: 'cost', mode: 'balanced' },
+      task: { conversationFile: '/run/awf-routing/input/conversation.json' },
+    }));
+    const copilotEntry = withCopilotEndpoints.endpoints.find(e => e.provider === 'copilot');
+    const openaiEntry = withCopilotEndpoints.endpoints.find(e => e.provider === 'openai');
+    expect(copilotEntry.routing_models).toEqual([
+      expect.objectContaining({
+        model_id: 'effortless-v1',
+        candidate_metadata_complete: true,
+        supported_endpoints: ['/responses'],
+      }),
+      expect.objectContaining({
+        model_id: 'effortless-bare',
+        candidate_metadata_complete: true,
+        supported_endpoints: ['/responses'],
+      }),
+    ]);
+    // Non-matching provider stays unscoped.
+    expect(openaiEntry.routing_models[0]).toMatchObject({
+      model_id: 'effortless-openai',
+      candidate_metadata_complete: false,
+    });
+
+    // Omitting endpoints preserves legacy reflection behavior.
+    const withoutEndpoints = inspectReflect(JSON.stringify({
+      provider: 'copilot',
+      objective: { goal: 'cost', mode: 'balanced' },
+      task: { conversationFile: '/run/awf-routing/input/conversation.json' },
+    }));
+    expect(withoutEndpoints.endpoints.find(e => e.provider === 'copilot').routing_models[0]).toMatchObject({
+      model_id: 'effortless-v1',
+      candidate_metadata_complete: false,
+      supported_endpoints: ['/v1/responses'],
+    });
+
+    // Malformed routing config leaves /reflect callable without throwing.
+    const malformed = inspectReflect('{not-json');
+    expect(malformed.endpoints.find(e => e.provider === 'copilot').routing_models[0]).toMatchObject({
+      model_id: 'effortless-v1',
+      candidate_metadata_complete: false,
+    });
+  });
+
   it('should expose safe Copilot diagnostics in the reflect response', () => {
     const copilot = reflectEndpoints().endpoints.find((endpoint) => endpoint.provider === 'copilot');
     expect(copilot).toEqual(expect.objectContaining({
@@ -537,16 +727,15 @@ describe('reflectEndpoints', () => {
     const result = reflectEndpoints();
     expect(result.model_fallback).toEqual({
       enabled: true,
-      strategy: 'middle_power',
       excludeEngines: [],
     });
     expect(result.model_fallback_effective).toEqual({
-      openai: { enabled: true, strategy: 'middle_power', excludeEngines: [], suppressed: false },
-      anthropic: { enabled: true, strategy: 'middle_power', excludeEngines: [], suppressed: false },
-      copilot: { enabled: false, strategy: 'middle_power', excludeEngines: [], suppressed: true, suppression_reason: 'copilot_standard_authoritative' },
-      gemini: { enabled: true, strategy: 'middle_power', excludeEngines: [], suppressed: false },
-      vertex: { enabled: true, strategy: 'middle_power', excludeEngines: [], suppressed: false },
-      foundry: { enabled: true, strategy: 'middle_power', excludeEngines: [], suppressed: false },
+      openai: { enabled: true, excludeEngines: [], suppressed: false },
+      anthropic: { enabled: true, excludeEngines: [], suppressed: false },
+      copilot: { enabled: true, excludeEngines: [], suppressed: false },
+      gemini: { enabled: true, excludeEngines: [], suppressed: false },
+      vertex: { enabled: true, excludeEngines: [], suppressed: false },
+      foundry: { enabled: true, excludeEngines: [], suppressed: false },
     });
   });
 
@@ -574,7 +763,7 @@ describe('reflectEndpoints', () => {
     });
   });
 
-  it('should expose Copilot fallback suppression in reflect output for BYOK non-githubcopilot targets', () => {
+  it('should reflect model fallback without legacy middle_power suppression on Copilot targets', () => {
     const prevTarget = process.env.COPILOT_API_TARGET;
     const prevProviderType = process.env.COPILOT_PROVIDER_TYPE;
     const prevProviderBase = process.env.COPILOT_PROVIDER_BASE_URL;
@@ -592,13 +781,11 @@ describe('reflectEndpoints', () => {
       });
 
       const reflect = isolatedServer.reflectEndpoints();
-      expect(reflect.model_fallback).toEqual({ enabled: true, strategy: 'middle_power', excludeEngines: [] });
+      expect(reflect.model_fallback).toEqual({ enabled: true, excludeEngines: [] });
       expect(reflect.model_fallback_effective.copilot).toEqual({
-        enabled: false,
-        strategy: 'middle_power',
+        enabled: true,
         excludeEngines: [],
-        suppressed: true,
-        suppression_reason: 'copilot_byok_non_githubcopilot_target',
+        suppressed: false,
       });
     } finally {
       if (prevTarget === undefined) delete process.env.COPILOT_API_TARGET;
@@ -612,7 +799,7 @@ describe('reflectEndpoints', () => {
     }
   });
 
-  it('should suppress fallback for standard Copilot (no BYOK hints)', () => {
+  it('should keep unified runtime recovery enabled for standard Copilot by default', () => {
     const hintVars = [
       'COPILOT_PROVIDER_TYPE',
       'COPILOT_PROVIDER_BASE_URL',
@@ -630,11 +817,9 @@ describe('reflectEndpoints', () => {
 
       const result = isolatedServer.reflectEndpoints();
       expect(result.model_fallback_effective.copilot).toEqual({
-        enabled: false,
-        strategy: 'middle_power',
+        enabled: true,
         excludeEngines: [],
-        suppressed: true,
-        suppression_reason: 'copilot_standard_authoritative',
+        suppressed: false,
       });
     } finally {
       for (const [name, value] of Object.entries(prevValues)) {
@@ -644,7 +829,7 @@ describe('reflectEndpoints', () => {
     }
   });
 
-  it('should suppress fallback for engines in excludeEngines config', () => {
+  it('should suppress fallback for engines in excludeEngines config and accept legacy strategy as a no-op', () => {
     const prevFallback = process.env.AWF_MODEL_FALLBACK;
     process.env.AWF_MODEL_FALLBACK = JSON.stringify({
       enabled: true,
@@ -659,16 +844,18 @@ describe('reflectEndpoints', () => {
       });
 
       const reflect = isolatedServer.reflectEndpoints();
+      expect(reflect.model_fallback).toEqual({
+        enabled: true,
+        excludeEngines: ['openai', 'anthropic'],
+      });
       expect(reflect.model_fallback_effective.openai).toEqual({
         enabled: false,
-        strategy: 'middle_power',
         excludeEngines: ['openai', 'anthropic'],
         suppressed: true,
         suppression_reason: 'excluded_by_config',
       });
       expect(reflect.model_fallback_effective.anthropic).toEqual({
         enabled: false,
-        strategy: 'middle_power',
         excludeEngines: ['openai', 'anthropic'],
         suppressed: true,
         suppression_reason: 'excluded_by_config',
@@ -676,11 +863,41 @@ describe('reflectEndpoints', () => {
       // Gemini not in excludeEngines — should NOT be suppressed
       expect(reflect.model_fallback_effective.gemini).toEqual({
         enabled: true,
-        strategy: 'middle_power',
         excludeEngines: ['openai', 'anthropic'],
         suppressed: false,
       });
     } finally {
+      if (prevFallback === undefined) delete process.env.AWF_MODEL_FALLBACK;
+      else process.env.AWF_MODEL_FALLBACK = prevFallback;
+    }
+  });
+
+  it('should mark automatic recovery suppressed in reflect output when an explicit fallbackModels chain is configured', () => {
+    const prevChain = process.env.AWF_FALLBACK_MODELS;
+    const prevFallback = process.env.AWF_MODEL_FALLBACK;
+    process.env.AWF_FALLBACK_MODELS = JSON.stringify(['gpt-5.4']);
+    process.env.AWF_MODEL_FALLBACK = JSON.stringify({ enabled: true });
+
+    try {
+      let isolatedServer;
+      jest.isolateModules(() => {
+        isolatedServer = require('./server');
+      });
+
+      const reflect = isolatedServer.reflectEndpoints();
+      expect(reflect.model_fallback).toEqual({
+        enabled: true,
+        excludeEngines: [],
+      });
+      expect(reflect.model_fallback_effective.copilot).toEqual({
+        enabled: false,
+        excludeEngines: [],
+        suppressed: true,
+        suppression_reason: 'explicit_fallback_chain',
+      });
+    } finally {
+      if (prevChain === undefined) delete process.env.AWF_FALLBACK_MODELS;
+      else process.env.AWF_FALLBACK_MODELS = prevChain;
       if (prevFallback === undefined) delete process.env.AWF_MODEL_FALLBACK;
       else process.env.AWF_MODEL_FALLBACK = prevFallback;
     }

@@ -10,11 +10,12 @@ All LLM providers use the same credential-isolation architecture. API keys are h
 
 | Port  | Provider           | Auth header                     |
 |-------|--------------------|---------------------------------|
-| 10000 | OpenAI             | `Authorization: Bearer` (static/Azure/GCP), or AWS SigV4 |
+| 10000 | OpenAI             | `Authorization: Bearer` (static/Azure OIDC/GCP/OpenAI WIF), `api-key` (Azure BYOK via Copilot), or AWS SigV4 |
 | 10001 | Anthropic (Claude) | `x-api-key` (static) or `Authorization: Bearer` (OIDC/WIF) |
 | 10002 | GitHub Copilot     | `Authorization: Bearer` or `token`, or AWS SigV4 |
 | 10003 | Google Gemini      | `x-goog-api-key` (static) or `Authorization: Bearer` (GCP WIF) |
 | 10004 | Google Vertex AI   | `x-goog-api-key` (static) or `Authorization: Bearer` (GCP WIF) |
+| 10005 | Azure Foundry (optional) | `api-key` (static; binds only when `FOUNDRY_API_TARGET` and `FOUNDRY_API_KEY` are set) |
 
 OpenAI, Anthropic, Copilot, Gemini, and Vertex AI support `AWF_AUTH_TYPE=github-oidc` for their documented cloud providers. See [`docs/auth-matrix.md`](./auth-matrix.md) for the full per-provider auth matrix, including the enterprise/business Copilot `token`-prefix requirement, AWS OIDC SigV4 support for Bedrock Runtime, and GCP WIF support for Gemini/Vertex.
 :::
@@ -58,6 +59,7 @@ AWF uses a **3-container architecture**. The API proxy sidecar is always enabled
 │ - 10002 (Copilot proxy)         │       │ ✗ GITHUB_TOKEN — excluded        │
 │ - 10003 (Gemini proxy)          │       │   (not present in agent env)     │
 │ - 10004 (Vertex AI proxy)       │       │                                  │
+│ - 10005 (Foundry, if configured)│       │                                  │
 │ Injects auth headers:            │       │ User command execution:          │
 │ - x-api-key: sk-ant-...         │       │   claude-code, copilot, etc.     │
 │ - Authorization: Bearer sk-...   │       └──────────────────────────────────┘
@@ -148,7 +150,7 @@ Real API credentials are intentionally excluded from the agent container environ
 
 **Source:** `containers/api-proxy/server.js` (facade), `containers/api-proxy/server-factory.js` (shared HTTP handler logic), `containers/api-proxy/providers/*.js` (one adapter module per provider)
 
-The api-proxy container runs five HTTP servers, one per provider adapter:
+The api-proxy container runs one HTTP server per provider adapter. The Azure Foundry adapter (port 10005) is optional and binds only when configured:
 
 #### Port 10000: OpenAI proxy
 
@@ -158,7 +160,8 @@ Simplified illustration of the request-handling logic (the real implementation l
 // Stripped headers — never forwarded from client (containers/api-proxy/proxy-utils.js)
 const STRIPPED_HEADERS = new Set([
   'host', 'authorization', 'proxy-authorization',
-  'x-api-key', 'x-goog-api-key', 'forwarded', 'via',
+  'x-api-key', 'api-key', 'x-goog-api-key', 'forwarded', 'via',
+  'x-awf-caller',
 ]);
 // Header names starting with 'x-forwarded-' are also stripped.
 
@@ -314,7 +317,7 @@ environment:
 Squid routes the sidecar's outbound HTTP/HTTPS connections, but it does not apply the agent domain allowlist to them. `generateApiProxySection()` adds `http_access allow from_api_proxy` before domain ACL evaluation because OIDC exchanges and custom API targets may not appear in the agent allowlist. The api-proxy is therefore part of AWF's trusted computing base and has unrestricted outbound HTTP/HTTPS access through Squid. A compromised sidecar is not contained by the domain allowlist.
 
 :::note
-The api-proxy connects to the real APIs (e.g., `api.openai.com`) over standard HTTPS (port 443) through Squid. Ports 10000–10004 are only used for internal agent-to-proxy communication within the Docker network.
+The api-proxy connects to the real APIs (e.g., `api.openai.com`) over standard HTTPS (port 443) through Squid. Ports 10000–10005 are only used for internal agent-to-proxy communication within the Docker network.
 :::
 
 ## Additional token protection mechanisms
@@ -401,6 +404,7 @@ This prevents tokens from being visible in `/proc/1/environ` after the agent sta
 - API keys are not visible in `/proc/self/environ` or `/proc/*/environ`
 - Compromised agent code cannot exfiltrate API keys (they don't exist)
 - Only the api-proxy container has access to API keys
+- If an upstream echoes an injected credential back (response body, headers, or error text), the api-proxy masks it before it reaches the agent or the logs; see [Upstream credential-echo masking](./api-proxy-sidecar.md#upstream-credential-echo-masking)
 
 ### Network isolation
 
@@ -643,7 +647,7 @@ AWF keeps the Actions OIDC request capability, minted GitHub JWT, and exchanged 
 │   capability                │     │ ✓ ACTIONS_ID_TOKEN_REQUEST_TOKEN      │
 │ ✗ No cloud credentials      │     │ ✓ Provider-specific configuration     │
 │ ✗ No API keys               │     │ ✓ AWF_AUTH_TYPE=github-oidc           │
-│ ✓ OPENAI_BASE_URL=          │     │ ✓ AWF_AUTH_PROVIDER=azure|aws|gcp|anthropic │
+│ ✓ OPENAI_BASE_URL=          │     │ ✓ AWF_AUTH_PROVIDER (see table)       │
 │   http://172.30.0.30:10000  │     │ ✓ Provider-specific config            │
 │                             │     │                                       │
 │ Agent sends request:        │     │ On startup:                           │
@@ -671,7 +675,7 @@ AWF keeps the Actions OIDC request capability, minted GitHub JWT, and exchanged 
 
 #### Step 1: Configuration forwarding
 
-The AWF CLI forwards `AWF_AUTH_*` configuration and the Actions runtime OIDC request URL and token only to the api-proxy sidecar. `buildOidcEnv()` conditionally adds the runtime variables to the sidecar in `github-oidc` mode, while `buildExclusionSet()` prevents every agent environment input path from adding them.
+The AWF CLI forwards `AWF_AUTH_*` configuration and the Actions runtime OIDC request URL and token only to the api-proxy sidecar. `buildOidcEnv()` adds the runtime variables in `github-oidc` mode, and `buildOtelEnv()` adds them when `GH_AW_OTLP_WORKLOAD_IDENTITY` is set for OTLP exporter workload identity. `buildExclusionSet()` prevents every agent environment input path from adding them.
 
 ```
 Host environment                    Sidecar container          Agent container
@@ -679,7 +683,7 @@ Host environment                    Sidecar container          Agent container
 AWF_AUTH_TYPE=github-oidc    ──►    AWF_AUTH_TYPE ✓            ✗ (excluded)
 AWF_AUTH_PROVIDER=azure      ──►    AWF_AUTH_PROVIDER ✓        ✗ (excluded)
 AWF_AUTH_AZURE_TENANT_ID=... ──►    AWF_AUTH_AZURE_TENANT_ID ✓ ✗ (excluded)
-ACTIONS_ID_TOKEN_REQUEST_URL ──►    forwarded when type=oidc ✓ ✗ (excluded)
+ACTIONS_ID_TOKEN_REQUEST_URL ──►    forwarded for OIDC auth or OTLP WIF ✓ ✗ (excluded)
 ```
 
 :::note[OIDC-authenticated MCP servers]
@@ -696,8 +700,10 @@ The sidecar's token provider (`github-oidc.js`) calls `ACTIONS_ID_TOKEN_REQUEST_
 |----------|-----------------|---------------------|
 | Azure | `api://AzureADTokenExchange` | `github-oidc.js` |
 | AWS | `sts.amazonaws.com` | `github-oidc.js` |
-| GCP | Workload Identity Provider resource name | `github-oidc.js` |
+| GCP | `https://iam.googleapis.com/` followed by the Workload Identity Provider resource name | `github-oidc.js` |
 | Anthropic | `https://api.anthropic.com` | `github-oidc.js` |
+| OpenAI | `https://api.openai.com/v1` | `github-oidc.js` |
+| Databricks | None; `AWF_AUTH_OIDC_AUDIENCE` is required (typically the Databricks account ID) | `github-oidc.js` |
 
 This step is identical across all providers — only the audience differs.
 
@@ -749,9 +755,9 @@ The federation beta is a routing switch used only for the JWT-bearer exchange. I
 
 All token providers cache the exchanged credentials and schedule proactive refresh:
 
-- **Refresh timing:** `min(lifetime × 0.75, lifetime − 300s)`
+- **Refresh timing:** 75% of the token lifetime, with a minimum 1 ms delay (`max(1, floor(lifetime × 0.75 × 1000))`). A 300-second token refreshes after 225 seconds; a one-hour token after 45 minutes. There is no fixed safety margin subtracted from the lifetime. Two providers cap the lifetime before this calculation: OpenAI at 3600 seconds, and Databricks at the earliest of the exchange lifetime, 300 seconds, and the GitHub JWT expiry.
 - **Background refresh:** Non-blocking timer (`setTimeout` with `.unref()`)
-- **Retry on failure:** Exponential backoff with configurable delay
+- **Retry on failure:** Startup initialization makes up to three attempts with a linearly increasing delay (`retryDelayMs × attempt`, default 30 s). After startup, a failed refresh retries after the configured delay (default 30 s), no later than halfway through the cached token's remaining lifetime (minimum 1 s) while it is still valid, and keeps retrying at the configured delay once it has expired.
 - **Graceful degradation:** Returns `null` if no valid token; upstream gets 503
 
 #### Step 5: Auth header injection

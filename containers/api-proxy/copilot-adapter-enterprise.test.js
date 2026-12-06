@@ -163,11 +163,7 @@ describe('createCopilotAdapter — GHE enterprise auth format', () => {
 });
 
 describe('createCopilotAdapter — Copilot Business auth format', () => {
-  // Regression for github/gh-aw#38575: Copilot Business customers set
-  // COPILOT_API_TARGET=api.business.githubcopilot.com (often on a *.ghe.com
-  // server). The business host authenticates the GitHub token directly and
-  // requires the 'token' prefix; sending 'Bearer' yields
-  // "400 bad request: Authorization header is badly formatted".
+  // Preserve the legacy scheme for user tokens on Business hosts (github/gh-aw#38575).
   const fakeReq = { url: '/v1/chat/completions', method: 'POST', headers: {} };
   const fakeModelsReq = { url: '/models', method: 'GET', headers: {} };
 
@@ -197,6 +193,17 @@ describe('createCopilotAdapter — Copilot Business auth format', () => {
     });
     const headers = adapter.getAuthHeaders(fakeModelsReq);
     expect(headers['Authorization']).toBe('token ghu_business_token_123');
+  });
+
+  it('uses the Bearer scheme for the Actions job token on Business inference and /models', () => {
+    const jobToken = 'ghs_test_installation';
+    const adapter = createCopilotAdapter({
+      COPILOT_GITHUB_TOKEN: jobToken,
+      COPILOT_API_TARGET: 'api.business.githubcopilot.com',
+    });
+    const expectedAuthorization = ['Bearer', jobToken].join(' ');
+    expect(adapter.getAuthHeaders(fakeReq)['Authorization']).toBe(expectedAuthorization);
+    expect(adapter.getAuthHeaders(fakeModelsReq)['Authorization']).toBe(expectedAuthorization);
   });
 
   it('uses ****** fine-grained PAT for inference and /models on a GHEC target', () => {
@@ -305,6 +312,7 @@ describe('createCopilotAdapter — Azure OIDC (Entra) getAuthHeaders', () => {
 
   it('exposes an Azure OIDC provider when AWF_AUTH_TYPE=github-oidc + AWF_AUTH_PROVIDER=azure', () => {
     const adapter = createCopilotAdapter({
+      COPILOT_API_TARGET: 'aoai.example.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -322,6 +330,7 @@ describe('createCopilotAdapter — Azure OIDC (Entra) getAuthHeaders', () => {
 
   it('injects Bearer-prefixed OIDC token in getAuthHeaders when OIDC token is available', () => {
     const adapter = createCopilotAdapter({
+      COPILOT_API_TARGET: 'aoai.example.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -344,6 +353,7 @@ describe('createCopilotAdapter — Azure OIDC (Entra) getAuthHeaders', () => {
 
   it('returns empty headers when Azure OIDC token has not yet been acquired', () => {
     const adapter = createCopilotAdapter({
+      COPILOT_API_TARGET: 'aoai.example.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -359,6 +369,7 @@ describe('createCopilotAdapter — Azure OIDC (Entra) getAuthHeaders', () => {
 
   it('isEnabled returns false until OIDC provider is ready', () => {
     const adapter = createCopilotAdapter({
+      COPILOT_API_TARGET: 'aoai.example.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -379,6 +390,7 @@ describe('createCopilotAdapter — Azure OIDC (Entra) getAuthHeaders', () => {
 
   it('unconfigured-response surfaces the OIDC-specific error message before token is ready', () => {
     const adapter = createCopilotAdapter({
+      COPILOT_API_TARGET: 'aoai.example.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -407,6 +419,7 @@ describe('createCopilotAdapter — Azure OIDC (Entra) getAuthHeaders', () => {
 
   it('static COPILOT_PROVIDER_API_KEY takes precedence over OIDC', () => {
     const adapter = createCopilotAdapter({
+      COPILOT_API_TARGET: 'aoai.example.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',

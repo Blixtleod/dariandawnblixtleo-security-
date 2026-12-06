@@ -63,11 +63,19 @@ var TaskComplexities = []TaskComplexity{
 // Goal is a routing goal.
 type Goal string
 
-// The routing goals.
+// The routing goals. GoalCostSpeed is retained only to produce an explicit
+// rejection message for stale requests.
 const (
 	GoalCost      Goal = "cost"
 	GoalCostSpeed Goal = "cost-speed"
 )
+
+func unsupportedGoalDetail(goal Goal) string {
+	if goal == GoalCostSpeed {
+		return `objective.goal: unsupported routing goal "cost-speed"; only cost is supported; choose cost explicitly and recompile existing workflow locks`
+	}
+	return "objective.goal: unsupported routing goal; only cost is supported"
+}
 
 // Mode is a requested routing mode. ModeAuto resolves to a classifier recommendation.
 type Mode string
@@ -241,9 +249,6 @@ var Profiles = []Profile{
 	{GoalCost, ModeEconomy},
 	{GoalCost, ModeBalanced},
 	{GoalCost, ModeRobust},
-	{GoalCostSpeed, ModeEconomy},
-	{GoalCostSpeed, ModeBalanced},
-	{GoalCostSpeed, ModeRobust},
 }
 
 // ClassifierOutput is the result of a classifier call.
@@ -260,9 +265,27 @@ type ClassifyRequest struct {
 
 // ClassifyResponse is a classifier call plan.
 type ClassifyResponse struct {
-	Prompt        string        `json:"prompt"`
-	RankedChoices []ModelChoice `json:"ranked_choices"`
-	SystemPrompt  string        `json:"system_prompt"`
+	Prompt                string        `json:"prompt"`
+	RankedChoices         []ModelChoice `json:"ranked_choices"`
+	SystemPrompt          string        `json:"system_prompt"`
+	RankedDecisionChoices []string      `json:"ranked_decision_choices,omitzero"`
+	DecisionPlan          *DecisionPlan `json:"decision_plan,omitzero"`
+}
+
+// DecisionPlan carries the rubric without repeating the evidence in Prompt.
+type DecisionPlan struct {
+	SharedInstructions string                      `json:"shared_instructions"`
+	Questions          map[string]DecisionQuestion `json:"questions"`
+}
+
+type DecisionQuestion struct {
+	Instructions string           `json:"instructions"`
+	Choices      []DecisionChoice `json:"choices"`
+}
+
+type DecisionChoice struct {
+	Value       string `json:"value"`
+	Description string `json:"description,omitzero"`
 }
 
 // RouteRequest asks for a ranking of offered models.

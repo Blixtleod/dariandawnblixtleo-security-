@@ -278,9 +278,11 @@ protected root and remain mount-isolated. New captures use the canonical two-ID
 layout, while retaining the existing `enclave-session.log` filename; do not infer
 a legacy artifact's run identity from a new-layout path.
 
-Docker's helper installation is version-matched through `install.sh`; run AWF
-as the ordinary host user with noninteractive authorization for that narrow
-helper, **not** by running the whole workflow under sudo. The helper controls
+Docker's helper installation is version-matched through `install.sh`; install
+or upgrade it with `bash ./install.sh vX.Y.Z --install-enclave-storage-helper`
+(ordinary CLI installation does not provision it). Run AWF as the ordinary
+host user with noninteractive authorization for that narrow helper, **not** by
+running the whole workflow under sudo. The helper controls
 only fixed-root invocation storage and file ownership, never arbitrary debug
 destinations or arbitrary host commands. Docker public retention adds bounded
 stdout/stderr files to the same verified aggregate invocation allocation; it
@@ -336,13 +338,16 @@ authorization.
 
 #### Shared public diagnostics exporter
 
-`scripts/ci/collect-enclave-smoke-debug.cjs` is the supported standalone exporter
+`scripts/ci/collect-enclave-smoke-debug.cjs` is the supported exporter entrypoint
 for both `docker` and `cloud-hypervisor`. The historical filename remains stable;
 consumers do not need to copy its implementation or duplicate the diagnostic
 schema. Pin the exporter checkout to a reviewed AWF release or full commit SHA
-containing this interface. Its closed startup-check catalog is embedded in the
-exporter, so standalone installations do not need a companion schema or built
-`dist` files. A regression test keeps that catalog synchronized with the host
+containing this interface. Install the entrypoint together with the sibling
+`collect-enclave-smoke-debug/*.cjs` modules from that same checkout; TypeScript
+tests are not deployment dependencies. The modules use only Node.js built-ins,
+and the closed startup-check catalog is embedded in them, so isolated
+installations do not need the AWF package, a separate schema, or built `dist`
+files. A regression test keeps that catalog synchronized with the host
 preflight schema. Pin the AWF execution installation separately.
 
 The daily agent regression also retains `startup.json` in the protected export
@@ -498,7 +503,7 @@ steps:
   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
     with:
       repository: github/gh-aw-firewall
-      ref: '22c1f117cb73ad5101746aa2c22b17da9e5f39a6'
+      ref: '551e4c5e9575c8d5075acfdd879083fbe2ece49b'
       path: trusted-awf-exporter
       persist-credentials: false
   - name: Prepare public Docker diagnostics
@@ -509,6 +514,11 @@ steps:
       sudo install -m 0600 -o root -g root \
         "$GITHUB_WORKSPACE/trusted-awf-exporter/scripts/ci/collect-enclave-smoke-debug.cjs" \
         /var/lib/awf-enclave-smoke-export/collector.cjs
+      sudo install -d -m 0700 -o root -g root \
+        /var/lib/awf-enclave-smoke-export/collect-enclave-smoke-debug
+      sudo install -m 0600 -o root -g root \
+        "$GITHUB_WORKSPACE/trusted-awf-exporter/scripts/ci/collect-enclave-smoke-debug/"*.cjs \
+        /var/lib/awf-enclave-smoke-export/collect-enclave-smoke-debug/
       sudo node /var/lib/awf-enclave-smoke-export/collector.cjs \
         prepare docker "$DEBUG_RUN_KEY" "$(id -u)" "$(id -g)"
   - name: Execute AWF
@@ -726,8 +736,8 @@ before filesystem side effects.
 Both roles receive the selected seed at `/input-seed` and the immutable
 invocation request at `/input-request`, both host-enforced read-only. Each role
 gets only its own `/output` and `/runtime` directories as writable exports.
-Agent enclaves additionally receive only the distinct
-`/session-handoff` and `/session-state` directories as writable exports; the
+Agent enclaves additionally receive only the distinct `/session-handoff`
+directory as a read-only export and `/session-state` as a writable export; the
 parent invocation directory, delegation-control files, and executor state are
 never exported. No enclave export uses or synthesizes `/workspace`. Guest
 mount-tree overrides are rejected for enclaves, so guest cooperation cannot
@@ -1267,6 +1277,18 @@ are serialized by an owner-token lock that validates both PID and process start
 time before reclaiming stale state, preventing PID reuse from stealing a live
 lock. Cleanup validates the exact account uid/gid before deletion and revokes
 only that run's ACL entries, so concurrent sibling runs remain untouched.
+
+Cloud Hypervisor and NVX share the directory-lock protocol for accounts and
+device ACLs. A sibling `<lock>.reaper` directory serializes reclamation,
+admission, and release; stale state is renamed to a unique quarantine path and
+deleted only after inode and full owner-token revalidation. `ENOENT` or `ESRCH`
+while reading `/proc/<pid>/stat` indicates that a process is gone; permission,
+I/O, and malformed-record errors stop reclamation. Reaper claims are never
+stolen based on age, since a paused holder may resume. If a process is killed
+while holding a claim, stop all users of that lock before manually removing
+its orphaned `<lock>.reaper` directory. A failed quarantine verification
+preserves the quarantine path reported in the error for inspection rather than
+deleting it.
 
 The guest command still uses the invoking workspace uid/gid. That guest
 identity is carried separately through the supervisor protocol and is never

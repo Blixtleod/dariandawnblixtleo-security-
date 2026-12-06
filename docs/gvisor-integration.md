@@ -141,8 +141,13 @@ identical to default Docker mode*: AWF applies selective bind mounts under
 - `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/sys`, `/dev` → `/host/*`
   read-only (system libraries and toolchains come from the host, unlike the sbx
   and Cloud Hypervisor guest-image models).
-- `<workspaceDir>` → `/host<workspaceDir>` read-write; `/tmp` → `/host/tmp`
-  read-write.
+- `<workspaceDir>` → `/host<workspaceDir>` read-write; `/tmp` and `/host/tmp`
+  are private tmpfs mounts, so the host `/tmp` root is not mounted wholesale.
+  AWF separately bind-mounts selected paths, including the `/tmp/gh-aw` handoff,
+  configured runner binaries at `/host/tmp/awf-runner-bin`, and the agent log and
+  session-state directories at `$HOME/.copilot/logs` and
+  `$HOME/.copilot/session-state` (direct and `/host`-prefixed), which are always
+  bound regardless of where their host sources reside.
 - When `chroot.binariesSourcePath` is configured, that tool directory is additionally
   mounted at **`/host/tmp/awf-runner-bin`** (ro), and `entrypoint.sh` prepends it
   to `PATH`. This is especially useful for DinD/ARC staged filesystems where the
@@ -178,7 +183,7 @@ for free; a new microVM runtime must define its own sharing scheme.
 
 gVisor's userspace netstack has an isolated sandbox loopback that **cannot reach
 Docker's embedded DNS resolver at `127.0.0.11`**
-([google/gvisor#7469](https://github.com/google/gvisor/issues/7469)). So any
+([gVisor networking documentation](https://gvisor.dev/docs/architecture_guide/networking/)). So any
 lookup of a compose service name by DNS fails inside a `runsc` agent.
 
 AWF sidesteps this in two complementary ways:
@@ -363,7 +368,7 @@ service.
   ([platforms](https://gvisor.dev/docs/architecture_guide/platforms/),
   [networking / netstack](https://gvisor.dev/docs/architecture_guide/networking/))
 - `runsc` install: <https://gvisor.dev/docs/user_guide/install/>
-- netstack DNS limitation: <https://github.com/google/gvisor/issues/7469>
+- netstack DNS behavior: <https://gvisor.dev/docs/architecture_guide/networking/>
 - AWF source: `src/container-runtime.ts`, `src/services/agent-service.ts`,
   `src/topology.ts`, `src/services/agent-environment/tool-specific-environment.ts`
 - Archived workflow examples: `.github/disabled-workflows/test-gvisor-compat.yml`,

@@ -18,6 +18,7 @@ The [Auth Doctor Updater workflow](../.github/workflows/auth-doctor-updater.md) 
 - [Provider: Google Gemini](#provider-google-gemini)
 - [Provider: Google Vertex AI](#provider-google-vertex-ai)
 - [Provider: Azure Foundry](#provider-azure-foundry)
+- [Provider: Databricks](#provider-databricks)
 - [OIDC Providers](#oidc-providers)
 - [GitHub Instance Types](#github-instance-types)
 - [Custom Headers & Injection](#custom-headers--injection)
@@ -33,11 +34,11 @@ Auth evaluation in the api-proxy is determined by the combination of these indep
 |---|-----------|--------------|--------|
 | 1 | Engine | Discrete ports 10000, 10001, 10002, 10003, 10004, 10005 | openai, anthropic, copilot, gemini, vertex, foundry |
 | 2 | Auth Type | `AWF_AUTH_TYPE` | `api-key` (default), `github-oidc` |
-| 3 | OIDC Provider | `AWF_AUTH_PROVIDER` | `azure`, `aws`, `gcp`, `anthropic`, `openai` |
+| 3 | OIDC Provider | `AWF_AUTH_PROVIDER` | `azure`, `aws`, `gcp`, `anthropic`, `openai`, `databricks` |
 | 4 | Instance Type | `GITHUB_SERVER_URL` | github.com, GHEC (`*.ghe.com`), GHES |
 | 5 | BYOK Mode | `COPILOT_PROVIDER_TYPE` | unset (standard), `azure` |
 | 6 | Target Override | `{PROVIDER}_API_TARGET` | Any hostname |
-| 7 | Custom Auth Header | `AWF_{PROVIDER}_AUTH_HEADER` | Any valid HTTP header name |
+| 7 | Custom Auth Header | `AWF_{PROVIDER}_AUTH_HEADER` | Any valid HTTP header name except the reserved trace headers `traceparent`, `tracestate` and `baggage` |
 | 8 | Extra Injection | `AWF_BYOK_EXTRA_HEADERS`, `AWF_BYOK_EXTRA_BODY_FIELDS` | JSON objects |
 
 :::note
@@ -96,7 +97,7 @@ Note: When Azure OIDC is active, the header switches from `api-key:` back to `Au
 
 ### OpenAI Native Workload Identity Federation
 
-When `AWF_AUTH_TYPE=github-oidc` and `AWF_AUTH_PROVIDER=openai`, the sidecar requests a GitHub Actions OIDC token and exchanges it for an OpenAI access token. The short-lived token is cached and refreshed before expiry; it is never passed to the agent.
+When `AWF_AUTH_TYPE=github-oidc` and `AWF_AUTH_PROVIDER=openai`, the sidecar requests a GitHub Actions OIDC token and exchanges it for an OpenAI access token. The short-lived token is cached and refreshed before expiry; it is never passed to the agent. The sidecar caps the exchanged token lifetime at 3600 seconds, even when the exchange returns a longer `expires_in`.
 
 | Setting | Value |
 |---------|-------|
@@ -112,7 +113,7 @@ The API-proxy environment pipeline keeps the federation settings in the sidecar.
 
 ### Custom Auth Header
 
-`AWF_OPENAI_AUTH_HEADER` overrides the header name used for static keys and cloud OIDC tokens. OpenAI native WIF always uses `Authorization: Bearer`, as required by the OpenAI API.
+`AWF_OPENAI_AUTH_HEADER` overrides the header name used for static keys and Azure/GCP OIDC tokens. OpenAI native WIF and Databricks OIDC always use `Authorization: Bearer`. For static keys, `AWF_OPENAI_AUTH_SCHEME` adds a scheme prefix; without a custom header, it selects `Authorization`. The reserved trace headers `traceparent`, `tracestate` and `baggage` are rejected at startup (`Invalid AWF_OPENAI_AUTH_HEADER value: trace context headers are reserved`), because the sidecar controls trace propagation itself.
 
 ---
 
@@ -162,7 +163,9 @@ AWF follows Anthropic's SDK behavior: JWT-bearer `POST /v1/oauth/token` exchange
 
 ### Custom Auth Header
 
-`AWF_ANTHROPIC_AUTH_HEADER` overrides the header name (default: `x-api-key`). Useful for enterprise gateways that expect a different header.
+`AWF_ANTHROPIC_AUTH_HEADER` overrides the header name (default: `x-api-key`). Useful for enterprise gateways that expect a different header. The reserved trace headers `traceparent`, `tracestate` and `baggage` are rejected at startup (`Invalid AWF_ANTHROPIC_AUTH_HEADER value: trace context headers are reserved`).
+
+For static keys, `AWF_ANTHROPIC_AUTH_SCHEME=Bearer` selects `Authorization: ****** unless a custom auth header is set. The equivalent config fields are `apiProxy.targets.anthropic.authScheme` and `authHeader`. A key already prefixed with the selected scheme is not prefixed twice.
 
 ---
 
@@ -172,6 +175,8 @@ AWF follows Anthropic's SDK behavior: JWT-bearer `POST /v1/oauth/token` exchange
 **Implementation:** `containers/api-proxy/providers/copilot.js`, `containers/api-proxy/providers/copilot-auth.js`
 
 ### GitHub OAuth Token (Standard)
+
+The table shows the scheme AWF uses for classic PATs and OAuth tokens. See the override below for other GitHub token types.
 
 | Instance | Env var | Header | Target |
 |----------|---------|--------|--------|
@@ -183,7 +188,7 @@ AWF follows Anthropic's SDK behavior: JWT-bearer `POST /v1/oauth/token` exchange
 :::note[Implementation vs. provider documentation]
 GitHub's [REST API authentication docs](https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api) state that both Bearer-prefixed and token-prefixed Authorization headers are generally accepted for PATs/OAuth tokens (only JWTs strictly require Bearer). The `token` prefix requirement documented here is **AWF-implementation-specific defensive behavior** for Copilot API requests, not a general GitHub REST API rule: the enterprise target (`api.enterprise.githubcopilot.com`) and the business target (`api.business.githubcopilot.com`) return `400 Bad Request: Authorization header is badly formatted` when sent the wrong prefix. AWF detects this via `copilotTargetRequiresGitHubTokenPrefix()` in `copilot-auth.js`, which matches on the specific target hostname or GHES-detection heuristics (`AWF_PLATFORM_TYPE=ghes`, or a `GITHUB_SERVER_URL` that isn't `github.com`/`*.ghe.com`). GHEC data-residency targets (`copilot-api.<subdomain>.ghe.com`) use the standard `Bearer` prefix. BYOK keys always use the `Bearer` prefix regardless of target.
 
-**Fine-grained PAT override:** As of [PR #8038](https://github.com/github/gh-aw-firewall/pull/8038), `COPILOT_GITHUB_TOKEN` values that start with `github_pat_` (fine-grained PATs) always use the `Bearer` prefix, on every Copilot target including GHEC/GHES/Business — they never fall back to `token <value>`, even where classic PATs and OAuth tokens on those targets require it. This override lives in `getGitHubTokenAuthPrefix()` in `copilot-auth.js` and is covered by `copilot-adapter-enterprise.test.js` and `copilot-auth.test.js`.
+**Token type override:** Fine-grained PATs (`github_pat_`) and GitHub App installation tokens (`ghs_`), including Actions job tokens, always use the `Bearer` scheme on every Copilot target. Business and Enterprise reject `token <value>` for these credentials. The rule applies to inference and `/models`.
 :::
 
 Copilot API host requests also include `Copilot-Integration-Id`. The default is `agentic-workflows`; set `COPILOT_INTEGRATION_ID` to override it, or set `GITHUB_COPILOT_INTEGRATION_ID` as a fallback (checked only when `COPILOT_INTEGRATION_ID` is unset) — added in [PR #8038](https://github.com/github/gh-aw-firewall/pull/8038).
@@ -249,6 +254,7 @@ egress to it, the hostname entry is `--allow-domains api.githubcopilot.com`,
 not a URL or `/v1/decisions` path; this permits the host, not only that endpoint.
 No agent allowlist addition is needed for the trusted api-proxy, which is
 [exempt from domain ACLs](./api-proxy-sidecar.md#architecture).
+
 The standalone gh-aw evals job described below is outside AWF, so its egress
 is not controlled by this flag. Allowlisting does not make a PAT acceptable.
 
@@ -275,6 +281,14 @@ logs, not by rewriting the response into a synthetic JSON error. The gh-aw
 client must classify plain text separately; the integration-header fix in
 [gh-aw#75859](https://github.com/github/gh-aw/pull/75859) leaves unsupported-authentication
 diagnostics out of scope.
+
+### `/v1/systemone`
+
+The GitHub Copilot mapping recognizes `microsoft-decision-1-1` on
+`POST /v1/systemone`. System One uses the same credential injection pipeline,
+but its acceptance of Actions job tokens, PATs, or other credentials is not
+verified here. Neither the Decisions observation above nor Foundry System One
+authentication establishes Copilot System One credential eligibility.
 
 ### BYOK (Bring Your Own Key)
 
@@ -561,7 +575,7 @@ When `AWF_AUTH_TYPE=github-oidc` with Copilot:
 :::caution[Agent routing is credential-triggered]
 Cloud OIDC configuration can initialize credentials in the sidecar, but the agent's OpenAI and Copilot base URLs/placeholders are currently configured only when the corresponding static OpenAI/Copilot credential is present. Treat Azure, GCP, and AWS OIDC support for OpenAI/Copilot as sidecar authentication capability rather than a complete keyless agent-routing path until OIDC-aware agent routing is implemented for those adapters.
 
-OpenAI native WIF (`isOpenAiOidcConfigured()`), Anthropic WIF (`shouldProxyAnthropic()` recognizes `AWF_AUTH_PROVIDER=anthropic`), and GCP WIF for Gemini and Vertex AI (`isGcpOidcConfigured()` in `gemini-credential-env.ts`/`vertex-credential-env.ts`, added in [PR #8888](https://github.com/github/gh-aw-firewall/pull/8888)) set agent base-URL/placeholder env vars from OIDC config alone, without a static key. GCP OIDC routing for **Copilot** specifically remains credential-triggered only; `buildCopilotCredentialEnv()` does not check `isGcpOidcConfigured()`.
+OpenAI native WIF (`isOpenAiOidcConfigured()`), Anthropic WIF (`shouldProxyAnthropic()` recognizes `AWF_AUTH_PROVIDER=anthropic`), and GCP WIF for Gemini and Vertex AI (`isGcpOidcConfigured()` in `gemini-credential-env.ts`/`vertex-credential-env.ts`, added in [PR #8888](https://github.com/github/gh-aw-firewall/pull/8888)) set agent base-URL/placeholder env vars from OIDC config alone, without a static key. Azure OIDC does not set OpenAI agent routing. GCP OIDC routing for **Copilot** specifically remains credential-triggered only; `buildCopilotCredentialEnv()` does not check `isGcpOidcConfigured()`.
 :::
 
 :::note[AWS OIDC + Copilot]
@@ -671,6 +685,30 @@ accounting](environment.md#azure-foundry-decision-and-openai-compatible-endpoint
 
 ---
 
+## Provider: Databricks
+
+Databricks model APIs, including Unity Gateway, use the OpenAI or Anthropic
+adapter with an explicit workspace target and API base path.
+
+| Auth mode | Configuration | Header sent upstream |
+|-----------|---------------|----------------------|
+| Static token | `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, with the corresponding target's `authScheme: Bearer` | `Authorization: ****** (or the configured `authHeader`) |
+| GitHub OIDC | `AWF_AUTH_TYPE=github-oidc`, `AWF_AUTH_PROVIDER=databricks` | `Authorization: ****** |
+
+Unity Gateway's Anthropic endpoint requires bearer authorization, not
+`x-api-key`. Store the raw token as the static credential and set `authScheme`
+rather than putting `Bearer` in the secret. Already-prefixed secrets remain
+compatible. Databricks OIDC does not add Anthropic's `oauth-2025-04-20` beta.
+
+Keyless Databricks configuration enables the corresponding agent-side
+`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` and non-secret placeholders only for
+explicitly configured, eligible upstreams. Runtime OIDC capabilities and
+exchanged tokens remain exclusively in the sidecar.
+
+**Official docs:** [Unity Gateway](https://docs.databricks.com/aws/en/unity-gateway/concepts) · [OAuth token federation](https://docs.databricks.com/aws/en/dev-tools/auth/oauth-federation-exchange)
+
+---
+
 ## OIDC Providers
 
 All OIDC flows require GitHub Actions runtime tokens:
@@ -679,7 +717,11 @@ All OIDC flows require GitHub Actions runtime tokens:
 
 Documentation audits treat both as non-observable credentials: they verify `id-token: write` and sidecar configuration but never request or print either value, a minted JWT, or exchanged cloud credentials.
 
-AWF forwards these variables to the api-proxy sidecar in `github-oidc` mode, and also when `GH_AW_OTLP_WORKLOAD_IDENTITY` is configured to enable OIDC workload identity for the OTLP trace exporter; both cases exclude the variables from the agent container. GitHub Agentic Workflows independently passes them from its runner-owned **Start MCP Gateway** step directly to the MCP gateway when a remote HTTP MCP server uses `auth.type: github-oidc`; AWF does not launch or configure that gateway. [github/gh-aw#50053](https://github.com/github/gh-aw/issues/50053) is resolved by [github/gh-aw#50054](https://github.com/github/gh-aw/pull/50054), which enforces this boundary.
+AWF forwards these variables to the api-proxy sidecar in `github-oidc` mode, and also when `GH_AW_OTLP_WORKLOAD_IDENTITY` is configured to enable OIDC workload identity for the OTLP trace exporter (`buildOtelEnv()` in `src/services/api-proxy-env-config.ts`); both cases exclude the variables from the agent container. GitHub Agentic Workflows independently passes them from its runner-owned **Start MCP Gateway** step directly to the MCP gateway when a remote HTTP MCP server uses `auth.type: github-oidc`; AWF does not launch or configure that gateway. [github/gh-aw#50053](https://github.com/github/gh-aw/issues/50053) is resolved by [github/gh-aw#50054](https://github.com/github/gh-aw/pull/50054), which enforces this boundary.
+
+### Cloud OIDC target binding
+
+Azure, AWS, GCP and Databricks OIDC credentials (`AWF_AUTH_PROVIDER=azure|aws|gcp|databricks`) are attached only to an adapter whose upstream is an explicitly configured target (`COPILOT_PROVIDER_BASE_URL`, `*_API_TARGET`, or, for GCP only, the default Gemini/Vertex endpoints when no target is set). Databricks has no default-endpoint exception: it needs at least one explicit OpenAI, Anthropic, or Copilot target, and every explicit target (including `COPILOT_PROVIDER_BASE_URL`) must match the `AWF_AUTH_DATABRICKS_HOST` origin. They are never attached to `api.openai.com`, `api.anthropic.com`, `*.githubcopilot.com` or `copilot-api.*.ghe.com`. Adapter selection is checked first: an unselected/default adapter or one whose target does not match the selected origin logs `cloud_oidc_not_bound`, does not initialize cloud OIDC, and may still use a static credential. A selected Databricks target that fails the workspace-origin check logs `cloud_oidc_target_refused` and disables static-key fallback. See [Cloud OIDC target binding](api-proxy-sidecar.md#cloud-oidc-target-binding) and registry finding `AUTH-008`.
 
 ### Azure (Entra ID)
 
@@ -756,6 +798,30 @@ When both project and location are set, native `v1`/`v1beta1` Vertex model paths
 
 **Official references:** [Anthropic WIF documentation](https://platform.claude.com/docs/en/manage-claude/workload-identity-federation) · [Anthropic TypeScript SDK credential constants](https://raw.githubusercontent.com/anthropics/anthropic-sdk-typescript/3b45cd3b69c956ac63384fdb09ce1d8109f3fa80/src/lib/credentials/types.ts)
 
+### Databricks (OAuth token federation)
+
+| Config | Env Var | Required |
+|--------|---------|----------|
+| HTTPS workspace origin | `AWF_AUTH_DATABRICKS_HOST` | ✅ |
+| Service-principal application ID | `AWF_AUTH_DATABRICKS_CLIENT_ID` | ❌ (omit for account-wide federation policies) |
+| Federation-policy audience | `AWF_AUTH_OIDC_AUDIENCE` | ✅ (no default; typically the Databricks account ID) |
+
+**Token exchange:** `POST <workspace>/oidc/v1/token`, form-encoded RFC 8693
+token exchange with `scope=all-apis` and optional `client_id`.
+
+**Lifetime:** No refresh token is issued. AWF refreshes at 75% of the remaining
+cached lifetime, bounded by the GitHub JWT expiry and a conservative
+five-minute cap, including short-lived tokens.
+
+**Target binding:** Explicit upstreams only, with the same origin binding and
+first-party-host exclusions as Azure/AWS/GCP, additionally requiring the
+workspace origin to match. Databricks tokens always use
+`Authorization: Bearer`, even when `authHeader` is configured.
+
+**Implementation:** `containers/api-proxy/databricks-oidc-token-provider.js`
+
+**Official docs:** [OAuth token federation](https://docs.databricks.com/aws/en/dev-tools/auth/oauth-federation-exchange)
+
 ---
 
 ## GitHub Instance Types
@@ -780,14 +846,26 @@ GITHUB_SERVER_URL → deriveCopilotApiTarget():
 | `api.enterprise.githubcopilot.com` | GitHub token (classic PAT/OAuth) | `token <value>` |
 | `api.business.githubcopilot.com` | GitHub token (classic PAT/OAuth) | `token <value>` |
 | Any target | GitHub token (fine-grained PAT, `github_pat_*`) | `Bearer <value>` (always, since [PR #8038](https://github.com/github/gh-aw-firewall/pull/8038)) |
+| Any target | GitHub App installation token (`ghs_*`), including the Actions job token | `Bearer <value>` (always) |
 | Any target | BYOK key | `Bearer <key>` (always) |
 | Any target | OIDC token | `Bearer <token>` (always) |
 
-The `token` prefix is used for classic PAT/OAuth GitHub tokens on the enterprise and business Copilot targets, or when GHES is otherwise detected (see `copilotTargetRequiresGitHubTokenPrefix()` in `copilot-auth.js`). GHEC data-residency targets use the standard `Bearer` prefix. BYOK and OIDC always use the standard prefix. As noted above, this is AWF-implementation-specific behavior driven by observed `400` errors from those targets — not a general GitHub REST API requirement. Fine-grained PATs (`github_pat_*`) are detected via `getGitHubTokenAuthPrefix()` and always use `Bearer`, overriding the target-based rule above.
+AWF uses the `token` prefix for classic PATs and OAuth tokens on the Enterprise and Business Copilot targets or when GHES is otherwise detected. GHEC data-residency targets use the standard `Bearer` prefix. Fine-grained PATs and GitHub App installation tokens always use `Bearer`, overriding the target-based rule. BYOK and OIDC also always use `Bearer`.
 
 ---
 
 ## Custom Headers & Injection
+
+### Trusted LLM service secret headers (`trustedService`)
+
+For OpenAI and Anthropic, `apiProxy.targets.<provider>.trustedService` routes the sidecar to a caller-managed HTTPS service instead of the provider host (`readTrustedService()` in `containers/api-proxy/trusted-service.js`). The service is an upstream of the API proxy and is never selected by an agent-supplied URL or header.
+
+| Setting | Meaning |
+|---------|---------|
+| `endpoint` | Exact HTTPS endpoint on a dotted, non-IP hostname (no `localhost`, `.local`, or `.internal` names); optional path prefix only |
+| `secretHeaders` | Map of supplemental header name → **runner environment variable name** (never a literal value) |
+
+AWF rejects reserved authentication, routing, framing, and hop-by-hop headers, the configured provider authentication header, and case-insensitive duplicates. Secret source variables are excluded from the agent, and resolved values are never written to configuration, reflection, diagnostics, or logs. AWS and GCP OIDC request signing are not supported with this contract. See the [trusted-service contract](awf-config-spec.md#910-trusted-llm-services).
 
 ### Protected Headers (cannot be overridden)
 

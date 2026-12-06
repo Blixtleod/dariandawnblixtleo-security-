@@ -27,6 +27,8 @@ const {
 const {
   keyValidationResults,
   cachedModels,
+  getProviderDiscoveryState,
+  waitForProviderDiscovery,
   getRuntimeModels,
   getRuntimeCatalogSnapshot,
   configureKeyValidation,
@@ -199,9 +201,18 @@ function buildModelsSnapshot() {
       cachedModels,
       filteredAliases,
       getRuntimeCatalogSnapshot(),
+      {
+        routingModelMetadata: Object.fromEntries(
+          registeredAdapters.map(adapter => [adapter.name, getRuntimeModels(adapter.name) || []]),
+        ),
+        modelsFetchComplete: isModelFetchComplete(),
+        routingEndpointScope: routing?.getConfiguredEndpointScope?.() ?? null,
+      },
     ),
   };
 }
+
+let pricingCatalogueReady = null;
 
 const { healthResponse, reflectEndpoints, handleManagementEndpoint } = createManagementHandlers({
   getAdapters: () => registeredAdapters,
@@ -211,6 +222,9 @@ const { healthResponse, reflectEndpoints, handleManagementEndpoint } = createMan
     registeredAdapters.map(adapter => [adapter.name, getRuntimeModels(adapter.name) || []]),
   ),
   isModelFetchComplete: () => isModelFetchComplete(),
+  getProviderDiscoveryState: provider => getProviderDiscoveryState(provider),
+  waitForProviderDiscovery: (provider, timeoutMs, signal) => waitForProviderDiscovery(provider, timeoutMs, signal),
+  waitForPricingCatalogue: () => pricingCatalogueReady,
   getKeyValidationState: () => ({ complete: isKeyValidationComplete(), results: keyValidationResults }),
   getLimiter: () => limiter,
   httpsProxy: HTTPS_PROXY,
@@ -224,6 +238,7 @@ const { healthResponse, reflectEndpoints, handleManagementEndpoint } = createMan
   getMaxCacheMissesUsage: () => getMaxCacheMissesReflectState(),
   getPermissionDeniedUsage: () => getPermissionDeniedReflectState(),
   getRoutingState: () => routing?.getReflectState() ?? null,
+  getRoutingEndpointScope: () => routing?.getConfiguredEndpointScope?.() ?? null,
   diagnosticsContext,
   getRecentModelDecisions: () => modelDecisionObservation.getRecent(),
   modelBudgetEnabled: Boolean(process.env.AWF_ENCLAVE_AGENT_MODEL_BUDGET_SECRET),
@@ -239,6 +254,7 @@ function writeModelsJson(logDir) {
 }
 
 function createProviderServer(adapter, catalogueReady) {
+  if (catalogueReady && !pricingCatalogueReady) pricingCatalogueReady = catalogueReady;
   return createProviderServerFactory(adapter, {
     handleManagementEndpoint,
     reflectEndpoints,

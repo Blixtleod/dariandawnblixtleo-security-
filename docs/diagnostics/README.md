@@ -221,6 +221,7 @@ remain `unknown` unless independently established.
 | CI-004 | Merged [#11194](https://github.com/github/gh-aw-firewall/pull/11194), regression finalization gates and collector projection tests: validated invocation results are separate from post-success audit/cleanup failures, with audit retained outside the AWF work directory. |
 | CI-005 | Merged [#11158](https://github.com/github/gh-aw-firewall/pull/11158) / [#11191](https://github.com/github/gh-aw-firewall/pull/11191), regression evidence collector and host/guest harness tests: standalone completion-marker evidence and persisted Codex routing audit are independently classified. |
 | CI-006 | Merged [#11222](https://github.com/github/gh-aw-firewall/pull/11222), Claude unattended policy and enclave session-diagnostics tests: invalid startup options retain a finite classification in protected diagnostics without raw stderr. |
+| CI-008 | Merged [#11317](https://github.com/github/gh-aw-firewall/pull/11317) / [#11318](https://github.com/github/gh-aw-firewall/pull/11318) / [#11314](https://github.com/github/gh-aw-firewall/pull/11314), [#11311](https://github.com/github/gh-aw-firewall/pull/11311) / [#11383](https://github.com/github/gh-aw-firewall/pull/11383), [#11473](https://github.com/github/gh-aw-firewall/pull/11473) / [#11569](https://github.com/github/gh-aw-firewall/pull/11569), smoke image-preparation, installer-retry and published-release patch tests: pre-agent setup failures are classified by step (prepared images, installer download, published-release image mode) and are distinct from engine exit or provider failures. |
 | A4, RT-001, NET-002 | Corrected misleading probes: an Alpine probe container does not identify daemon libc; daemon default does not establish explicit runtime selection; chroot DNS and transient Squid failures need distinct checks. Current `config-sections.ts` uses a 10-second DNS timeout, not the 5 seconds in historical [#8171](https://github.com/github/gh-aw-firewall/pull/8171). |
 
 ## Agent entry point
@@ -250,21 +251,39 @@ npm run diagnostics:freshness -- --as-of 2026-11-09 # reproducible UTC deadline 
 | A1 | runner | Bind-mounted files are missing inside containers on ARC / DinD split filesystems | workaround | [`findings/runner/A1.json`](./findings/runner/A1.json) |
 | A28 | runner | ARC/DinD streaming logs target a read-only parent mount | workaround | [`findings/runner/A28.json`](./findings/runner/A28.json) |
 | A29 | runner | ARC/DinD api-proxy token-usage log not found at /tmp/gh-aw | workaround | [`findings/runner/A29.json`](./findings/runner/A29.json) |
+| A30 | runner | ARC/DinD startup aborts on an optional NODE_EXTRA_CA_CERTS path not staged in the chroot | fixed | [`findings/runner/A30.json`](./findings/runner/A30.json) |
+| A31 | runner | Host TMPDIR discarded by --env-all can redirect Copilot session state outside /tmp/gh-aw on ARC/DinD | fixed | [`findings/runner/A31.json`](./findings/runner/A31.json) |
 | A4 | runner | capsh, /bin/bash, or node missing inside the DinD chroot | workaround | [`findings/runner/A4.json`](./findings/runner/A4.json) |
 | B36 | runner | setup-uv paths under RUNNER_TEMP are unwritable with --env-all | fixed | [`findings/runner/B36.json`](./findings/runner/B36.json) |
+| B37 | runner | No-sudo self-hosted VM blocked by gh-aw compiler and setup commands | unresolved | [`findings/runner/B37.json`](./findings/runner/B37.json) |
+| C11 | runner | GHE.com installs fail with 401 when public github.com release and attestation lookups carry an enterprise token | fixed | [`findings/runner/C11.json`](./findings/runner/C11.json) |
 | RT-001 | runtime | Alternative container runtime rejects the AWF agent container configuration | needs-evidence | [`findings/runtime/RT-001.json`](./findings/runtime/RT-001.json) |
 | RT-002 | runtime | Cloud Hypervisor enclave storage inherits shared mount propagation | fixed | [`findings/runtime/RT-002.json`](./findings/runtime/RT-002.json) |
 | RT-003 | runtime | Shared enclave rootfs exceeds the host verification storage ceiling | fixed | [`findings/runtime/RT-003.json`](./findings/runtime/RT-003.json) |
 | RT-004 | runtime | Cloud Hypervisor enclave transcript writer fails session-log preflight | fixed | [`findings/runtime/RT-004.json`](./findings/runtime/RT-004.json) |
+| RT-005 | runtime | JVM HTTPS fails after the chroot CA overlay hides Adoptium or Debian JDK cacerts targets | fixed | [`findings/runtime/RT-005.json`](./findings/runtime/RT-005.json) |
+| RT-006 | runtime | ARC DinD agent startup aborts on an inherited NODE_EXTRA_CA_CERTS path absent from the chroot | fixed | [`findings/runtime/RT-006.json`](./findings/runtime/RT-006.json) |
+| RT-007 | runtime | Host TMPDIR is filtered when forwarding the environment into the sandbox | workaround | [`findings/runtime/RT-007.json`](./findings/runtime/RT-007.json) |
+| RT-008 | runtime | Private host socket isolation fails closed on unsupported runtime topology | unresolved | [`findings/runtime/RT-008.json`](./findings/runtime/RT-008.json) |
 | NET-001 | network | Squid denies a request because the domain is not in the allowlist | workaround | [`findings/network/NET-001.json`](./findings/network/NET-001.json) |
 | NET-002 | network | DNS resolution fails because the resolver is not in the trusted DNS server list | workaround | [`findings/network/NET-002.json`](./findings/network/NET-002.json) |
 | NET-003 | network | Custom provider upstream port is lost or rejected by Squid | fixed | [`findings/network/NET-003.json`](./findings/network/NET-003.json) |
 | NET-004 | network | Proxy-unaware HTTPS client sends raw TLS to the forward proxy | workaround | [`findings/network/NET-004.json`](./findings/network/NET-004.json) |
 | NET-005 | network | Published host-service port is rejected after Docker DNAT despite --allow-host-service-ports | fixed | [`findings/network/NET-005.json`](./findings/network/NET-005.json) |
+| NET-006 | network | awf-net subnet collides with host or cluster DNS resolver or routes | workaround | [`findings/network/NET-006.json`](./findings/network/NET-006.json) |
+| NET-007 | network | Compose refuses to start because a leftover awf-net belongs to another project | fixed | [`findings/network/NET-007.json`](./findings/network/NET-007.json) |
+| NET-008 | network | Denied hostname lookups reach the resolver because a Squid IP exception resolves names | fixed | [`findings/network/NET-008.json`](./findings/network/NET-008.json) |
+| NET-009 | network | Network-isolation egress fails with HIER_NONE after the host accepts Tailscale routes | workaround | [`findings/network/NET-009.json`](./findings/network/NET-009.json) |
+| NET-010 | network | Domain allowlist entry rejected before startup | workaround | [`findings/network/NET-010.json`](./findings/network/NET-010.json) |
+| NET-011 | network | awf-net remains after teardown because a topology-attached peer is still connected | fixed | [`findings/network/NET-011.json`](./findings/network/NET-011.json) |
 | AUTH-001 | auth | Enterprise or Business Copilot target rejects the Authorization header prefix | fixed | [`findings/auth/AUTH-001.json`](./findings/auth/AUTH-001.json) |
 | AUTH-002 | auth | API-proxy OIDC mode is configured but the Actions token request variables are missing | workaround | [`findings/auth/AUTH-002.json`](./findings/auth/AUTH-002.json) |
 | AUTH-003 | auth | gh-aw-launched HTTP MCP GitHub server fails the OIDC boundary check | workaround | [`findings/auth/AUTH-003.json`](./findings/auth/AUTH-003.json) |
 | AUTH-004 | auth | Primary API-proxy OIDC initialization races Squid readiness | fixed | [`findings/auth/AUTH-004.json`](./findings/auth/AUTH-004.json) |
+| AUTH-005 | auth | API-proxy refuses an upstream response it cannot safely inspect for credential echoes | workaround | [`findings/auth/AUTH-005.json`](./findings/auth/AUTH-005.json) |
+| AUTH-006 | auth | Copilot /v1/decisions rejects a personal access token with a plain-text HTTP 400 | workaround | [`findings/auth/AUTH-006.json`](./findings/auth/AUTH-006.json) |
+| AUTH-007 | auth | Config-file apiProxy.auth.provider rejects openai although the runtime supports OpenAI native WIF | unresolved | [`findings/auth/AUTH-007.json`](./findings/auth/AUTH-007.json) |
+| AUTH-008 | auth | Azure, AWS, GCP or Databricks OIDC is configured but the API-proxy adapter does not bind it to its upstream | workaround | [`findings/auth/AUTH-008.json`](./findings/auth/AUTH-008.json) |
 | CI-001 | ci | gh-aw safe-output step fails because the emitted payload violates the declared contract | workaround | [`findings/ci/CI-001.json`](./findings/ci/CI-001.json) |
 | CI-002 | ci | Compiler-owned enclave gateway is unavailable or violates the handoff contract | workaround | [`findings/ci/CI-002.json`](./findings/ci/CI-002.json) |
 | CI-003 | ci | Cloud Hypervisor regression admission rejects a regional Actions OIDC endpoint | fixed | [`findings/ci/CI-003.json`](./findings/ci/CI-003.json) |
@@ -272,6 +291,11 @@ npm run diagnostics:freshness -- --as-of 2026-11-09 # reproducible UTC deadline 
 | CI-005 | ci | Daily agent regression rejects an exit-0 run at a completion or routing evidence gate | fixed | [`findings/ci/CI-005.json`](./findings/ci/CI-005.json) |
 | CI-006 | ci | Claude enclave agent exits 1 before initialization with an invalid launch option | fixed | [`findings/ci/CI-006.json`](./findings/ci/CI-006.json) |
 | CI-007 | ci | Prestarted enclave gateway cannot resolve the private enclave service after network attachment | fixed | [`findings/ci/CI-007.json`](./findings/ci/CI-007.json) |
+| CI-008 | ci | Agentic workflow fails in pre-agent setup before the engine starts | fixed | [`findings/ci/CI-008.json`](./findings/ci/CI-008.json) |
+| CI-009 | ci | Supply-chain PR-image scan is cancelled at its job timeout during a slow package-mirror build | workaround | [`findings/ci/CI-009.json`](./findings/ci/CI-009.json) |
+| CI-010 | ci | Codex enclave exits 0 but its shell tool fails in nested bubblewrap | fixed | [`findings/ci/CI-010.json`](./findings/ci/CI-010.json) |
+| CI-011 | ci | Daily primary-agent regression fails at the guest credential or Codex invocation contract | fixed | [`findings/ci/CI-011.json`](./findings/ci/CI-011.json) |
+| CI-012 | ci | Agentic workflow exits 0 without a terminal safe output, so completion is unconfirmed | fixed | [`findings/ci/CI-012.json`](./findings/ci/CI-012.json) |
 | SEC-001 | security | Suspected isolation or credential-boundary regression must go to security review, not a bypass | needs-evidence | [`findings/security/SEC-001.json`](./findings/security/SEC-001.json) |
 
 ### Symptom lookup
@@ -288,12 +312,21 @@ npm run diagnostics:freshness -- --as-of 2026-11-09 # reproducible UTC deadline 
 | token-usage.jsonl is missing for post-run consumers on arc-dind | A29 | runner | workaround |
 | gh-aw.aic / gen_ai.usage.* telemetry is absent on arc-dind | A29 | runner | workaround |
 | The run succeeds but token-usage telemetry is missing | A29 | runner | workaround |
+| AWF trust policy: missing CA input | A30 | runner | fixed |
+| Startup aborts before the agent runs | A30 | runner | fixed |
+| EACCES writing Copilot session state | A31 | runner | fixed |
+| Host TMPDIR is not forwarded by --env-all | A31 | runner | fixed |
 | capsh: not found | A4 | runner | workaround |
 | /bin/bash: no such file or directory during chroot startup | A4 | runner | workaround |
 | node: not found when the harness binary starts | A4 | runner | workaround |
 | uv Permission denied under UV_CACHE_DIR | B36 | runner | fixed |
 | uv Permission denied under UV_PYTHON_INSTALL_DIR | B36 | runner | fixed |
 | The agent repeatedly chooses its own uv cache directory | B36 | runner | fixed |
+| sudo -n fails removing root-owned /tmp/gh-aw during setup or cleanup | B37 | runner | unresolved |
+| Copilot or threat-detect installer calls sudo because the compiled command lacks --rootless | B37 | runner | unresolved |
+| MCP gateway or safeoutputs container cannot read runner-owned mode 0600 config | B37 | runner | unresolved |
+| 401 from api.github.com release or attestation lookups | C11 | runner | fixed |
+| Release provenance lookup failed | C11 | runner | fixed |
 | OCI runtime create failed | RT-001 | runtime | needs-evidence |
 | unknown capability reported by the container runtime at start | RT-001 | runtime | needs-evidence |
 | unsupported mount reported by the container runtime at start | RT-001 | runtime | needs-evidence |
@@ -304,6 +337,18 @@ npm run diagnostics:freshness -- --as-of 2026-11-09 # reproducible UTC deadline 
 | Cloud Hypervisor enclave stops before rootfs-digest and rootfs-attestation | RT-003 | runtime | fixed |
 | preflight-session-log permission-denied | RT-004 | runtime | fixed |
 | session-log preflight fails before the enclave engine launches | RT-004 | runtime | fixed |
+| trustAnchors parameter must be non-empty | RT-005 | runtime | fixed |
+| JDK cacerts symlink target is missing inside the agent chroot | RT-005 | runtime | fixed |
+| AWF trust policy: missing CA input | RT-006 | runtime | fixed |
+| `[entrypoint][WARN] NODE_EXTRA_CA_CERTS=<path>` is not visible in the agent chroot | RT-006 | runtime | fixed |
+| EACCES while a tool writes temporary or session state | RT-007 | runtime | workaround |
+| Host TMPDIR is not forwarded by --env-all | RT-007 | runtime | workaround |
+| the sandbox uses private temporary storage | RT-007 | runtime | workaround |
+| Private host socket isolation could not be established: requires privileged host inspection with local Linux Docker/runc | RT-008 | runtime | unresolved |
+| Private host socket isolation could not be established: host access could expose Docker control endpoints | RT-008 | runtime | unresolved |
+| Private host socket isolation could not be established: agent image does not support the pre-PATH chroot gate | RT-008 | runtime | unresolved |
+| Private host socket isolation was not established; agent not started. | RT-008 | runtime | unresolved |
+| The agent container never runs its command while --private-host-socket-dir is set | RT-008 | runtime | unresolved |
 | TCP_DENIED | NET-001 | network | workaround |
 | 403 Forbidden returned by the proxy for an outbound request | NET-001 | network | workaround |
 | curl: (56) Received HTTP code 403 from proxy after CONNECT | NET-001 | network | workaround |
@@ -316,6 +361,23 @@ npm run diagnostics:freshness -- --as-of 2026-11-09 # reproducible UTC deadline 
 | Raw ClientHello reaches Squid instead of an HTTP CONNECT request | NET-004 | network | workaround |
 | Connection to a host-published service (for example Redis or PostgreSQL) through the host gateway is rejected or times out | NET-005 | network | fixed |
 | The port is listed in --allow-host-service-ports but a connectivity check still fails | NET-005 | network | fixed |
+| Every CONNECT fails with 503 HIER_NONE after startup on OpenShift or ARO | NET-006 | network | workaround |
+| The awf-net subnet contains the DNS resolver(s) | NET-006 | network | workaround |
+| The awf-net subnet overlaps existing host route(s) | NET-006 | network | workaround |
+| a network with name awf-net exists but was not created for project "awf-<timestamp>" | NET-007 | network | fixed |
+| Compose fails before the agent or Squid starts, after a previous run was killed or timed out | NET-007 | network | fixed |
+| Resolver or DNS-policy logs show lookups for a hostname the agent was denied (TCP_DENIED / 403) in default mode | NET-008 | network | fixed |
+| A hostname is refused by Squid but its name still appears in DNS telemetry | NET-008 | network | fixed |
+| Every CONNECT to an allowlisted API host fails with 503 TCP_TUNNEL:HIER_NONE and an empty server field (-:-) in network-isolation (topology) mode | NET-009 | network | workaround |
+| The same workflow succeeds in host-access mode, or in isolation mode when no Tailscale step runs | NET-009 | network | workaround |
+| Agent retries report 503 Service Unavailable from the model endpoint while the allowlist already contains the host | NET-009 | network | workaround |
+| ports are not supported in domain entries | NET-010 | network | workaround |
+| URL paths and queries are not supported in domain entries | NET-010 | network | workaround |
+| unsupported scheme | NET-010 | network | workaround |
+| user information is not supported | NET-010 | network | workaround |
+| AWF resources remain (network:awf-net). Lease retained | NET-011 | network | fixed |
+| docker compose down cannot remove awf-net because the network is still in use after the agent, detection and safe outputs succeeded | NET-011 | network | fixed |
+| An empty awf-net is left on a self-hosted runner after the MCP gateway container was stopped | NET-011 | network | fixed |
 | 400 Bad Request: Authorization header is badly formatted | AUTH-001 | auth | fixed |
 | Copilot requests fail immediately against api.enterprise.githubcopilot.com or api.business.githubcopilot.com | AUTH-001 | auth | fixed |
 | api-proxy reports that no OIDC token could be minted | AUTH-002 | auth | workaround |
@@ -326,6 +388,16 @@ npm run diagnostics:freshness -- --as-of 2026-11-09 # reproducible UTC deadline 
 | MCP GitHub tool calls fail while provider inference still works | AUTH-003 | auth | workaround |
 | Anthropic OIDC initialization fails until the API-proxy token retry | AUTH-004 | auth | fixed |
 | Agent exhausts early 503 retries while the API proxy has no token | AUTH-004 | auth | fixed |
+| Client receives 502 with error "Upstream response could not be safely inspected" | AUTH-005 | auth | workaround |
+| Client message "Unsupported upstream response content encoding" | AUTH-005 | auth | workaround |
+| Upstream response is aborted mid-stream with a request_error log event while the provider is healthy | AUTH-005 | auth | workaround |
+| Copilot Decisions (evals) request using the reported fine-grained PAT returns HTTP 400 with a plain-text body containing "Personal Access Tokens are not supported for this endpoint" | AUTH-006 | auth | workaround |
+| A standalone gh-aw evals judge fails as an opaque "Decisions request failed (HTTP 400)" and the run stays green | AUTH-006 | auth | workaround |
+| The same 400 occurs for every model name, including invalid ones, because the token is rejected before model validation | AUTH-006 | auth | workaround |
+| awf config validation reports that config.apiProxy.auth.provider must be one of azure, aws, gcp, anthropic, databricks (openai is absent from the list) | AUTH-007 | auth | unresolved |
+| OpenAI native WIF works when AWF_AUTH_PROVIDER=openai is set in the environment but fails when the same value is set through the AWF config file | AUTH-007 | auth | unresolved |
+| Provider requests fail with 404 "OpenAI proxy not configured" (or the equivalent not-configured response) although AWF_AUTH_TYPE=github-oidc and AWF_AUTH_PROVIDER=azure, aws, gcp or databricks are set | AUTH-008 | auth | workaround |
+| The api-proxy logs cloud_oidc_not_bound (info) for an unselected adapter or a target that does not match the selected origin, or cloud_oidc_target_refused (warn) for a selected target refused by first-party or Databricks workspace-origin checks | AUTH-008 | auth | workaround |
 | safe output validation failed in the workflow run | CI-001 | ci | workaround |
 | The agent job succeeds but the safe-output collection step exits non-zero | CI-001 | ci | workaround |
 | create-pull-request rejected: file not in allowed-files | CI-001 | ci | workaround |
@@ -342,6 +414,24 @@ npm run diagnostics:freshness -- --as-of 2026-11-09 # reproducible UTC deadline 
 | Enclave regression stops at gateway attachment before the agent starts | CI-007 | ci | fixed |
 | Smoke enclave job times out because the gateway cannot resolve awf-enclave-mcp | CI-007 | ci | fixed |
 | Host preflight gateway-attachment fails at network-membership | CI-007 | ci | fixed |
+| Agentic workflow reports an engine crash or incomplete result although the agent never started | CI-008 | ci | fixed |
+| Install GitHub Copilot CLI step fails after repeated HTTP 504 responses while downloading the checksum manifest | CI-008 | ci | fixed |
+| Smoke workflow exhausts its execution timeout during a cold local Docker image build | CI-008 | ci | fixed |
+| AWF invocation combines a compiler-pinned image manifest with --build-local | CI-008 | ci | fixed |
+| Maintenance workflow npm ci fails certificate verification against a blocked package mirror | CI-008 | ci | fixed |
+| Supply Chain Scan image-scans job cancelled after exhausting its 40-minute timeout | CI-009 | ci | workaround |
+| PR-image scan stops during a container image build rather than at a Grype High/Critical finding | CI-009 | ci | workaround |
+| Slow apt index or package downloads dominate a build-tools image layer | CI-009 | ci | workaround |
+| bwrap: Failed to make / slave: Operation not permitted | CI-010 | ci | fixed |
+| Codex enclave agent exit 0 with failure category result-empty | CI-010 | ci | fixed |
+| Codex inference succeeds but the diagnostic shell command never runs | CI-010 | ci | fixed |
+| Copilot credential is not isolated | CI-011 | ci | fixed |
+| Copilot placeholder contract is unavailable | CI-011 | ci | fixed |
+| Codex regression stalls on inherited stdin | CI-011 | ci | fixed |
+| Codex attempts direct OpenAI inference with a placeholder credential under Cloud Hypervisor or NVX | CI-011 | ci | fixed |
+| Failure classification: missing_terminal_safe_output with driver exit code 0 | CI-012 | ci | fixed |
+| Safe-output MCP calls observed: 0 although the agent finished with a text response | CI-012 | ci | fixed |
+| Scheduled optimizer run finishes with no issue, no noop and no report_incomplete | CI-012 | ci | fixed |
 | The agent container can reach a domain that is not allowlisted | SEC-001 | security | needs-evidence |
 | A provider credential is observable inside the agent environment while the api-proxy is enabled | SEC-001 | security | needs-evidence |
 | Egress succeeds without a corresponding Squid access-log entry | SEC-001 | security | needs-evidence |

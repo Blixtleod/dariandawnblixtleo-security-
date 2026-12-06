@@ -6,7 +6,7 @@ This specification defines the configuration model, processing rules, and
 environment semantics for the Agentic Workflow Firewall (AWF). It is the
 normative reference for:
 
-- the `awf` CLI runtime (`--config`)
+- the `awf` CLI runtime (`--config` or `AWF_CONFIG`)
 - tooling that compiles workflows into AWF invocations (e.g., `gh-aw`)
 - IDE and static-analysis validation via JSON Schema
 
@@ -38,11 +38,16 @@ document and MUST reject every non-conforming one.
 
 ## 2. Processing Model
 
-When the user invokes `awf --config <path|-> -- <command>`, a conforming
+When the user supplies configuration for `awf -- <command>`, a conforming
 implementation MUST execute the following steps in order:
 
-1. If `<path>` is `-`, read configuration bytes from standard input.
+1. Select the configuration source:
+   - An explicit `--config <path|->` selects a file, or standard input when
+     `<path>` is `-`, ignoring `AWF_CONFIG`.
+   - Otherwise, read JSON text directly from the host `AWF_CONFIG` environment
+     variable. An unset, empty, or whitespace-only variable supplies no document.
 2. Determine the serialisation format:
+   - For `AWF_CONFIG`, parse strictly as JSON, with no YAML or base64 decoding.
    - If `<path>` ends with `.json`, parse as JSON.
    - If `<path>` ends with `.yaml` or `.yml`, parse as YAML.
    - Otherwise, attempt JSON first; if that fails, attempt YAML.
@@ -57,8 +62,13 @@ The effective value for any configuration parameter SHALL be determined by
 the following precedence order (highest wins):
 
 1. Explicit CLI flags
-2. Config file (`--config`)
-3. AWF internal defaults
+2. Explicit config file or stdin (`--config`)
+3. Host JSON configuration (`AWF_CONFIG`)
+4. AWF internal defaults
+
+The file/stdin and environment documents MUST NOT be merged: an explicit
+`--config` source completely replaces `AWF_CONFIG`, even when loading that
+explicit source fails.
 
 > **Note:** This model enables reusable, checked-in configuration files
 > with environment-specific CLI overrides.
@@ -104,8 +114,9 @@ mounts read-only.
 
 AWF-owned agent log and session-state mounts and required virtual devices remain
 writable so the sandbox can operate. `filesystem.allowWrite` is supported by the
-Docker and gVisor compose runtimes and by the Cloud Hypervisor microVM runtime,
-where it is enforced by the host mount tree that backs each virtio-fs export
+Docker and gVisor compose runtimes, by the Cloud Hypervisor microVM runtime,
+and by the NVX microVM runtime (see [docs/nvx-security-design.md](./nvx-security-design.md#runtime-registration-opt-in-preview)).
+For Cloud Hypervisor it is enforced by the host mount tree that backs each virtio-fs export
 (see [docs/cloud-hypervisor-foundation.md](./cloud-hypervisor-foundation.md#runtime-integration)).
 Cloud Hypervisor has no always-writable internal mounts, so every export it
 publishes is subject to the policy, including `/tmp/gh-aw` and the guest home
@@ -212,8 +223,11 @@ below. The left side is the configuration-document path; the right side is
 the corresponding CLI flag.
 
 Security-sensitive values (API keys, tokens, and credential secrets) MUST be
-provided via environment variables, not AWF config documents. Non-sensitive
-AWF settings MAY be supplied via config files, including stdin (`--config -`).
+provided via their dedicated environment variables or credential mechanisms,
+not AWF config documents (including `AWF_CONFIG`). Non-sensitive AWF settings
+MAY be supplied via config files, stdin (`--config -`), or JSON in `AWF_CONFIG`.
+See [Environment Variables](environment.md#host-configuration-awf_config)
+for shell and GitHub Actions examples.
 
 - `network.allowDomains[]` → `--allow-domains <csv>`
 - `network.blockDomains[]` → `--block-domains <csv>`
@@ -232,6 +246,7 @@ AWF settings MAY be supplied via config files, including stdin (`--config -`).
 - `apiProxy.anthropicCacheTailTtl` → `--anthropic-cache-tail-ttl <5m|1h>`
 - `apiProxy.hostedWeb.claude` → *(config-only; maps to `AWF_CLAUDE_HOSTED_WEB_POLICY` — AWF-owned domain policy for Anthropic-hosted `web_search_*`/`web_fetch_*` server tools; see [§9.8 Claude Hosted Web Search and Fetch](#98-claude-hosted-web-search-and-fetch))*
 - `apiProxy.hostedWeb.codex` → *(config-only; maps to `AWF_CODEX_HOSTED_WEB_POLICY` — AWF-owned domain policy for OpenAI Responses `web_search` and Codex `/v1/alpha/search`; see [§9.9 Codex/OpenAI Hosted Web Policy](#99-codexopenai-hosted-web-policy))*
+- `apiProxy.hostedWeb.gemini` → *(config-only; maps to `AWF_GEMINI_HOSTED_WEB_POLICY` — AWF-owned hosted-retrieval policy for Gemini and Vertex routes; see [§9.11 Gemini Hosted Web Policy](#911-gemini-hosted-web-policy))*
 - `apiProxy.maxAiCredits` → `--max-ai-credits <number>` *(maps to `AWF_MAX_AI_CREDITS` for positive budgets)*
 - `apiProxy.defaultAiCreditsPricing` → *(config-only; maps to `AWF_DEFAULT_AI_CREDITS_PRICING`)*
 - `apiProxy.modelPricingCatalog` → *(config-only; maps to `AWF_MODEL_PRICING_CATALOG` — versioned, provider-scoped model prices; see the AI credits pricing section)*
@@ -250,6 +265,11 @@ AWF settings MAY be supplied via config files, including stdin (`--config -`).
 - `experimental.modelRouting` → *(config-only; experimental opt-in required for `apiProxy.routing`; defaults to off)*
 - `apiProxy.routing` → *(config-only; requires `experimental.modelRouting: true`; task-level routing objective and task conversation input)*
 - `apiProxy.routing.candidateModels` → *(optional glob patterns that limit router/classifier choices; intersected with the model policy; defaults to `apiProxy.allowedModels`)*
+- `apiProxy.routing.endpoints` → *(optional unordered list of inference endpoints supported by the engine: `/responses`, `/chat/completions`, `/v1/messages`; restricts router and fallback candidates and protocol selection to those endpoints)*
+- `apiProxy.routing.supportedEfforts` → *(optional unordered list of reasoning effort values supported by the engine driver: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; restricts reasoning choices in the router and fallback candidate pool to those efforts)*
+- `apiProxy.routing.allowNoEffort` → *(optional boolean, default `true`; set to `false` to exclude naturally effort-free models from the router and fallback candidate pool)*
+- `apiProxy.routing.topK` → *(optional integer from 1 to 32; request this many distinct primary models in the private result, or fewer if the rank runs out)*
+- `apiProxy.routing.adaptiveSummaryFile` → *(optional host path to gh-aw's evidence summary; enables adaptive selection and the selection receipt, see §13a.2)*
 - `apiProxy.modelRouter.providerType` → *(config-only; maps to `COPILOT_PROVIDER_TYPE`)*
 - `apiProxy.modelRouter.baseUrl` → *(config-only; maps to `COPILOT_PROVIDER_BASE_URL`)*
 - `apiProxy.allowedModels` → *(config-only; maps to `AWF_ALLOWED_MODELS` — JSON array of glob patterns; only matching models are permitted)*
@@ -272,6 +292,8 @@ AWF settings MAY be supplied via config files, including stdin (`--config -`).
 - `apiProxy.auth.gcpWorkloadIdentityProvider` → *(config-only; maps to `AWF_AUTH_GCP_WORKLOAD_IDENTITY_PROVIDER`)*
 - `apiProxy.auth.gcpServiceAccount` → *(config-only; maps to `AWF_AUTH_GCP_SERVICE_ACCOUNT`)*
 - `apiProxy.auth.gcpScope` → *(config-only; maps to `AWF_AUTH_GCP_SCOPE`)*
+- `apiProxy.auth.databricksHost` → *(config-only; maps to `AWF_AUTH_DATABRICKS_HOST`)*
+- `apiProxy.auth.databricksClientId` → *(config-only; maps to `AWF_AUTH_DATABRICKS_CLIENT_ID`)*
 - `apiProxy.auth.anthropicFederationRuleId` → *(config-only; maps to `AWF_AUTH_ANTHROPIC_FEDERATION_RULE_ID`)*
 - `apiProxy.auth.anthropicOrganizationId` → *(config-only; maps to `AWF_AUTH_ANTHROPIC_ORGANIZATION_ID`)*
 - `apiProxy.auth.anthropicServiceAccountId` → *(config-only; maps to `AWF_AUTH_ANTHROPIC_SERVICE_ACCOUNT_ID`)*
@@ -284,11 +306,13 @@ AWF settings MAY be supplied via config files, including stdin (`--config -`).
 - `apiProxy.targets.copilot.sessionId` → *(config-only; opt-in `x-session-id` header / `session_id` body field for Copilot BYOK requests, maps to `AWF_PROVIDER_SESSION_ID`. Never auto-derived from `GITHUB_RUN_ID`.)*
 - `apiProxy.targets.openai.basePath` → `--openai-api-base-path`
 - `apiProxy.targets.openai.authHeader` → `--openai-api-auth-header`
+- `apiProxy.targets.openai.authScheme` → `--openai-api-auth-scheme` *(also `AWF_OPENAI_AUTH_SCHEME`)*
 - `apiProxy.targets.openai.baseUrlEnv` → `--openai-base-url-env` *(names a runner environment variable holding a secret OpenAI-compatible base URL; see [§9.7 Secret-Backed OpenAI Target](#97-secret-backed-openai-target))*
 - `apiProxy.targets.openai.trustedService` → *(config-only; opt-in trusted LLM service endpoint and `secretHeaders` mapping header names to runner environment variable names, never literal values; see the trusted-service contract in this spec)*
 - `apiProxy.targets.anthropic.trustedService` → *(config-only; same contract as `apiProxy.targets.openai.trustedService`)*
 - `apiProxy.targets.anthropic.basePath` → `--anthropic-api-base-path`
 - `apiProxy.targets.anthropic.authHeader` → `--anthropic-api-auth-header`
+- `apiProxy.targets.anthropic.authScheme` → `--anthropic-api-auth-scheme` *(also `AWF_ANTHROPIC_AUTH_SCHEME`)*
 - `apiProxy.targets.gemini.basePath` → `--gemini-api-base-path`
 - `apiProxy.targets.antigravity.basePath` → `--gemini-api-base-path`
 - When both `apiProxy.targets.antigravity` and `apiProxy.targets.gemini` are set, `antigravity` takes precedence per field.
@@ -318,10 +342,11 @@ AWF settings MAY be supplied via config files, including stdin (`--config -`).
 - `container.tty` → `--tty`
 - `container.dockerHost` → `--docker-host`
 - `container.dockerHostPathPrefix` → `--docker-host-path-prefix`
-- `container.runnerToolCachePath` → *(config-only; checked first for optional read-only runner tool cache mount, before `RUNNER_TOOL_CACHE` and `/home/runner/work/_tool` auto-detection)*
+- `container.runnerToolCachePath` → *(config-only; checked first for optional read-only runner tool cache mount, before `RUNNER_TOOL_CACHE` and `~/work/_tool` auto-detection under the effective home; see [`runner-tool-cache.ts`](../src/runner-tool-cache.ts))*
 - `container.mounts[]` → `-v, --mount` *(repeatable; each array entry maps to one Docker volume mount in `/host_path:/container_path[:ro|rw]` format (both paths must be absolute; host path must exist); in chroot mode, container paths are automatically prefixed with `/host`. With ARC/DinD, `--docker-host-path-prefix` translates the bind-mount host source only, not the container destination or paths in the agent command. Sysroot staging can drop automatic mounts whose sources are not daemon-visible; explicitly mount required shared paths. See [docs/arc-dind.md](./arc-dind.md#staging-recipe))*
 - `container.containerRuntime` → `--container-runtime` *(user-facing runtime name: `"gvisor"` for an OCI runtime in Compose, `"sbx"` for a Docker sbx microVM, `"cloud-hypervisor"` for the explicit Cloud Hypervisor v53.0 workload preview (GitHub-hosted Ubuntu x86_64 KVM runners only; see §4.2), or `"nvx"` for the explicit NVX/OpenVMM one-shot workload preview (Linux x86_64 KVM-only; see [docs/nvx-security-design.md](./nvx-security-design.md#runtime-registration-opt-in-preview)). gVisor translates to `"runsc"` and injects `extra_hosts` for its DNS workaround. For sbx, Cloud Hypervisor, and NVX, infrastructure stays in Compose while the primary agent runs in a microVM.)*
 - `filesystem.allowWrite[]` → *(config-only; no CLI equivalent; narrows existing writable host binds to the listed guest-visible absolute paths, see §4.1)*
+- `filesystem.privateHostSocketDirs[]` → `--private-host-socket-dir` *(repeatable; each entry is an existing absolute trusted host socket directory that must not overlap any final agent mount, including read-only binds and aliases. Supported only by local Linux Docker/runc without Docker-in-Docker or host-path translation; other topologies fail closed. Protects the AWF agent boundary, not other same-UID host processes. See [docs/mount-policy.md](./mount-policy.md).)*
 - `cloudHypervisor.previewEnabled` → `--cloud-hypervisor-preview` *(requires `container.containerRuntime: "cloud-hypervisor"` or at least one `enclaves[].runtime: "cloud-hypervisor"` entry, plus a GitHub-hosted Ubuntu x86_64 KVM runner to execute a workload)*
 - `cloudHypervisor.mountPolicy` → `--cloud-hypervisor-mount-policy` *(`workspace-only` by default; use `workspace-and-tool-cache` only when the workload needs the runner tool cache)*
 - `cloudHypervisor.cloudHypervisorBinary` → `--cloud-hypervisor-binary`
@@ -382,17 +407,24 @@ AWF settings MAY be supplied via config files, including stdin (`--config -`).
 - `rateLimiting.maxGithubApiPointsGraphql` → `--max-github-api-points-graphql` *(requires `security.difcProxy.host`)*
 - `rateLimiting.maxNumToolCalls` → `--max-num-tool-calls` *(requires `enclaves`, see §14.2a)*
 
-GitHub API point budgets apply to the entire AWF run and are enforced only by
-the protected `gh` CLI proxy enabled through `security.difcProxy.host`. REST
-read requests consume one point, REST mutations consume five points, and
-GraphQL requests consume one point, matching GitHub's secondary-rate-limit
-point accounting. A command that would exceed its REST or GraphQL budget is
-rejected before it is executed; the CLI proxy writes a
+GitHub API point budgets are shared across the primary agent's protected `gh`
+CLI proxy for the entire AWF run, enabled through `security.difcProxy.host`.
+The proxy meters each HTTP request, including high-level commands such as
+`gh pr comment` and `gh issue create`, pagination, and retries. REST reads
+(`GET`, `HEAD`, `OPTIONS`) and GraphQL queries consume one point; REST writes
+and GraphQL mutations consume five, following GitHub's secondary-rate-limit
+point accounting. GraphQL documents containing any mutation, or whose operation
+cannot be determined, conservatively consume five points. GraphQL request bodies
+are limited to 1 MiB when a GraphQL budget is configured. Startup liveness probes
+do not consume the budget. A request exceeding its REST or GraphQL budget is
+rejected with HTTP 429 before it is forwarded; a multi-request command may have
+already performed earlier requests before failing. The CLI proxy writes a
 `github_api_points_limited` structured audit record with the API kind, used
 points, configured limit, and remaining budget.
 
 - *(no config equivalent)* → `--reflect` *(CLI-only; starts AWF, queries the API proxy `/reflect` endpoint, and prints its JSON response instead of running a command; mutually exclusive with a command argument)*
 - *(no config equivalent)* → `--input-dir <path>` *(CLI-only; repeatable; each absolute sandbox-visible path must be a non-empty, readable directory before the command runs, otherwise the run fails closed; does not grant engine file scope)*
+- *(no config equivalent)* → `--home <path>` *(CLI-only; uses an existing local job-scoped directory as the agent `HOME` and source for tool mounts, credential masks, and routing storage instead of the runner home; Compose agents only, unsupported for microVM and ARC/DinD; see `docs/environment.md`)*
 - *(no config equivalent)* → `--capture-command-output <directory>` *(CLI-only; captures raw command stdout/stderr into a new absolute host-only directory outside agent-visible mounts; non-TTY Compose runtimes only; see `docs/protected-command-output.md`)*
 - *(no config equivalent)* → `--capture-command-output-max-bytes <bytes>` *(CLI-only; requires `--capture-command-output`; default and maximum 67108864)*
 - `platform.type` → *(config-only; maps to `AWF_PLATFORM_TYPE`)*
@@ -441,6 +473,24 @@ The following CLI flag has no config-file equivalent by design:
 - `-e, --env <KEY=VALUE>` — inject a single environment variable into
   the agent container *(repeatable; CLI-only)*
 
+### 5.1 Agent egress and HTTP MCP servers
+
+`network.allowDomains` controls the agent's direct domain access, not the
+outbound connections made by a trusted MCP gateway outside the agent firewall.
+Compilers MUST NOT automatically add HTTP MCP server domains to this list when
+the gateway calls those servers. Gateway reachability is configured separately,
+for example through `network.topologyAttach`.
+
+With no other agent domain requirements, the compiler SHOULD emit
+`"network": {"allowDomains": []}`. AWF accepts this empty list and denies
+unlisted agent domain access while preserving separately configured gateway
+reachability. AWF does not inspect HTTP MCP server declarations or remove
+domains already supplied by a compiler.
+
+When the agent must call a remote server directly, users add its domain to
+gh-aw's `network.allowed` (AWF's `network.allowDomains`). The compiler-side
+automatic-domain fix is tracked in [github/gh-aw#82470](https://github.com/github/gh-aw/issues/82470).
+
 ## 6. Standard Input Mode
 
 A conforming implementation MUST accept `--config -` to read configuration
@@ -454,6 +504,9 @@ On parse or validation failure, a conforming implementation MUST:
 2. emit a diagnostic message identifying the location and nature of the
    error; and
 3. refrain from partial execution of the agent command.
+
+For `AWF_CONFIG`, diagnostics MUST identify the environment source and MUST NOT
+print its contents, including parser excerpts or user-controlled validation data.
 
 ## 8. Environment Merge Semantics
 
@@ -493,7 +546,7 @@ container regardless of user configuration. Values from `--env-all` and
 | `SQUID_PROXY_HOST` | `squid-proxy` | Proxy hostname (for tools requiring host separately) |
 | `SQUID_PROXY_PORT` | `3128` | Proxy port |
 | `PATH` | *(container default)* | MUST use the container's PATH, not the host's |
-| `HOME` | *(host user's home)* | Derived via `sudo`-aware detection |
+| `HOME` | *(host user's home, or `--home` override)* | Derived via `sudo`-aware detection unless `--home <path>` selects the agent home |
 
 > **Note:** Lowercase `http_proxy` is intentionally NOT set. Certain curl
 > builds on Ubuntu 22.04 ignore uppercase `HTTP_PROXY` for HTTP URLs
@@ -532,8 +585,10 @@ When `--env-all` IS active, all host variables not in the excluded set
 (§8.3) SHALL be forwarded, subject to credential isolation rules (§9).
 
 Actions OIDC request variables MUST be forwarded directly to the api-proxy
-sidecar when `apiProxy.auth.type` is `github-oidc` and MUST NOT be forwarded
-to the agent through any environment input path.
+sidecar when `apiProxy.auth.type` is `github-oidc` or when
+`GH_AW_OTLP_WORKLOAD_IDENTITY` is configured for OTLP exporter workload
+identity. They MUST NOT be forwarded to the agent through any environment
+input path.
 
 ### 8.5 Explicit Overrides
 
@@ -598,10 +653,12 @@ When the API proxy sidecar is enabled, the following rules apply:
    | `GOOGLE_GEMINI_BASE_URL` | `http://172.30.0.30:10003` | Routes Gemini calls to sidecar |
    | `GEMINI_API_BASE_URL` | `http://172.30.0.30:10003` | Alias for compatibility |
    | `GOOGLE_VERTEX_BASE_URL` | `http://172.30.0.30:10004` | Routes Vertex AI calls to sidecar |
+   | `FOUNDRY_BASE_URL` | `http://172.30.0.30:10005` | Routes Azure Foundry calls to the optional adapter when configured |
 
 5. The API proxy sidecar SHALL inject the real credentials into upstream
    requests. Sidecar port assignments: 10000 (OpenAI), 10001 (Anthropic),
-   10002 (Copilot), 10003 (Gemini), 10004 (Vertex AI).
+   10002 (Copilot), 10003 (Gemini), 10004 (Vertex AI), and 10005 (Azure
+   Foundry, optional; binds only when configured).
 
 6. A conforming implementation MUST forward the following OpenTelemetry
    variables from the host into the **api-proxy sidecar** container so that
@@ -684,13 +741,14 @@ exchange protocol. A conforming implementation MUST:
    |-------------|----------------------|----------|---------|
    | `apiProxy.auth.type` | `AWF_AUTH_TYPE` | ✅ | — |
    | `apiProxy.auth.provider` | `AWF_AUTH_PROVIDER` | No | `azure` |
-   | `apiProxy.auth.oidcAudience` | `AWF_AUTH_OIDC_AUDIENCE` | No | *(provider-specific)* |
+   | `apiProxy.auth.oidcAudience` | `AWF_AUTH_OIDC_AUDIENCE` | Required for Databricks | *(provider-specific)* |
 
 2. Forward the GitHub Actions OIDC runtime tokens
    (`ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) to
-   the sidecar when `AWF_AUTH_TYPE=github-oidc`. These are injected
-   automatically by the Actions runner when the workflow declares
-   `permissions: id-token: write`.
+   the sidecar when `AWF_AUTH_TYPE=github-oidc` or when
+   `GH_AW_OTLP_WORKLOAD_IDENTITY` is configured for OTLP exporter workload
+   identity. These are injected automatically by the Actions runner when the
+   workflow declares `permissions: id-token: write`.
 
    If OIDC is requested for a provider but these runtime variables are not
    present in the sidecar environment, the provider adapter MUST fail closed
@@ -753,7 +811,7 @@ injects the resulting token as a Bearer `Authorization` header.
 | `apiProxy.auth.gcpServiceAccount` | `AWF_AUTH_GCP_SERVICE_ACCOUNT` | No | — |
 | `apiProxy.auth.gcpScope` | `AWF_AUTH_GCP_SCOPE` | No | `https://www.googleapis.com/auth/cloud-platform` |
 
-Default OIDC audience: the `gcpWorkloadIdentityProvider` value
+Default OIDC audience: `https://iam.googleapis.com/` followed by the `gcpWorkloadIdentityProvider` value. `AWF_AUTH_OIDC_AUDIENCE` overrides this default; the STS audience remains `//iam.googleapis.com/` followed by the provider resource name.
 
 When `gcpServiceAccount` is provided, the sidecar performs a two-step
 exchange:
@@ -787,6 +845,59 @@ omitted.
 `anthropicTokenUrl` is non-sensitive and SHOULD be supplied via AWF config (including stdin config via `--config -`); env var support exists for compatibility.
 
 Default OIDC audience: `https://api.anthropic.com`
+
+#### 9.5.5 Databricks Provider (`provider: databricks`)
+
+Exchanges a GitHub OIDC JWT at `<databricksHost>/oidc/v1/token` using
+RFC 8693 token exchange and `scope=all-apis`. The sidecar MUST inject the
+result as `Authorization: ****** regardless of `authHeader`.
+
+| Config path | Environment variable | Required | Default |
+|-------------|----------------------|----------|---------|
+| `apiProxy.auth.databricksHost` | `AWF_AUTH_DATABRICKS_HOST` | ✅ | — |
+| `apiProxy.auth.databricksClientId` | `AWF_AUTH_DATABRICKS_CLIENT_ID` | No | — |
+| `apiProxy.auth.oidcAudience` | `AWF_AUTH_OIDC_AUDIENCE` | ✅ | — |
+
+`databricksHost` MUST be an HTTPS workspace origin without credentials,
+path (other than `/`), query, or fragment. Supply `databricksClientId` for
+service-principal federation policies; omit it for account-wide policies.
+The audience MUST match the federation policy, typically the Databricks
+account ID; AWF cannot infer it.
+
+Tokens are bound only to explicitly configured upstream adapters, using the
+same origin-binding and first-party-host exclusions as Azure/AWS/GCP.
+The selected upstream origin MUST also match `databricksHost`.
+Databricks OIDC enables OpenAI and Anthropic agent base URLs and compatibility
+placeholders without static keys when their upstream is explicitly configured.
+The exchanged token remains in the sidecar. Since no refresh token is issued,
+the cached lifetime is bounded by the earliest of the exchange lifetime, a
+conservative 300-second cap, and the GitHub JWT expiry. Refresh then uses 75% of
+that bounded lifetime (a 300-second token refreshes after 225 seconds).
+
+```yaml
+apiProxy:
+  targets:
+    anthropic:
+      host: dbc-1234.cloud.databricks.com
+      basePath: /ai-gateway/anthropic
+  auth:
+    type: github-oidc
+    provider: databricks
+    databricksHost: https://dbc-1234.cloud.databricks.com
+    databricksClientId: <service-principal-application-id>
+    oidcAudience: <databricks-account-id>
+```
+
+#### Static-key authentication schemes
+
+For `apiProxy.targets.openai` and `apiProxy.targets.anthropic`, `authScheme`
+is an optional HTTP authentication scheme token (for example, `Bearer`).
+When present, the sidecar sends `<scheme> <key>` in `authHeader` if configured,
+otherwise in `Authorization`. Credentials already prefixed with that scheme
+(case-insensitive) MUST NOT be prefixed again. Omitting `authScheme` preserves
+existing behavior: a custom `authHeader` receives the raw key; otherwise
+OpenAI uses bearer auth and Anthropic uses `x-api-key`.
+This option affects static keys only, not OIDC token exchange or headers.
 
 ### 9.6 DIFC Proxy Credential Isolation
 
@@ -927,17 +1038,32 @@ raw IP address, CIDR, wildcard, `localhost`-style single-label name, Docker
 service alias, or empty string. Duplicates are removed after normalization. A
 parent domain also covers its subdomains, matching Anthropic's semantics.
 
-Absence of `apiProxy.hostedWeb.claude` preserves the pre-existing pass-through
-behaviour. **Warning: omitting the object does not constrain Claude-hosted
-egress.** A compiler such as gh-aw can opt into enforcement by always emitting
-the object when workflow frontmatter declares a network policy.
+Absence of `apiProxy.hostedWeb.claude` MUST disable Claude-hosted search and
+fetch. The same disabled default applies independently to omitted `.codex` and
+`.gemini` policies. Sidecar adapters MUST enforce this default even when no
+serialized policy is supplied, regardless of the selected engine or BYOK
+configuration. Existing explicit enabled Claude/Codex allowlist and blocklist
+policies retain their behavior.
+
+A compiler such as gh-aw MUST emit an explicit hosted-web policy for workflows
+that intentionally use hosted retrieval. Declaring `network.hosted-web` or the
+compiler's equivalent explicit policy is required; ordinary network access
+does not opt into provider-hosted retrieval.
 
 The hosted-web list is intentionally explicit rather than derived from
 `network.allowDomains`. The network list may contain provider API endpoints,
 internal services, or ecosystem expansions that are inappropriate to disclose to
 or authorize for provider-hosted retrieval. Sensitive, secret-derived allowlist
 entries (see [§9.7](#97-secret-backed-openai-target)) MUST NOT be disclosed to
-the provider.
+the provider. There is no `network.allowDomains` fallback and no unrestricted
+hosted-web setting.
+
+Hosted-web-enforced routes support inspected HTTP requests and SSE responses.
+They MUST reject opaque WebSocket upgrades because later frames cannot be
+inspected. Compressed request bodies MUST be rejected with
+`hosted_web_transport_unsupported`. Embedded batch requests MUST be inspected;
+opaque file-backed batch and cache references that hide hosted tools MUST be
+rejected.
 
 The behaviour is identical for a JSON file, a YAML file, JSON on stdin, and YAML
 on stdin. Validation errors from `--config -` identify `stdin` as the source and
@@ -971,7 +1097,7 @@ The effective configured policy is selected before request processing:
 1. an explicit CLI option, if one is added in a later revision;
 2. the AWF configuration document, including JSON or YAML supplied via
    `--config -`;
-3. AWF's internal default (no enforcement; current compatibility behaviour).
+3. AWF's internal default (hosted retrieval disabled at the sidecar adapter).
 
 #### 9.8.3 Request-Level Precedence
 
@@ -1007,8 +1133,8 @@ A conforming implementation:
 
 1. MUST parse and validate the serialized policy once at sidecar startup and MUST
    fail startup — not the first request — on an invalid internal policy.
-2. MUST apply enforcement only to Anthropic Messages request bodies that contain
-   a matching hosted tool. A configured policy MUST NOT mutate an ordinary
+2. MUST enforce matching hosted tools in Anthropic Messages request bodies,
+   including embedded batch requests. A policy MUST NOT mutate an ordinary
    Messages request, including requests to custom Anthropic-compatible endpoints
    that implement no hosted server tools.
 3. MUST recognize versioned tool types with a validated `web_search_YYYYMMDD` /
@@ -1065,12 +1191,13 @@ Configuration-source precedence is:
 
 1. an explicit CLI option, if one is added in the future;
 2. the validated AWF document, including JSON/YAML via `--config -`; and
-3. compatibility behavior.
+3. hosted retrieval disabled at the sidecar adapter.
 
 The initial implementation is config-only. `AWF_CODEX_HOSTED_WEB_POLICY` is an
 internal transport generated from validated config and cannot independently
-override it. Omission preserves pass-through behavior and **does not constrain
-Codex-hosted egress**.
+override it. Omission MUST disable Codex-hosted retrieval, regardless of engine
+or BYOK configuration. Explicit enabled allowlist/blocklist semantics remain
+unchanged.
 
 #### 9.9.1 Request Precedence
 
@@ -1126,6 +1253,11 @@ Recognized standalone command families are `search_query`, `image_query`,
 dated hosted-tool names fail closed. Enforcement runs after existing OpenAI
 body/model transforms and immediately before dispatch, so no later transform
 can remove or expand the effective policy.
+
+OpenAI Chat hosted search MUST be rejected because it has no supported
+provider-enforced domain filters. Ordinary Chat requests without hosted search
+remain unchanged. The HTTP/SSE, WebSocket, and batch inspection requirements
+in [§9.8.1](#981-configuration-contract) also apply to OpenAI routes.
 
 #### 9.9.3 Stable Errors and Compiler Contract
 
@@ -1187,7 +1319,8 @@ For Anthropic and OpenAI, configure `apiProxy.targets.<provider>.trustedService`
 `secretHeaders` maps supplemental header names to **runner environment variable
 names**, never literal secret values. AWF MUST reject invalid names and values,
 case-insensitive duplicates, and reserved authentication, routing, framing, and
-hop-by-hop headers, including the configured provider authentication header.
+hop-by-hop headers, including the configured provider authentication header and
+the reserved trace headers `traceparent`, `tracestate`, and `baggage`.
 Agent-supplied values MUST NOT override these headers. Secret source variables
 MUST be excluded from the agent even with explicit environment overrides.
 Resolved supplemental values MUST NOT be written into public configuration,
@@ -1315,6 +1448,74 @@ publishing a workflow-frontmatter recipe, it must hand off validated AWF
 configuration and secret references, establish the supported service addressing,
 and gate LLM and native-telemetry support independently on their minimum
 versions. See [gh-aw #38925](https://github.com/github/gh-aw/issues/38925).
+
+### 9.11 Gemini Hosted Web Policy
+
+*This section is normative.*
+
+Google-hosted retrieval runs outside the agent's network boundary. AWF MUST
+enforce `apiProxy.hostedWeb.gemini` at the sidecar adapter on both Gemini and
+Vertex routes using `AWF_GEMINI_HOSTED_WEB_POLICY`. This internal variable MUST
+come only from validated AWF configuration, never from the agent. Invalid
+serialized policy MUST fail sidecar startup.
+
+The config object shares Claude's closed-object shape, domain normalization,
+and `maxUses` validation in [§9.8.1](#981-configuration-contract): `enabled` is
+required; `enabled: true` requires exactly one non-empty `allowedDomains` or
+`blockedDomains`; `enabled: false` permits neither; and `maxUses`, when present,
+MUST be a positive integer. An omitted policy MUST default to disabled at the
+adapter, regardless of engine or BYOK configuration. There is no
+`network.allowDomains` fallback or unrestricted mode.
+
+```yaml
+apiProxy:
+  hostedWeb:
+    gemini:
+      enabled: true
+      blockedDomains:
+        - untrusted.example
+        - ads.example
+```
+
+**Configuration acceptance does not imply supported tool execution.** All
+Gemini hosted retrieval is currently unsupported, including Google Search under
+either enabled allowlist or blocklist policies. Matching tools MUST be rejected
+before upstream dispatch with `gemini_hosted_web_policy_unsupported`.
+
+The Gemini Developer API does not support `excludeDomains`; the
+[public JavaScript SDK's Developer API converter](https://github.com/googleapis/js-genai/blob/0d73363e6cc1a88684963395c18cc518e2d3c2ac/src/converters/_models_converters.ts#L3290-L3306)
+rejects that field. AWF MUST NOT invent or inject an unsupported domain
+filter. Vertex routes MUST use the same conservative rejection because the
+exclusion filter's subdomain semantics are not established. Neither route
+currently offers a domain-scoped hosted-retrieval opt-in.
+
+| Surface | Required behavior |
+|---|---|
+| `googleSearch` / `google_search` | Reject under either enabled domain mode; no supported domain boundary |
+| `urlContext` / `url_context` | Reject; no supported provider filter enforces the domain boundary |
+| `googleSearchRetrieval` / `google_search_retrieval` | Reject; no supported provider filter enforces the domain boundary |
+| `enterpriseWebSearch` / `enterprise_web_search`, `retrieval`, `googleMaps` / `google_maps`, `fileSearch` / `file_search` | Reject; no supported provider filter enforces the domain boundary |
+| Unknown retrieval shapes | Fail closed rather than forwarding without a proven bound |
+
+The stable config shape retains `allowedDomains`, `blockedDomains`, and
+positive-integer `maxUses` validation. Accepting any of these fields MUST NOT
+authorize unsupported provider tools or silently discard a configured bound.
+Request-provided exclusions MUST NOT bypass the rejection.
+
+Gemini Interactions typed retrieval tools MUST fail closed as unsupported
+because no provider-enforced domain filter has been proven for that surface.
+Non-retrieval tool declarations, including function declarations, remain
+unchanged.
+
+Agent-backed Interactions (including Deep Research via top-level `agent`) can
+enable hosted retrieval without `tools`. All such requests MUST be rejected:
+disabled for omitted/disabled policies, unsupported for enabled policies.
+
+HTTP requests and SSE responses are supported. Hosted-web-enforced routes MUST
+reject opaque WebSocket upgrades because AWF cannot inspect later frames.
+Compressed request bodies MUST be rejected with `hosted_web_transport_unsupported`.
+Opaque batch and `cachedContent` / `cached_content` references MUST be rejected
+rather than allowing uninspected hosted retrieval.
 
 ## 10. AI Credit and Runtime Controls
 
@@ -1511,7 +1712,8 @@ model-specific handling.
 ### 10.2 Introspection
 
 The API proxy exposes a `GET /reflect` endpoint on every provider port
-(10000–10004). Each port returns the same aggregate reflection payload, whose
+(10000–10005; 10005 binds only when Azure Foundry is configured). Each port
+returns the same aggregate reflection payload, whose
 `endpoints` array lists all provider adapters. Only the management port
 (10000, OpenAI) serves `/metrics` and the aggregate `/health`; non-management
 ports still serve provider-local `/health` responses.
@@ -1519,9 +1721,13 @@ ports still serve provider-local `/health` responses.
 ### 10.3 Max AI Credits Configuration
 
 `maxAiCredits` accepts a positive budget or a disabled value (`-1` or `0`).
-It is supplied via `--max-ai-credits <number>` or the AWF config file
-(including stdin config via `--config -`). A positive budget maps to the
-`AWF_MAX_AI_CREDITS` environment variable injected into the api-proxy
+Positive whole-number budgets may use a case-insensitive `K` suffix for
+thousands or `M` suffix for millions (for example, `20K`, `100M`, `20k`, or
+`100m`). These compact values are normalized to numbers before validation and
+enforcement; the expanded value must be a safe integer. They are supported by
+`--max-ai-credits <number>` and the AWF config file, including stdin config via
+`--config -`. A positive budget maps to
+the `AWF_MAX_AI_CREDITS` environment variable injected into the api-proxy
 container.
 
 Setting `maxAiCredits` to `-1` or `0` disables the configured budget, as if the
@@ -1621,8 +1827,13 @@ The prompt-token count follows runtime Copilot pricing: Anthropic and Copilot
 usage with separately reported cache counts sum input, cache-read, and
 cache-write tokens; usage whose input count already includes cached tokens uses
 the reported input count.
-Promotions are informational only because provider discovery does not prove
-that a discount applies to a specific request; they never reduce accounting.
+A validated Copilot `billing.promo` discount applies only to provider-priced
+credit components, after tier selection, while the promotion is active (start
+inclusive, expiry exclusive). Operator overrides, configured catalogs or
+defaults, and fallback components are never implicitly discounted, and
+expired, future, malformed, or removed promotions do not reduce accounting.
+Logs, token-usage records, and reflection distinguish an advertised promotion
+from an applied discount; see the [API proxy guide](api-proxy-sidecar.md).
 Failed or empty discovery responses do not replace the last successful runtime
 snapshot.
 
@@ -1867,7 +2078,7 @@ The API proxy MUST enforce the max-runs limit as follows:
 
 ### 11.3 Introspection
 
-The `/reflect` endpoint (available on all provider ports 10000–10004; see
+The `/reflect` endpoint (available on all provider ports 10000–10005; see
 §10.2) MUST include the current max-runs state:
 
 ```json
@@ -1931,7 +2142,7 @@ The API proxy MUST enforce the permission-denied limit as follows:
 
 ### 11a.3 Introspection
 
-The `/reflect` endpoint (available on all provider ports 10000–10004; see
+The `/reflect` endpoint (available on all provider ports 10000–10005; see
 §10.2) MUST include the current permission-denied guard state:
 
 ```json
@@ -2020,7 +2231,7 @@ The API proxy MUST enforce the cache-miss limit as follows:
 
 ### 11b.3 Introspection
 
-The `/reflect` endpoint (available on all provider ports 10000–10004; see
+The `/reflect` endpoint (available on all provider ports 10000–10005; see
 §10.2) MUST include the current cache-miss guard state:
 
 ```json
@@ -2119,21 +2330,22 @@ apiProxy:
 
 *This section is normative.*
 
-When `apiProxy.modelFallback` is configured, the API proxy provides automatic
-model selection when a requested model is unavailable. The fallback mechanism
-ensures requests complete gracefully without requiring explicit agent-side
-handling.
+When `apiProxy.modelFallback` is enabled (and no explicit
+`apiProxy.fallbackModels` chain is configured), the API proxy provides automatic
+same-provider coding-tier runtime recovery when a requested model is retired or
+unavailable. Legacy pre-dispatch `middle_power` fallback and hardcoded
+`gpt-5.<minor>` rewrites in `model-resolver.js` have been removed.
 
 ### 12.1 Configuration
 
-Model fallback is controlled via `apiProxy.modelFallback`:
+Automatic runtime recovery is controlled via `apiProxy.modelFallback`:
 
 ```json
 {
   "apiProxy": {
     "modelFallback": {
       "enabled": true,
-      "strategy": "middle_power"
+      "excludeEngines": []
     }
   }
 }
@@ -2141,63 +2353,49 @@ Model fallback is controlled via `apiProxy.modelFallback`:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | boolean | `true` | Enable/disable the fallback mechanism |
-| `strategy` | string | `middle_power` | Selection strategy (`middle_power` is currently the only strategy) |
-| `excludeEngines` | string[] | `[]` | Engines for which middle-power fallback is suppressed (e.g. `["openai"]`). Excluded engines receive native model-unavailable errors instead of silent rewrites. |
+| `enabled` | boolean | `true` | Enable/disable automatic same-provider coding-tier runtime recovery |
+| `strategy` | string | *(deprecated)* | Deprecated no-op (for example `"middle_power"`). Accepted in config and `AWF_MODEL_FALLBACK` for backward compatibility with existing compiled lockfiles and emits a `model_fallback_strategy_deprecated` startup warning. |
+| `excludeEngines` | string[] | `[]` | Engines for which automatic runtime recovery is suppressed (e.g. `["openai"]`). Excluded engines fail closed on unavailable models instead of recovering automatically. |
 
-### 12.2 Middle-Power Strategy
+### 12.2 Coding-Tier Runtime Recovery
 
-When `strategy` is `middle_power`, the proxy selects the median capability-tier
-model from the available models for the current provider.
-
-**Capability tiers** are assigned based on model family and version:
-
-| Provider | Tier 5 | Tier 4 | Tier 3 | Tier 1 |
-|----------|--------|--------|--------|--------|
-| Anthropic | `claude-opus*` | `claude-sonnet*` | `claude-haiku*` | (other) |
-| OpenAI / Copilot | `gpt-5*` | `gpt-4*`, `gpt-4o*` | `gpt-3.5*` | (other) |
-| Gemini | (reserved) | (reserved) | (reserved) | (all) |
-
-**Selection algorithm:**
-1. Sort available models by capability tier (highest first), then lexicographically
-2. Select the median model from the sorted list
-3. Log the selection with the reason and full candidate list
-
-**Example:**
-```
-Available: ['gpt-3.5-turbo', 'gpt-5.2', 'gpt-4.1']
-Sorted:   ['gpt-5.2' (tier 5), 'gpt-4.1' (tier 4), 'gpt-3.5-turbo' (tier 3)]
-Median:   gpt-4.1 (index 1 of 0-2)
-```
+When no explicit `apiProxy.fallbackModels` chain is configured and
+`apiProxy.modelFallback.enabled` is `true` for the provider, runtime recovery
+ranks compatible same-provider candidates using AWF's shared coding-tier order
+(`standard`, `premium`, `unclassified`, `lightweight`, `none`). Within a tier,
+buckets come from each model's recorded vendor in AWF's coding-tier facts:
+OpenAI and Anthropic share the first bucket, followed by Google (Gemini), then
+all other vendors (models without a recorded vendor sort with other vendors).
+Within each bucket, the newest `releaseDate` comes first, undated models come
+last, and exact wire model ID breaks ties. Every candidate must satisfy model
+policy, automatic-selection eligibility, request protocol/feature
+compatibility, reasoning effort constraints, and budget guards.
 
 ### 12.3 Activation Conditions
 
-The fallback is activated when:
+Automatic runtime recovery is activated when:
 
-1. **Direct match fails**: The requested model is not found in the available
-   models list for the provider.
-2. **Family version fallback doesn't apply**: For `gpt-5.*` models on OpenAI,
-   if a lower `gpt-5.*` version is available, use that before triggering
-   middle-power fallback.
-3. **Alias has no candidates**: An alias pattern matched but produced no
-   resolvable models on the current provider.
+1. **Retired or catalog-unavailable primary (pre-dispatch)**: The requested
+   model is retired or absent from an authoritative Copilot catalogue. Custom
+   and BYOK catalogues are not presumed authoritative for deployment absence.
+2. **Upstream model error**: The upstream returns a `400`/`404` reporting
+   `model_not_supported`, `model_not_found`, or `model_endpoint_incompatible`.
 
-The fallback is **NOT** activated when:
-- A direct model match is found (return it immediately)
-- A family version fallback is available (for `gpt-5.*` only)
-- The fallback is disabled (`enabled: false`)
-- An alias has `fallback: false` (see §12.4)
+Automatic runtime recovery is **NOT** activated when:
+- An exact model match or explicit `apiProxy.models` alias resolves and the
+  upstream accepts it
+- An explicit `apiProxy.fallbackModels` chain is configured (the explicit chain
+  owns recovery exclusively)
+- Recovery is disabled (`enabled: false`)
 - The provider is in the `excludeEngines` list
-- Copilot engine in standard mode (no BYOK env vars): the Copilot CLI is
-  authoritative for its own model catalogue, so retired/restricted model names
-  should fail fast with a clear upstream error rather than being silently
-  rewritten to a middle-power fallback
-- Copilot BYOK that still targets a GitHub Copilot catalog host (for example
-  `api.githubcopilot.com`): the catalog remains authoritative, so fallback is
-  still suppressed
-- Copilot is configured for a BYOK non-`githubcopilot` target (for example Azure
-  OpenAI deployment endpoints), where deployment names are provider-local and
-  must not be rewritten to catalog model IDs
+- The request resolved through an alias with `fallback: false` (see §12.4)
+- The request is a scoped-auto request, routing-classifier request, or
+  non-inference/WebSocket request
+
+Concrete unavailable models (including unavailable `gpt-5.<minor>` IDs) are not
+rewritten in `model-resolver.js`. Explicit `apiProxy.models` aliases (including
+explicit `gpt-5` and `apiProxy.models[""]` for model-less custom gateway
+requests) continue to resolve directly.
 
 ### 12.3.1 Custom-agent selectors at the firewall boundary
 
@@ -2220,7 +2418,7 @@ switch backends or become part of the upstream model ID.
 Unqualified display names must be unique within that provider's available
 catalog. Ambiguous or unknown display/qualified selectors fail with an actionable
 `unsupported_model_selector` error, including when discovery is unavailable;
-they never trigger an unrelated middle-power fallback. Explicit `apiProxy.models`
+they never trigger automatic fallback synthesis. Explicit `apiProxy.models`
 aliases take precedence over advertised display names, but canonical catalog IDs
 remain authoritative. No spaces-to-hyphens rewriting is performed, and catalog
 deployment IDs (including IDs with spaces or parentheses) take precedence over
@@ -2233,8 +2431,8 @@ Copilot/GH-AW surface; they are not implemented by the firewall.
 
 ### 12.4 Extended Alias Syntax
 
-Model aliases now support an extended syntax that permits per-alias fallback
-control:
+Model aliases support an extended syntax that permits per-alias recovery
+opt-out:
 
 **Legacy syntax** (string array):
 ```json
@@ -2244,7 +2442,7 @@ control:
   }
 }
 ```
-Fallback is **enabled** by default for legacy syntax.
+Automatic runtime recovery is **enabled** by default for legacy syntax.
 
 **Extended syntax** (object with patterns):
 ```json
@@ -2261,29 +2459,26 @@ Fallback is **enabled** by default for legacy syntax.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `patterns` | string[] | — | Glob patterns to match against available models |
-| `fallback` | boolean | `true` | Enable fallback for this alias if no candidates are found |
+| `fallback` | boolean | `true` | Enable automatic runtime recovery for requests resolved through this alias |
 
-When `fallback: false`, if the alias patterns produce no candidates, the
-resolution returns `null` instead of activating middle-power fallback.
+When `fallback: false`, requests resolved through that alias do not activate
+automatic runtime recovery on failure.
 
 ### 12.5 Introspection
 
-The health endpoint (`GET /health`) includes a `model_fallback` field in the
-response:
+The `/reflect` endpoint includes `model_fallback` and `model_fallback_effective`
+fields describing the active runtime recovery configuration and per-provider
+suppression (for example via `excludeEngines` or when an explicit
+`apiProxy.fallbackModels` chain owns recovery):
 
 ```json
 {
-  "status": "healthy",
-  "service": "awf-api-proxy",
   "model_fallback": {
     "enabled": true,
-    "strategy": "middle_power"
+    "excludeEngines": []
   }
 }
 ```
-
-The `/reflect` endpoint does not include fallback state by design (it is static
-per run).
 
 ### 12.6 Pre-Startup Model Validation
 
@@ -2327,10 +2522,9 @@ See [sub-agent model resolution](api-proxy-sidecar.md#gh-aw-inline-sub-agent-mod
 
 ### 12.7 Ordered Fallback Models
 
-When `apiProxy.fallbackModels` is configured, the API proxy retries a failed
-request with the next model in an ordered list. The middle-power fallback above
-picks a model when the request is *resolved*. This chain applies after the
-upstream has *rejected* the model.
+When `apiProxy.fallbackModels` is configured, the API proxy uses this ordered
+list as the exclusive recovery chain for both pre-dispatch retired/unavailable
+checks and upstream model failures.
 
 ```json
 {
@@ -2416,7 +2610,7 @@ well as the model, without restarting the agent:
    patterns), retired models, multiplier caps, and budgets. A candidate that a
    guard rejects is skipped; switching providers never bypasses a veto.
 4. Only configured entries are used, in order. When a target body transform
-   (such as alias resolution or the middle-power fallback) would substitute a
+   (such as alias resolution) would substitute a
    different model, the configured model is kept and a
    `model_fallback_substitution_blocked` warning is logged.
 5. Failure eligibility is unchanged: only failures that occur before any
@@ -2457,6 +2651,49 @@ A `provider_not_configured` response is a terminal run-level misconfiguration:
 it is returned with HTTP `403` and `"retryable": false` so clients fail fast.
 Only transient OIDC readiness states, such as a token that has not been minted
 yet, use HTTP `503` and `"retryable": true`.
+
+### 12.8 Automatic Selection Is Restricted to Models That Can Serve an Agent
+
+Whenever the proxy chooses a model the caller did not name, it MUST consider
+only models that can be selected automatically. This covers models matched by
+an alias pattern containing `*`, provider-scoped `auto`, Copilot `auto` on
+Responses, and automatic recovery. It also governs which aliases are advertised
+via `/reflect` and `models.json`.
+
+A model cannot be selected automatically when the provider's own model list
+for the run says so:
+
+| `automatic_selection_reason` | Evidence |
+|------------------------------|----------|
+| `model_picker_disabled` | The provider reports `model_picker_enabled: false` (Copilot) |
+| `non_chat_model` | The provider reports a live `capabilities.type` other than `chat` (for example `embeddings` or `completion`) |
+| `tool_calls_unsupported` | The provider reports `capabilities.supports.tool_calls: false` |
+| `no_agent_endpoint` | The provider lists `supported_endpoints`, and none of them is Chat Completions, Responses, or Messages (for example a Decisions-only or embeddings-only model, or an empty list) |
+
+Absence of evidence is not a reason to exclude a model. A model whose provider
+publishes no picker state, no live `type`, no `tool_calls` flag, and no
+endpoint list stays selectable, so incomplete metadata never empties a
+catalogue. An empty endpoint list is evidence, not absence: it advertises no
+endpoint. Maintained catalogue data is not used for this decision. Endpoint
+names may be bare or use `/` or `/v1/` prefixes; `chat_completions` is also
+recognized. WebSocket-only endpoints do not qualify as an HTTP agent endpoint.
+
+The rule never changes an explicit choice. A model ID requested directly, and
+an alias entry written without `*` (for example
+`evals: ["copilot/gpt-6-luna-decisions"]`), resolve as written.
+
+Each `/reflect` `routing_models` entry publishes the decision as
+`automatic_selection_eligible` (boolean), with `automatic_selection_reason`
+present when it is `false`. Clients that resolve models before calling the
+proxy, including the gh-aw Copilot harness resolving `auto`, MUST consume this
+decision rather than independently infer eligibility. A `true` value does not
+guarantee compatibility with a particular request; endpoint, capability,
+policy, and harness checks still apply.
+
+Without this rule, a wildcard such as `copilot/gpt-6*` can match an evaluation
+model that only serves `/v1/decisions`, and every agent turn then fails before
+producing output
+([github/gh-aw#76961](https://github.com/github/gh-aw/issues/76961)).
 
 ## 13a. Task-Level Model Routing
 
@@ -2527,12 +2764,49 @@ engine model families. Routed Claude and Codex workflows must set
 for the workflow-side configuration.
 
 A genuine routing failure still surfaces as host exit code `78` instead of the
-run silently continuing: no selection could be produced (`no_route`, router
-unreachable, contract or configuration errors), or an upstream failure on a
+run silently continuing: no selection could be produced (an empty eligible pool,
+a policy that excludes every model, an unavailable provider catalogue, an
+invalid staged conversation, or a run-wide guard stop such as an exhausted
+budget, cancellation, or the overall deadline), or an upstream failure on a
 request that used the selected provider and model (a native provider error
 code, an SSE error event, or a prematurely closed response). A request that
 uses another model is not a routing failure, and neither is its upstream
 error or a model-policy rejection of it.
+
+**Router fallback and selection guarantee.** The API proxy depends on the
+router container with `condition: service_started` rather than
+`service_healthy`, builds the eligible pool before contacting the router, and
+bounds the router phase so time remains for fallback before the overall
+deadline. Whenever the router returns a valid rank, AWF tries the ranked
+choices in order and selects the first one that passes the pre-primary guards.
+If the router cannot produce a usable rank (unhealthy, unreachable, timeout,
+invalid response, or `422 no_route`) or every router-ranked choice is ruled out
+by a per-model guard, AWF walks the remaining eligible pool in deterministic
+fallback order:
+
+1. Coding tier from `shared/model-information/sources/coding-tiers.json`
+   (looked up by normalized lookup ID): `standard`, `premium`, `unclassified`,
+   `lightweight`, `none`; or `premium`, `standard`, `unclassified`,
+   `lightweight`, `none` when the objective mode is `robust` (configured
+   explicitly or chosen by classification under `mode: auto`).
+2. Within a tier: buckets come from each model's recorded vendor in
+   `shared/model-information/sources/coding-tiers.json`: OpenAI and Anthropic
+   first in a shared bucket, then Google (Gemini), then all other vendors
+   (models without a recorded vendor sort with other vendors). Within each
+   bucket: newest `releaseDate` first, undated models after dated ones, with
+   ties broken by exact wire model ID.
+3. Per model: `medium` effort, else the nearest offered effort (the higher
+   effort on a tie), else no effort when the model takes none.
+
+During the fallback walk only, native-provider (`openai`, `anthropic`) choices
+whose endpoint evidence comes solely from a family glob pattern (such as
+`gpt-4o-transcribe` under `gpt-4o*`) are skipped; explicitly named models and
+router-ranked choices keep their existing behavior. The guarantee is that a
+selection is made if and only if at least one eligible choice passes its
+guards: per-model guards (such as a multiplier cap or missing pricing) skip
+that choice, while run-wide stops (exhausted budget, max runs, cancellation, or
+the overall deadline) still end the run. Fallback selections do not produce
+`routeOptions` and do not count as router-ranked history.
 
 The agent learns the selected model, effort, and endpoint from the API proxy's
 `GET /reflect` `routing` field (see
@@ -2555,10 +2829,19 @@ apiProxy:
 | Field | Allowed values | Description |
 |-------|----------------|-------------|
 | `provider` | `copilot` (default), `openai`, `anthropic` | Restricts routing to one configured native API-proxy provider; AWF does not switch credentials or translate across providers. |
-| `candidateModels` | non-empty array of model glob patterns | Limits router/classifier choices without widening the request policy; defaults to `apiProxy.allowedModels`. |
-| `objective.goal` | `cost`, `cost-speed` | Optimization goal used by the router |
+| `candidateModels` | non-empty array of model glob patterns | Limits agent and generative classifier choices without widening the request policy; defaults to `apiProxy.allowedModels`. Decision classifiers come from the router's separate decision list and still obey the configured provider and API proxy model policy. |
+| `endpoints` | non-empty array of unique endpoint paths (`/responses`, `/chat/completions`, `/v1/messages`) | Unordered allowlist of inference endpoints the engine speaks. Keeps only choices served on one of those endpoints in the candidate pool and chooses each candidate's protocol from that list. Omit to keep the default provider protocol behavior. |
+| `supportedEfforts` | non-empty array of unique reasoning efforts (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | Unordered allowlist of reasoning effort values the engine driver accepts. Keeps only reasoning choices whose effort is in this list across both router ranking and fallback, while still admitting naturally effort-free models unless `allowNoEffort` is `false`. Omit to keep all provider-supported efforts. |
+| `allowNoEffort` | boolean (default `true`) | Whether naturally effort-free models remain eligible in the candidate pool. Set to `false` when the engine driver cannot omit reasoning effort. |
+| `topK` | integer from 1 to 32 | Reports up to K distinct eligible models in the private result. The pilot requests `3`. Omit for no list. |
+| `adaptiveSummaryFile` | non-empty string | Host path to gh-aw's evidence summary. Enables adaptive selection (§13a.2); must not be in an agent-visible path. |
+| `objective.goal` | `cost` | Optimization goal used by the router; `cost-speed` is unsupported and MUST NOT be aliased to `cost` |
 | `objective.mode` | `economy`, `balanced`, `robust`, `auto` | Fixed routing profile, or `auto` classification |
 | `task.conversationFile` | non-empty string | Host path to the task conversation whose description the router classifies |
+
+Router `0.6.0` packages only the three `cost` routing tables (`economy`, `balanced`, and
+`robust`) and rejects retired `cost-speed` table files at load time. Stale `cost-speed`
+config values and route requests continue to fail explicitly without aliasing to `cost`.
 
 The task conversation must be written by the workflow host before AWF starts.
 Callers are responsible for preparing task-relevant conversation content before
@@ -2575,8 +2858,10 @@ task **description**, which the router classifies once per run. The resulting
 routing profile) selects the one model and effort the agent is seeded with for
 the whole run. The router is not invoked again per request or per sub-agent.
 
-The routing object is closed: `objective` and `task` are required, `provider`
-and `candidateModels` are optional, and unknown properties are rejected.
+The routing object is closed: `objective` and `task` are required; `provider`,
+`candidateModels`, `endpoints`, `supportedEfforts`, `allowNoEffort`, `topK` and
+`adaptiveSummaryFile` are optional.
+Unknown properties are rejected.
 Omitting `provider` preserves Copilot routing. OpenAI and Anthropic routing
 require the matching provider to be configured for the agent and currently
 require the native `api.openai.com` or `api.anthropic.com` target; AWF does not
@@ -2591,26 +2876,83 @@ builds the router from `containers/router` in the same checkout instead, and
 no digest pin is required.
 
 The candidate pool uses models discovered for the selected native provider.
+Because native OpenAI and Anthropic `/models` APIs do not publish per-model
+endpoint lists, automatic selection on native providers (both router-ranked
+choices and fallback) admits an endpoint only when AWF has affirmative exact
+`(provider, model ID, protocol)` evidence in maintained `modelProtocols`
+(or live `supportedEndpoints` from the provider). Neither family wildcard
+patterns (such as `gpt-4o*` matching `gpt-4o-transcribe`) nor reasoning/context
+metadata entries in `routingPatterns` grant endpoint eligibility without an
+exact protocol fact, and a model with an exact record for one endpoint (such as
+Chat Completions) does not inherit another endpoint (such as Responses) from a
+matching family wildcard during automatic selection. Copilot's live endpoints
+never vouch for native OpenAI or Anthropic APIs. Family patterns continue to
+resolve models that a workflow names explicitly (`model: openai/...` or
+`model: anthropic/...`).
+
 The `/reflect` `model_api_mapping` includes maintained routing metadata for
 selected model families where provider `/models` endpoints do not publish
-context limits or reasoning-effort support. The initial maintained set covers
-OpenAI `gpt-5.4` and `gpt-5.4-2026-03-05`, plus Anthropic
-`claude-opus-5-5`, `claude-opus-5`, `claude-fable-5-1`, `claude-fable-5`,
-`claude-mythos-5-1`, `claude-mythos-5`, `claude-mythos-preview*`,
-`claude-sonnet-5-5`, `claude-sonnet-5`, `claude-opus-4-6`/`4-7`/`4-8`, and
-`claude-sonnet-4-6`. This is deliberately not exhaustive: discovered IDs are
-eligible only when endpoint and effort support are known from runtime metadata
-or an exact maintained mapping. For example, `o3`, `gpt-5-nano`, and
-`gpt-5.4-mini` do not inherit metadata from the GPT-5.4 base model and can yield
-`no_route`. Positive context limits are also maintained in `/reflect`; without
-one, a model is excluded from classifier preflight but may still remain
-available to the router.
+context limits or reasoning-effort support. On native OpenAI, reasoning-effort
+admission is strictly exact-ID (matching `routingPatterns`, never family
+wildcards) and sourced from `shared/model-information/sources/mapping.json`,
+covering active reviewed coding models (`gpt-6.2-astra`, `gpt-6.2-sol`,
+`gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`,
+`gpt-5.6*` exact IDs, `gpt-5.5`/`gpt-5.5-2026-04-23`, `gpt-5.4`/`gpt-5.4-mini`
+exact IDs, and `gpt-5.3-codex`), alongside Anthropic `claude-opus-5-5`,
+`claude-opus-5`, `claude-fable-5-1`, `claude-fable-5`, `claude-mythos-5-1`,
+`claude-mythos-5`, `claude-mythos-preview*`, `claude-sonnet-5-5`,
+`claude-sonnet-5`, `claude-opus-4-6`/`4-7`/`4-8`, and `claude-sonnet-4-6`. This
+is deliberately not exhaustive: discovered IDs are eligible only when endpoint
+and effort support are known from runtime metadata or an exact maintained
+mapping, and unreviewed variants such as `-pro`, `-cyber`, `-research`,
+`-healthcare`, or `-decisions` remain excluded from automatic selection. Where a
+model has verified exact-ID effort support without a verified context window,
+`contextWindowTokens` may be omitted in source metadata so tier fallback can
+admit the model without inventing a capacity; positive context limits are
+maintained in `/reflect`, and without one a model is excluded from classifier
+preflight while remaining available for tier fallback.
 
 An explicitly empty effort list (or explicit lack of reasoning-effort support)
 allows one effortless choice. OpenAI uses its mapped Responses or Chat
 Completions protocol; Anthropic uses Messages. Unsupported effort values are
 discarded, and a model with no remaining advertised effort is excluded rather
 than converted into an effortless choice.
+
+When `apiProxy.routing.endpoints` is provided (for example `["/responses"]` for
+Codex, `["/v1/messages"]` for Claude, `["/responses", "/chat/completions"]` for
+Copilot CLI, or all three for Pi), AWF treats it as an unordered allowlist and
+intersects each model's endpoints that are suitable for an agent with that list
+before offering candidates to the classifier, the router, or the routing
+fallback. For native OpenAI and Anthropic models without live endpoint
+capabilities, tool-using automatic launches require an exact reviewed
+`features.tool_calls.state === "supported"` fact on the endpoint (projected into
+`modelProtocols` from `native-protocols.json` and `decisions.json`). For
+example, native OpenAI `gpt-6.2-sol`, `gpt-6.2-astra`, and `gpt-6.1-terra`
+support Chat Completions for plain requests, but are only eligible on
+`/responses` for tool-using launches because their reviewed facts record that
+tool calling requires Responses. A model with no eligible
+endpoint in the list is excluded from the pool (failing with
+`no_route` if no choice remains), and each surviving candidate's protocol is
+chosen from the intersection using AWF's deterministic effort-aware preference
+order (Chat Completions, Responses, then Messages for effortless choices;
+Responses, Chat Completions, then Messages for reasoning choices; Anthropic
+always requires `/v1/messages`). Omitting `endpoints` preserves the existing
+default protocol behavior for backwards compatibility. This field restricts
+AWF's candidate pool and selected endpoint only; engines that maintain their
+own per-model API catalog checks (such as Pi) still apply those checks when
+launching.
+
+When `apiProxy.routing.supportedEfforts` is provided (for example
+`["low", "medium", "high"]` for Copilot CLI), AWF treats it as an unordered
+allowlist and filters reasoning choices directly inside the single candidate
+pool before offering candidates to the classifier, the router, or the routing
+fallback. Reasoning models whose advertised efforts have no overlap with
+`supportedEfforts` are excluded rather than converted into effortless choices.
+Naturally effort-free models (such as `claude-haiku-4.5`) remain eligible
+whenever `allowNoEffort` is omitted or `true`; setting `allowNoEffort: false`
+excludes them from the candidate pool. Omitting both fields preserves the
+existing candidate pool unchanged, and filtering every remaining choice out of
+the pool fails with `no_route`.
 
 Request guards and alias resolution use the provider-aware
 `allowedModels` / `disallowedModels` policy. Candidate filtering additionally
@@ -2623,6 +2965,32 @@ such as `gpt-*` match the native model name; qualified patterns such as
 case-insensitive with `*` wildcards, and deny rules take precedence. A
 provider-prefixed `auto` remains subject to dynamic-model verification: under
 a denylist it must also match an explicit allow rule.
+
+`topK` requests a list. It does not change the primary pick, narrow the
+classifier candidates, or add a router or classifier call.
+For a validated rank of `A:low, A:medium, A:high, B:high, C:medium` from the
+configured provider, the ordinary pick is `A:low`:
+
+| Routing fields | Primary pick | Private list |
+|---|---|---|
+| `topK` omitted | `A:low` | Not reported |
+| `topK: 1` | `A:low` | `A:low` |
+| `topK: 3` | `A:low` | `A:low, B:high, C:medium` |
+
+The proxy walks the full validated rank in order, skipping models blocked by
+the configured multiplier cap and keeping the first effort for each distinct
+provider-qualified base. If only two bases are eligible, asking for three
+returns two. It never widens discovery or runs an alternative when the primary
+fails its final guard. An empty policy pool or invalid rank still fails.
+
+Only `topK` adds `routeOptions` to the trusted host's private `selection.json`.
+`ordinaryPick` is the original pair and `options` is the ordered list. A pair contains
+only `model` and the offered `effort`, if present. The summary shares the
+existing 16 KiB result limit and is not exposed by `/reflect`. A summary
+request rejects different choice IDs for the same model and effort.
+Without `topK`, those IDs retain their ordinary wire mappings.
+See the [synthetic rank fixture](../containers/api-proxy/fixtures/routing-options/three-efforts.json)
+for the exact input and output pairs.
 
 ### 13a.1 Model-routing audit records
 
@@ -2639,17 +3007,29 @@ Every selection record MUST include:
   (or `null`), and `selected_provider`;
 - `wire_model` and `endpoint` matching the selected route advertised in
   `/reflect`;
+- `selection_source` (`router` or `fallback`), `fallback_reason` (the routing
+  error code that triggered fallback, or `null` for a router selection), and
+  `fallback_tier` (the tier the fallback chose from, or `null` for a router
+  selection); these three fields also appear in the private `selection.json`
+  record;
 - `labels` and `mode` from validated classification, or `null` when
   classification did not succeed;
 - `classifier_model` and `classifier_effort` identifying the successful
   classifier, or `null` when no classifier succeeded;
-- `router` containing `name` and `version`;
-- `ranked_choices` in router preference order, each with `model` and `effort`;
+- `router` containing `name` and `version`, or `null` when the router could not
+  supply capabilities before fallback;
+- `ranked_choices` in router preference order, each with `model` and `effort`,
+  or `null` when the router did not return a validated rank (fallback never
+  invents a rank);
 - the routing `objective` and configured `provider`;
 - `conversation_sha256`, the SHA-256 digest of the UTF-8 `JSON.stringify`
   serialization of the validated staged conversation;
 - `interaction_id` from the existing Copilot interaction-ID builder; and
 - `github_repository` and `github_workflow_ref` when available.
+
+`ranked_choices` records the original router order, not the bounded options.
+Inspect `selected_model` and `selected_effort`
+for the guarded primary pick.
 
 Every request record MUST retain the advisory comparison (`routed`,
 `deviations`, `unavailable`, `selected_model`, `selected_effort`, `selected_provider`,
@@ -2724,6 +3104,177 @@ and logging errors MUST NOT change routing or inference behavior. The writer
 MUST use owner-only file permissions (`0600`)
 and MUST NOT follow symbolic links. No explicit flush is required.
 
+### 13a.2 Adaptive selection
+
+`apiProxy.routing.adaptiveSummaryFile` lets a workflow's own routing evidence
+choose the primary pair among the models the router already permits. gh-aw's
+trusted prepare step writes the **evidence summary** to that host file before AWF
+starts: for the workflow, its incumbent pair, and, for each pair with a record,
+discounted success and failure counts over its last 50 outcomes within 60 days,
+its test count, its average measured cost and tokens on this workflow, and an
+optional boolean-or-null `last_ok` flag indicating whether its most recent
+counted outcome succeeded, together with whether this run may explore. AWF makes
+one deterministic choice, records it, and keeps no state of its own. Without the
+option, routing, logs and router calls are unchanged.
+
+AWF reads the file once during the routing bootstrap, before the agent starts,
+and stages a private copy that only the proxy can read. The path MUST NOT be
+inside an agent-visible path (the work directory, the workspace, `/tmp`, the
+home tool directories AWF mounts such as `~/.cache`, `${RUNNER_TEMP}/gh-aw`, the
+session state directory or any agent volume); AWF refuses to start otherwise.
+`${RUNNER_TEMP}` outside its `gh-aw` tree qualifies. The proxy accepts the summary only if it has version
+`2`, at most 32 pairs and at most 16 KiB of `JSON.stringify` output, and names
+the job AWF runs in: the workflow ID (the `GITHUB_WORKFLOW_REF` file name
+without `.lock.yml`), `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`. A missing file
+routes ordinarily with reason `summary_missing`, and an invalid one, including a
+file that holds JSON `null`, with `invalid_evidence`; neither fails the run.
+
+The summary's `level` sets the failure price the selector uses (`economy`: 100
+credits, `balanced`: 500 credits, `robust`: 2,500 credits). When
+`apiProxy.routing.objective.mode` is `"auto"`, the summary may set `"level":
+"auto"`; the proxy resolves it to `classification.mode` when the classifier
+returns `economy`, `balanced`, or `robust`, and falls back to `"balanced"` (500
+credits) when classification is degraded (`classification` is unavailable) or
+`classification.mode` is `"unknown"`. When `apiProxy.routing.objective.mode` is
+fixed (`economy`, `balanced`, or `robust`), a summary with `"level": "auto"` is
+rejected as `invalid_evidence`.
+
+Pairs are named `<provider>/<wire model>@<effort>`, with the Copilot provider
+written `github-copilot` and `none` for a route without an effort. The selector
+works on the full validated rank permitted by per-model guards (such as the
+multiplier cap, retired or disallowed models, pricing resolution, or harness
+eligibility), where a pair the router ranks twice counts once at its first
+passing choice (only `topK` requires the router's pairs to be unique), and the
+**ordinary pick** is the first guard-permitted choice in that rank.
+
+Each pair entry accepts an optional `last_ok` field (`true`, `false`, or
+`null`); any non-boolean, non-null `last_ok` value is rejected as
+`invalid_evidence`. Legacy fields (`streak`, `suspended`, `held`, and
+`explore.share`) are neither required nor acted on if sent by an older `gh-aw`
+build.
+
+The selector uses these rules:
+
+- **Incumbent.** It keeps the summary's incumbent while it is eligible,
+  regardless of its own `last_ok` value. Otherwise it chooses among eligible
+  pairs whose `last_ok` is not `false` (`true`, `null`, or omitted): the pair
+  with the lowest expected cost per success among those that have succeeded here
+  and have a measured cost, else the highest-ranked pair that has succeeded
+  here, else the first qualifying eligible pair. If no usable incumbent exists
+  and every eligible ranked pair has `last_ok: false`, the selector uses the
+  first eligible ranked pair as a provisional scoring baseline without
+  installing an incumbent (`incumbent.after` stays equal to `incumbent.before`,
+  so no pair's test budget resets).
+- **Switch.** A rival with its own record and `last_ok !== false` takes over
+  when its expected success rate exceeds its need, the rate at which it would
+  cost no more per success than the incumbent's optimistic rate. Switching needs
+  no permission to explore. A rival that won on an estimate and cannot price
+  itself keeps that estimate.
+- **Test.** The shortlist is the first effort of up to three distinct base models
+  in rank order, with the incumbent (or provisional baseline) representing its
+  own base if that base is on the shortlist. The rival with the best optimistic
+  score is tested if its optimistic rate exceeds its need and it has fewer than
+  20 tests; a rival with `last_ok: false` remains eligible for challenger tests
+  within its 20-test cap. When using an unpriceable provisional baseline (no
+  measurable cost or tokens and `last_ok: false`), the selector instead targets
+  the next eligible distinct ranked shortlist pair with fewer than 20 tests
+  without promoting it.
+- **Permission.** A test needs `explore.allowed`, attempt 1, a test turn
+  (`explore.turn`), and zero earlier turn-holders in flight
+  (`explore.in_flight === 0`), with a fixed recorded concurrency `capacity` of
+  `1`. Otherwise the run serves the incumbent (or provisional baseline) with the
+  first unmet requirement as its reason; it never falls back to a lower-scored
+  rival.
+- **Observe mode.** The run keeps the guard-permitted ordinary pick and reports
+  in `would` what a live run would have chosen among guard-permitted pairs.
+
+Each cost the decision uses is `measured` (the pair's average AWF-priced cost on
+this workflow) or `estimated`. An estimate prices the incumbent's average tokens
+at the pair's own tariff and scales only the incumbent model's share of the cost:
+`credits(incumbent) + model_credits(incumbent) × (price(pair) / price(incumbent) − 1)`.
+If the incumbent has a measured total `credits` and `model_credits` exceeds
+`credits`, or if a computed estimate is negative or non-finite, the selector
+refuses the estimate (returning no cost for that rival) without invalidating the
+summary. Prices use the meter's semantics at the default tier and list price,
+with one cross-family adjustment for `cache_write` tokens: when the incumbent
+has non-zero `cache_write` tokens and a challenger's verified tariff has an
+explicit `cacheWrite` rate, `cache_write` tokens are priced at that rate; when
+the challenger's verified tariff explicitly has no separate cache-write charge
+(`cacheWrite: null` from the same tariff source and tier as `input`), those
+uncached prompt tokens are repriced at the challenger's verified `input` rate
+instead of zero; and when the challenger's `cacheWrite` component is
+`unavailable` (unknown or omitted in an operator overlay or imported tariff),
+borrowed as `null` from a different source on a partial tariff, or comes from a
+fallback source, no estimate is produced. A dynamic-selector, configured-default,
+median or built-in fallback price gives no estimate, including one that fills a
+component the estimate uses when the model's own tariff is partial, and a pair
+without a cost is never chosen on cost.
+
+An evidence summary changes only which permitted pair runs, never whether a run
+starts. Router-ranked choices rejected by a per-model guard (such as a retired
+or disallowed model, the multiplier cap, pricing resolution, or harness
+eligibility) are excluded before selection, so `ordinary`, live choices,
+observe-mode `would`, and adaptive `topK`
+`routeOptions` only reflect guard-permitted pairs. When per-model guards reject
+every router-ranked choice, AWF falls back to ordinary routing's eligible
+fallback pool (never trying a rejected choice twice) and records an `ordinary`
+receipt with reason `selection_rejected`. When the router
+cannot choose, AWF serves a fallback pair as ordinary routing does (§13a.1) and
+records an `ordinary` receipt with reason `router_fallback`. On both receipts,
+`generation`, `mode`, `scope`, `explore_allowed`, and `concurrency` (`turn` and
+`in_flight`, with `capacity` `null`) come from the summary; `selected` and
+`ordinary` both name the pair that runs; `would` is `null`; `incumbent` stays
+`{ "before": <summary incumbent>, "after": <summary incumbent> }` without
+moving the incumbent; and `costs` is `{}`. With a missing or invalid summary,
+ordinary routing (including the router's next passing choice or a fallback pair)
+likewise writes an `ordinary` receipt naming the pair that runs, with reason
+`summary_missing` or `invalid_evidence`. A run-wide stop (such as an exhausted
+credit budget, cancellation, or the overall deadline), or a pool where no pair
+passes, still fails before the primary starts without a receipt. Whenever the
+receipt has role `ordinary`, any `topK` shortlist is computed as ordinary
+routing computes it, from the choice that runs.
+
+After the selection passes its final guard and before the primary starts, the
+proxy appends one **selection receipt** to `adaptive-selection.jsonl` in
+`apiProxy.logging.tokenLogDir`, with the same owner-only, no-follow semantics as
+`model-routing.jsonl`, plus `timestamp`. The write is best effort and nothing
+waits for an acknowledgment: gh-aw counts a run only when it finds a receipt
+bound to it. The selection record in `model-routing.jsonl` names the pair the
+receipt selected. Receipts share that directory with AWF's token-usage and
+routing records, so they are as trustworthy as it is: keep the proxy logs out of
+agent-writable paths, as gh-aw's firewall log directory, which AWF masks from the
+agent, already is.
+
+| Field | Meaning |
+|---|---|
+| `event`, `v` | `adaptive_selection`, version `2` |
+| `workflow`, `run.id`, `run.attempt` | The job AWF runs in |
+| `generation`, `mode`, `scope` | Copied from the summary (`null` without a valid one) |
+| `role` | `serve`, `test`, `observe` or `ordinary` |
+| `explore_allowed` | Whether the summary allowed exploration on attempt 1 |
+| `selected`, `ordinary`, `would` | The pair AWF asked the harness to run, the first guard-permitted router pick (or the pair that runs on an `ordinary` receipt), and in observe mode what live mode would have run among guard-permitted pairs |
+| `incumbent.before`, `incumbent.after` | The summary's incumbent and the incumbent after this decision; they differ only when the rule chose or switched one, and stay equal on provisional baselines, `selection_rejected`, and `router_fallback` receipts (`null` as a whole without a valid summary) |
+| `costs` | For the incumbent (or provisional baseline) and each pair compared: `credits` and `basis` (`measured` or `estimated`), or `{}` on an `ordinary` receipt |
+| `concurrency` | `turn` and `in_flight` from the summary, and the fixed `capacity` of `1` when a challenger is considered (or `null`); `null` as a whole without a valid summary |
+| `reason` | One of the reasons below |
+
+| Role | Reasons |
+|---|---|
+| `ordinary` | `summary_missing`, `invalid_evidence`, `selection_rejected`, `router_fallback` |
+| `serve` | `incumbent_chosen`, `incumbent_switched`, `no_challenger`; or, when a test could not run, `explore_denied`, `attempt_not_first` or `no_turn` |
+| `test` | `challenger_hopeful_clears_need` |
+
+For example, at `balanced` (a failure weighs 500 credits), incumbent B has 40
+clean runs at a measured 28 credits. A has never run here, and B's average tokens
+cost 12/28 as much at A's rates, so A's estimate is 12 credits. A needs a success
+rate above 0.999 × 512 / 528 ≈ 0.969, which its optimistic rate of 0.999 clears,
+so a run with permission tests A with `capacity` 1. A run without a turn, or with
+an earlier turn-holder in flight, serves B with reason `no_turn`. The
+[oracle vectors](../containers/api-proxy/fixtures/adaptive/fw2-selector.json),
+generated from gh-aw's reference bandit, pin every selector decision and reason
+(outside the controller's `selection_rejected` and `router_fallback` fallback
+receipts).
+
 ## 13. Model Alias Logging
 
 The API proxy emits structured logging events during model alias resolution.
@@ -2739,11 +3290,11 @@ are configured (`apiProxy.models`):
 
 | Event | Trigger | Key fields |
 |-------|---------|------------|
-| `model_resolution` | Every request where a model alias resolves | `requested_model`, `resolved_model`, `provider`, `resolution_log[]` |
-| `model_rewrite` | Every request where the model field is rewritten | `original_model`, `rewritten_model`, `provider` |
-| `model_fallback_activated` | Fallback strategy selected a replacement | `reason`, `selected`, `candidates[]` |
-| `model_fallback_skipped` | Fallback was available but explicitly suppressed | `reason`, `requested_model` |
-| `model_fallback_candidates` | Informational: available fallback models | `candidates[]`, `strategy` |
+| `model_resolution` | Every request where a model alias resolves | `message`, `provider` |
+| `model_rewrite` | Every request where the model field is rewritten | `original_model`, `resolved_model`, `provider` |
+| `model_fallback` | Runtime recovery or ordered fallback switched models | `requested_model`, `from_model`, `to_model`, `provider`, `reason` |
+| `model_fallback_skipped` | A fallback candidate was skipped due to policy, compatibility, or guard checks | `reason`, `provider`, `model` |
+| `model_fallback_strategy_deprecated` | Legacy `apiProxy.modelFallback.strategy` was supplied at startup (ignored as a no-op) | `strategy`, `message` |
 
 These events are written by `logRequest()` in `containers/api-proxy/logging.js`.
 
@@ -3015,8 +3566,11 @@ enclaves:
 - **Entry-level controls** — `runtime`, `image`, `memoryLimit`, `cpuLimit`, `pidsLimit`, `tmpfsLimit`, `maxOutputBytes`, and `maxInvocations` apply to the entry's selected executor. `script.maxScriptBytes` and agent `maxTaskBytes`, `maxModelRequests`, and `maxModelTokens` remain executor-specific. Network and interpreter are AWF-owned invariants, not input fields.
 
 Docker enclaves support an unprivileged AWF host process (`gh-aw --rootless`)
-using the version-matched, narrowly authorized storage helper from `install.sh`;
-this does **not** support a rootless Docker daemon. Helper-backed `tmpfsLimit`
+using the version-matched, narrowly authorized storage helper from `install.sh`.
+Install or upgrade the helper with
+`bash ./install.sh vX.Y.Z --install-enclave-storage-helper`; ordinary CLI
+installation does not provision it.
+This does **not** support a rootless Docker daemon. Helper-backed `tmpfsLimit`
 has a hard 4 GiB host-allocation ceiling. Preflight requires noninteractive
 helper authorization and private host-only allocation paths; no configuration
 or environment variable may select another helper or weaken mount/network

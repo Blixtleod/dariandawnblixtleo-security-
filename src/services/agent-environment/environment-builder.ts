@@ -14,6 +14,7 @@ import { isRouterOtelHostEnvVar } from '../router-otel-env';
 import { AgentEnvironmentParams } from './types';
 import { COPILOT_BROKER_PRIVATE_ENV, COPILOT_BROKER_CONTEXT_ENV } from '../../copilot-token-broker';
 import { isolateTrustedServiceEnvironment } from '../../trusted-service';
+import { resolveAgentHome } from '../../agent-home';
 
 export function buildAgentEnvironment(params: AgentEnvironmentParams): Record<string, string> {
   const excludedEnvVars = buildExclusionSet(params.config);
@@ -25,10 +26,19 @@ export function buildAgentEnvironment(params: AgentEnvironmentParams): Record<st
   passthroughHostEnvironment({ config: params.config, environment, excludedEnvVars });
   buildOtelEnvironment({ config: params.config, environment, excludedEnvVars });
   buildGitHubActionsEnvironment({ config: params.config, environment, excludedEnvVars });
-  // Router export settings, including collector headers, belong to the router only. Drop the
-  // whole reserved namespace, whether --env-all, --env-file or --env supplied it.
+  // Host TMPDIR may be absent or unwritable in the sandbox's private filesystem.
+  if (params.config.envAll && process.env.TMPDIR && process.env.TMPDIR !== '/tmp'
+    && environment.TMPDIR === undefined && !excludedEnvVars.has('TMPDIR')) {
+    logger.warn(
+      'Host TMPDIR is not forwarded by --env-all: the sandbox uses private temporary storage. ' +
+      'Defaulting agent TMPDIR to /tmp; use --env TMPDIR=<sandbox-writable-path> or --env-file for an explicit override.'
+    );
+  }
+  environment.TMPDIR ??= '/tmp';
+  // Host configuration, router export, and OIDC auth settings are not for the
+  // agent, whether --env-all, --env-file or --env supplied them.
   for (const name of Object.keys(environment)) {
-    if (isRouterOtelHostEnvVar(name)) delete environment[name];
+    if (name === 'AWF_CONFIG' || isRouterOtelHostEnvVar(name) || name.startsWith('AWF_AUTH_')) delete environment[name];
   }
   warnLargeEnvironmentIfNeeded(params.config.envAll, environment);
   buildApiProxyEnvironment({ ...params, environment });
@@ -46,6 +56,10 @@ export function buildAgentEnvironment(params: AgentEnvironmentParams): Record<st
   }
 
   isolateTrustedServiceEnvironment(params.config, environment);
+  if (params.config.homeDir !== undefined) {
+    environment.HOME = resolveAgentHome(params.config);
+    environment.AWF_CHROOT_IDENTITY_HOME = environment.HOME;
+  }
   return environment;
 }
 

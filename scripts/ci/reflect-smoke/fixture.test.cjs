@@ -242,15 +242,24 @@ for (const [name, scenario, steps] of [
       if (step === 'reflect') {
         const reflected = await f.request('GET', '/reflect');
         assert.equal(reflected.status, 200);
-        assert.deepEqual(reflected.body.model_decision_diagnostics.recent.decisions, []);
+        const recent = reflected.body.model_decision_diagnostics.recent.decisions;
+        if (steps[0] === 'envelope') {
+          assert.ok(recent.some(item => item.reason === 'policy_denied'));
+        } else {
+          assert.deepEqual(recent, []);
+        }
         supportedEffort = reflected.body.model_decision_diagnostics.current.decisions.find(item =>
           item.identity?.model_id === f.task.request.model)?.effort?.supported_values[0];
       } else {
         const body = step === 'envelope' ? f.task : structuredClone(f.task.request);
         if (step === 'corrected') body.reasoning.effort = supportedEffort;
         const response = await f.request('POST', step === 'post-reflect' ? '/reflect' : '/responses', body);
-        assert.equal(response.status, step === 'envelope' ? 422 : step === 'corrected' ? 200 :
+        assert.equal(response.status, step === 'envelope' ? 403 : step === 'corrected' ? 200 :
           scenario === 'deny' ? 403 : 400);
+        if (step === 'envelope') {
+          assert.equal(response.body.error.type, 'model_policy_violation');
+          assert.equal(response.body.error.reason, 'model_unverifiable');
+        }
         if (step === 'corrected') report = { status: 'completed', result: response.body.output[0].content[0].text };
       }
     }
@@ -268,10 +277,13 @@ for (const [name, scenario, steps] of [
       for (const field of ['modelMatches', 'initialEffortMatches', 'supportedEffortMatches',
         'inputMatches', 'streamMatches', 'exactInitialMatches', 'exactCorrectedMatches']) {
         assert.equal(summary.trace[0].requestShape[field], false);
-        assert.equal(summary.upstream[0].requestShape[field], false);
       }
-      assert.equal(summary.upstream[0].reason, 'fixture_task_mismatch');
-      assert.equal(summary.upstream[0].status, 422);
+      assert.deepEqual(summary.upstream.map(event => event.status),
+        steps.filter(step => step === 'corrected').map(() => 200));
+      for (const event of summary.upstream) {
+        assert.equal(event.reason, null);
+        assert.equal(event.requestShape.exactCorrectedMatches, true);
+      }
     } else {
       assert.equal(summary.trace[1].method, 'POST');
       assert.equal(summary.trace[1].path, '/reflect');

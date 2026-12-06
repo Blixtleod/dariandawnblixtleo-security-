@@ -166,6 +166,10 @@ The mock host-orchestration test supplies its own bounded timeout executable so
 these provider-free tests also run on hosts without GNU `timeout`; the Linux
 live harness continues to require the real host timeout.
 
+The default Copilot model policy rejects the model-less envelope locally with
+403 `model_unverifiable` in both recovery and denial scenarios. It never reaches
+the fixture upstream; later successful corrected requests remain in upstream evidence.
+
 ### Follow-up run and task-handoff fix
 
 The [reviewed follow-up run](https://github.com/github/gh-aw-firewall/actions/runs/42896199716)

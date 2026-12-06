@@ -44,6 +44,22 @@ describe('parseDnsServers', () => {
   it('accepts mixed IPv4 and IPv6 servers', () => {
     expect(parseDnsServers('8.8.8.8,::1')).toEqual(['8.8.8.8', '::1']);
   });
+
+  it.each([
+    'not:an:ipv6',
+    ':::1',
+    '2001:db8::g',
+    '2001:4860:4860:8888',
+    '2001:db8::1/64',
+    '[::1]',
+  ])('rejects malformed IPv6 address %s with the exact error', (server) => {
+    expect(() => parseDnsServers(server)).toThrow(new Error(`Invalid DNS server IP address: ${server}`));
+  });
+
+  it('rejects a malformed IPv6 entry even when a valid server precedes it', () => {
+    expect(() => parseDnsServers('2001:4860:4860::8888,2001:db8::g'))
+      .toThrow('Invalid DNS server IP address: 2001:db8::g');
+  });
 });
 
 describe('parseDnsOverHttps', () => {
@@ -126,6 +142,20 @@ describe('processLocalhostKeyword', () => {
   it('preserves https:// protocol when replacing localhost', () => {
     const result = processLocalhostKeyword(['https://localhost'], false, undefined);
     expect(result.allowedDomains).toContain('https://host.docker.internal');
+  });
+
+  it.each([
+    ['HTTP://localhost', 'http://host.docker.internal', true],
+    ['Https://localhost/', 'https://host.docker.internal', true],
+    ['HTTP://host.docker.internal', 'http://host.docker.internal', false],
+    ['Https://host.docker.internal/', 'https://host.docker.internal', false],
+  ])('recognizes %s and preserves its protocol', (input, domain, localhostDetected) => {
+    const result = processLocalhostKeyword([input, 'github.com'], false, '8080');
+    expect(result.allowedDomains).toEqual(['github.com', domain]);
+    expect(result.localhostDetected).toBe(localhostDetected);
+    expect(result.hostGatewayDetected).toBe(true);
+    expect(result.shouldEnableHostAccess).toBe(true);
+    expect(result.defaultPorts).toBeUndefined();
   });
 
   it('sets shouldEnableHostAccess to true when enableHostAccess is false', () => {

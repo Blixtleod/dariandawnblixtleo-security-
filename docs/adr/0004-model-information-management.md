@@ -231,6 +231,83 @@ concrete JSON Schema may split these into reusable definitions.
 Availability and lifecycle are channel-specific when necessary. A model priced
 for BYOK is not thereby a valid Copilot CLI completion model.
 
+### Coding tier and release date
+
+Three model-level facts order models that are already eligible when the router
+cannot choose (github/gh-aw#80508). They never make a model eligible or keep one
+out, and a model missing any of them still runs.
+
+They live in `shared/model-information/sources/coding-tiers.json`, one entry per
+normalized lookup ID such as `gpt-5-3-codex`, so one entry covers every provider
+spelling of the same model. They are deliberately outside the canonical record
+schema: every released catalogue reader rejects published snapshots whose schema
+hash changes, so adding these fields to `schema.v1.json` would cut released AWF
+versions off central updates. The compiler validates the file, includes it in
+the catalogue revision, and projects it to
+`containers/api-proxy/model-information.coding-tiers.generated.json`. The
+routing fallback is the only reader; the projection never reaches `/reflect`,
+`schema.v1.json`, or the published snapshots.
+
+Each entry has:
+
+- `lookupId`;
+- `codingTier`: `standard`, `premium`, `lightweight` or `none`;
+- `releaseDate`: the day of the model's first official announcement, as
+  `YYYY-MM-DD`, no later than the file's review date, which itself can't be in
+  the future;
+- `vendor`: the model developer's lowercase hyphen-separated provider name
+  matching the Provider column on GitHub's supported models page (for example
+  `openai`, `anthropic`, `google`, `microsoft`, `moonshot-ai`, `xai`) or the
+  developer's official documentation. It must come from evidence whose quote
+  names the developer or whose URL is the developer's own official site, never
+  inferred from the model ID. A vendor-only entry is allowed; omit `vendor` if
+  no official source names a developer. Vendor only orders already eligible
+  models within a tier; and
+- `evidence`: one or more `url` and `quote` pairs from official vendor or GitHub
+  sources that support the tier, date, and vendor.
+
+Label the tier by how the vendor positions the model's product line, not by how
+good or cheap the model looks today, so tiers stay stable as models improve.
+
+| Tier | Meaning | Recognize it by |
+| --- | --- | --- |
+| `standard` | A capable everyday coding model: the middle of the pack and the safe first choice when nothing is known about the task. Any coding line that is not clearly premium or lightweight, and any vendor's only coding line. | "Balanced", "everyday" or "general purpose" wording, the vendor's main unsuffixed line, or a line specialized for coding: Claude Sonnet; GPT Sol, Terra and Codex; Gemini 4 Neon; MAI Code; Grok; Kimi. |
+| `premium` | The vendor's frontier line, placed above its everyday models for the hardest problems. | "Frontier", "most capable" or "flagship" wording for a line above an everyday line, or a Pro tier: Claude Opus, Fable and Mythos; GPT Astra; Gemini 4 Argon and Carbon. |
+| `lightweight` | The vendor's fast, low-cost line for quick or simple work. It can still run an agent, so it comes last among coding models rather than being excluded. | "Fastest", "most cost-efficient", "small", "lightweight" or "Flash" wording, a mini or nano, or GitHub's "Fast help with simple or repetitive tasks" group: Claude Haiku; GPT Luna and nano; Gemini Flash and Hydrogen; MAI Code Flash. |
+| `none` | Built for a job other than agentic coding, such as search, deep research, images, audio or realtime voice. | The vendor presents the line for that job. |
+
+For cases the table does not settle:
+
+- A variant that only changes speed, snapshot, context length or preview status
+  keeps its base model's tier; a mini or nano is lightweight and a Pro is premium.
+- Price, benchmark scores, measured speed and comparisons with newer or rival
+  models are never inputs. A newer lightweight model that beats an older standard
+  one stays lightweight.
+- When a vendor repositions a line, re-grade every model in it. OpenAI's Sol line
+  was the GPT-5.6 flagship but has been positioned as balanced since GPT-6 Astra,
+  so every Sol model is `standard`.
+- When the sources disagree or say nothing, omit that fact. An entry needs only
+  one of the three, and performance comparisons never count as evidence.
+- Models that can never enter an automatic pool, such as Decisions-only,
+  embedding or picker-hidden models, need no entry.
+
+The twice-daily Model source maintenance workflow proposes missing facts in its
+existing reviewed PR. Each changed field cites a specific passage from an
+approved capture; adding a release date must preserve the original tier evidence.
+An unresolved fact appears in the run's incomplete report without a data-only
+PR for the gap. A change to an existing tier is flagged for human review for
+as long as it is pending, even if a later run also updates unrelated prices.
+Retirement on Copilot stops reminders for that route without deleting its
+historical facts. An exact Responses or Messages route on another provider can
+still keep the same model in scope. When updating an open PR, the workflow
+generates only the permitted data files using the current compiler. The required
+tests and full projection check run against that data on the trusted checkout;
+the workflow neither runs stale tests nor copies new code into the pending PR.
+The agent reads the compiler and its dependencies from a read-only mount. If an
+older PR contains tier edits without field-level evidence receipts, selection
+stops before the agent runs so a reviewer can finish that PR without losing
+its edits.
+
 ### Harness version constraints
 
 Model records can declare channel-specific harness requirements:
@@ -292,6 +369,24 @@ Unknown provider effort strings MUST survive ingestion and export. A router
 version that does not understand a value omits it from selectable choices and
 reports an explicit non-selectable reason; it does not discard the observation.
 
+Native OpenAI reasoning-effort facts (`routingPatterns`, `routing`, and
+`routingEvidence`) are authored in `shared/model-information/sources/mapping.json`
+and compiled into `containers/api-proxy/model-api-mapping.json` and
+`docs/model-api-mapping.json` by `scripts/model-information/compile.cjs`.
+Attribution is strictly exact-ID: `compile.cjs` rejects any native OpenAI
+`routing` entry that omits `routingPatterns` or uses wildcard patterns, so
+unreviewed sibling variants (such as `-pro`, `-cyber`, `-research`,
+`-healthcare`, or `-decisions`) never inherit reasoning metadata. When a model
+has verified exact-ID effort support without a verified context window,
+`compile.cjs` allows `routing.contextWindowTokens` to be omitted rather than
+forcing maintainers to invent a capacity; invalid supplied values still fail
+compilation, and the router classifier continues to require an authoritative
+positive integer context window separately. The twice-daily Model source
+maintenance workflow maintains these facts from captured OpenAI documentation
+(`openai-models`, `openai-responses`, `openai-reasoning`) with per-model quoted
+evidence receipts and pending-PR checks, while keeping published v1 and v2
+catalogue snapshots compatible with released AWF readers.
+
 ### Protocol and feature compatibility
 
 Compatibility is represented per protocol, including:
@@ -338,6 +433,34 @@ Hard-coded translation logic remains the enforcement implementation until
 migrated, but each rejection must eventually correspond to a declared feature
 requirement. AWF continues to reject lossy translation rather than dropping
 request fields.
+
+Automatic selection on native providers (OpenAI and Anthropic), covering both
+router-ranked selection and fallback, requires affirmative exact
+`(provider, model ID, protocol)` evidence projected into `modelProtocols` from
+canonical maintained records (`shared/model-information/sources/native-protocols.json`
+and `shared/model-information/sources/decisions.json`). Neither family wildcard
+patterns nor `routingPatterns` reasoning/context entries may grant endpoint
+eligibility during automatic selection, and a model with an exact record for one
+endpoint does not inherit additional endpoints from a matching family wildcard.
+Each supported native agent protocol record (`chat_completions`, `responses`,
+`messages`) also records per-endpoint `features.tool_calls` (`supported`,
+`unsupported`, `conditional` with a required condition string, or `unknown`)
+with reviewed provider provenance. Tool-using automatic launches (`POST
+/select-model`, `apiProxy.routing`, and router fallback) and same-provider
+automatic recovery admit tool calling on a native endpoint only when its exact
+reviewed `features.tool_calls.state` is `supported` (failing closed for
+`unsupported`, `conditional`, `unknown`, or absent facts), while plain requests
+without tools and exact model pins continue to use protocol-level support.
+Copilot's live `/models` endpoints never vouch for OpenAI or Anthropic native
+APIs; each native provider's protocol and `features.tool_calls` facts come
+solely from that provider's own official model documentation (`openai-models`,
+`openai-responses`, `openai-reasoning` for OpenAI; `anthropic-models` for
+Anthropic) and are kept current by the Model source maintenance workflow with
+provider-scoped, exact-ID quoted-evidence checks. Family patterns in
+`mapping.json` continue to resolve models that a workflow names explicitly
+(`model: openai/...` or `model: anthropic/...`). Because these records use the
+existing canonical `protocols[].features` field, `schema.v1.json` and published
+v1 and v2 catalogue snapshots remain compatible with released AWF readers.
 
 ### Pricing
 
@@ -910,10 +1033,12 @@ with a count mismatch or an unfetched next page fails as incomplete coverage.
 The bundled catalogue is already consumed by runtime fallback accounting;
 the generated retirement projection is also an active guard input. Merging a
 reviewed refresh can therefore change fallback prices, model lookup winners or
-retirement handling. Reports include before/after runtime consumer effects,
-including order-sensitive alias winners, and the gate runs the affected proxy
-consumer regressions. This does not activate the staged maintained pricing
-projection or a new pricing/resolver architecture.
+retirement handling. Reports separate backend-scoped fallback tariff changes
+from historical bare-slug lookup observations; fallback rates affect budgets only
+when that fallback is selected, while lookup observations are not budget-active
+tariff changes. The gate runs the affected proxy consumer regressions. This does
+not activate the staged maintained pricing projection or a new pricing/resolver
+architecture.
 
 The updater runs canonical generation, focused offline regressions and
 `models:check`, and commits `shared/model-information/maintenance-report.json`
@@ -1213,7 +1338,9 @@ Phase 2 validation: `npm run build`, `npm run type-check`,
 src/copilot-model.test.ts src/copilot-model-catalog-sync.test.ts`; separately,
 `cd containers/api-proxy && npm test -- --runInBand
 model-information-contract.test.js model-metadata-characterization.test.js
-guards/ai-credits-guard.test.js`. Phase 3 consumes schemas and identity for
+guards/ai-credits-tariff.test.js guards/ai-credits-notices.test.js
+guards/ai-credits-promotions.test.js guards/ai-credits-pricing-fallback.test.js`.
+Phase 3 consumes schemas and identity for
 deterministic compilation; Phases 4–6 integrate consumers and compare legacy
 decisions; Phase 7 adds resolved data through `/reflect` only.
 
@@ -1260,6 +1387,7 @@ The broader pricing/eligibility migration remains separately gated.
 | `shared/model-information/sources/pricing-reference.json` (reviewed reference coverage, provider documentation and dates; rates derive from canonical tiers, with explicitly recorded reasoning-equals-output baseline) | `containers/api-proxy/ai-credits-pricing-reference.json` | Active test oracle only, not a runtime configured catalogue or feed. |
 | `shared/model-information/sources/mapping.json` (pinned endpoint family/ordering, patterns, routing, provenance) | `docs/model-api-mapping.json`, `containers/api-proxy/model-api-mapping.json` | Active byte-identical compatibility format, no routing behavior change. |
 | `shared/model-information/sources/target.json` (#10029/#10030 evidence and exact corrections) | `shared/model-information/target.generated.json`, `baseline-to-target.generated.json` | Staged only; named changes require explicit Gates 4–6 activation/review. |
+| `shared/model-information/sources/coding-tiers.json` (coding tier, first-announcement date, and vendor per lookup ID, with quoted evidence; see [Coding tier and release date](#coding-tier-and-release-date)) | `containers/api-proxy/model-information.coding-tiers.generated.json`; validated by `models:check` and counted in the catalogue revision | Active for the routing fallback only. Never exposed through `/reflect` and not published; kept outside the canonical schema so published snapshot hashes are unchanged. |
 | Complete assembled maintained sources | `shared/model-information/catalog.generated.json`, `manifest.generated.json` | Static validated exports; not a central feed or live resolver input. |
 | `containers/api-proxy/models.dev.catalog.json` and `shared/model-information/imported/legacy-models-dev.metadata.json` (pinned raw bytes and provenance, not a native billing-provider mapping) | Governed imported snapshot and `containers/api-proxy/model-information.fallback-pricing.generated.json` | Active only for OpenRouter's full qualified IDs. Native-provider compatibility associations in `sources/pricing-reference.json` are explicit legacy accounting policy, not verified current billing evidence. |
 

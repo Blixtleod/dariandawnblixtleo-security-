@@ -45,8 +45,9 @@ Docker Sandboxes stacks five isolation layers:
   with no path to the host daemon.
 - **Workspace isolation** — the host workspace is shared via a **virtiofs
   filesystem passthrough**, mounted at the *same absolute path* as on the host.
-  Default is a read-write direct mount (edits are live on the host); `--clone`
-  gives a read-only mount plus a private in-VM clone.
+  AWF passes the workspace as a plain read-write positional path, so edits are
+  live on the host. AWF never passes a `--clone` option or a read-only workspace
+  to `sbx create`.
 - **Credential isolation** — the host-side proxy **injects auth headers** into
   outbound API requests. Raw credential values never enter the VM.
 
@@ -157,11 +158,20 @@ Three capability queries drive the rest of the codebase:
 
 `sbx-manager.ts` is a thin, well-documented wrapper over the `sbx` CLI:
 
+The focused modules under `src/sbx/` separate creation/environment handling,
+execution, and verification; each `SbxLifecycleManager` owns a
+`CredentialScrubHandle` for credential scrub/restore state. The existing named
+functions use a default lifecycle; creation across instances must still be
+serialized because it temporarily changes `process.env`.
+The class is an internal test seam, not a same-home concurrency API: lifecycles
+sharing a host home must not overlap, even when their creation is serialized,
+because restoring credentials would expose them through another live mount.
+
 - **`createSandbox(config)`** — probes auth (`sbx ls`, falling back to
   `sbx daemon status` for diagnostics), then runs `sbx create --name <n> shell
   <workspace> [mounts...]`. It translates AWF's Docker-style
   `host:container:mode` mount strings into sbx's positional `path[:ro]` form,
-  deduplicates paths, and always adds `/tmp`, `/usr/local/bin`, and curated
+  deduplicates paths, and adds `/tmp/gh-aw`, `/usr/local/bin`, and curated
   `$HOME` tool paths so agent runtime files and installed CLIs are reachable
   without exposing host-private state.
 - **`execInSandbox(name, cmd, opts)`** — runs `sbx exec` with optional
@@ -197,7 +207,7 @@ mounts where the host path maps to the identical path inside the VM**
 The generated command is:
 
 ```text
-sbx create --name <name> shell <workspaceDir> [extraMount...] /tmp /usr/local/bin [homeToolPath...]
+sbx create --name <name> shell <workspaceDir> [extraMount...] /tmp/gh-aw /usr/local/bin [homeToolPath...]
 ```
 
 (`shell` is sbx's generic agent image, which supplies the guest base OS.)
@@ -206,16 +216,17 @@ What `createSandbox()` shares, in order:
 
 1. **Workspace** — `workspaceDir = $GITHUB_WORKSPACE || process.cwd()`, the first
    positional mount, read-write. This is the repo checkout the agent edits.
-2. **Extra mounts** — `config.volumeMounts` (from `--volume`). AWF stores these
+2. **Extra mounts** — `config.volumeMounts` (from `-v, --mount`). AWF stores these
    Docker-style (`host:container:mode`), but sbx only accepts a positional
    `hostPath` with an optional `:ro` suffix, so the manager parses out the host
    path and mode and **discards the container-path segment** (host path = guest
    path). Default is read-write; `ro` mode becomes `hostPath:ro`.
-3. **Three always-added system mounts** that carry the toolchain and runtime state:
+3. **System mounts** that carry the toolchain and runtime state (`/usr/local/bin` always;
+   `/tmp/gh-aw` only when it exists on the host):
    - **`/usr/local/bin`** — the toolchain seam. The Copilot CLI and other
      host-installed tools live here and are mounted straight in. Note it is
      *narrow*: only `/usr/local/bin`, **not** `/usr`, `/lib`, `/lib64`, or `/opt`.
-   - **`/tmp`** — agent runtime files (rendered prompts, logs).
+   - **`/tmp/gh-aw`** — agent runtime handoffs. Guest `/tmp` stays private; host runtime IPC must not be placed in shared handoffs.
    - **`$HOME` tool dirs** — a **curated whitelist** of writable agent dirs, not
      the whole home directory. The manager resolves `HOME_TOOL_PATHS` from the
      central policy and mounts only paths that exist on the host. Most entries
@@ -248,10 +259,11 @@ hold tool settings but also stash a secret in a well-known child — e.g.
 `service_principal_entries.json`). Because the parent is mounted
 wholesale and sbx cannot overlay or mask a nested path, the manager instead
 **moves those credential paths aside on the host before `sbx create` and restores
-them after the sandbox is torn down** (`scrubHomeCredentials` /
-`restoreHomeCredentials` in `sbx-manager.ts`). The move target is a
-`.awf-sbx-cred-backup-<pid>` dir at the home root — never a mounted subdir — so
-the secrets are absent from the VM while the benign tool state stays available.
+them after the sandbox is torn down** (`CredentialScrubHandle.scrubHomeCredentials` /
+`restoreHomeCredentials` in `src/sbx/credential-scrub.ts`). The move target is a
+`.awf-sbx-cred-backup-<random suffix>` dir (created with `mkdtemp`) at the home
+root — never a mounted subdir — so the secrets are absent from the VM while the
+benign tool state stays available.
 This is the sbx analog of compose mode's `/dev/null` credential overlays, and the
 central credential list in `sandbox-mount-policy.json` is shared between backends
 to prevent drift. The agent accesses OIDC-backed providers through requests
@@ -432,7 +444,8 @@ Concretely, a KVM backend must:
   self-hosted / nested-virt-capable environments.
 - **Mount the workspace** at its host absolute path. sbx and Cloud Hypervisor
   use virtio-fs; another backend may use a block device or a filesystem
-  sidecar. Also surface `/tmp`, `/usr/local/bin`, and `$HOME` when required.
+  sidecar. Keep guest `/tmp` private; surface only narrow handoffs such as
+  `/tmp/gh-aw`, `/usr/local/bin`, and curated home tool paths when required.
 - **Inject the agent environment**, and **sanitize secrets** first — reuse the
   `sanitizeEnvForSbx()` pattern (strip `TOKEN|SECRET|KEY|...`).
 - **Return the agent's exit code** faithfully (AWF propagates it), mapping

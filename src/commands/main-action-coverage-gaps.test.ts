@@ -1,7 +1,6 @@
-const mockExecSync = jest.fn();
+import './main-action-mocks.test-utils';
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-jest.mock('fs', () => require('./main-action-fs-mock.test-utils').mainActionFsMockFactory());
+const mockExecSync = jest.fn();
 
 jest.mock('child_process', () => ({
   execSync: (...args: unknown[]) => mockExecSync(...args),
@@ -9,45 +8,22 @@ jest.mock('child_process', () => ({
 
 import { createMainAction } from './main-action';
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-jest.mock('../logger', () => require('../test-helpers/mock-logger.test-utils').loggerMockFactory());
-jest.mock('../docker-manager');
-jest.mock('../host-iptables');
-jest.mock('../cli-workflow');
-jest.mock('../redact-secrets');
-jest.mock('../option-parsers');
-jest.mock('../dind-probe');
-jest.mock('../dind-bootstrap');
-jest.mock('./preflight');
-jest.mock('./signal-handler');
-jest.mock('./validate-options');
-jest.mock('../sbx-manager');
-
-import { logger } from '../logger';
-import * as dockerManager from '../docker-manager';
-import * as cliWorkflow from '../cli-workflow';
-import * as redactSecrets from '../redact-secrets';
-import * as optionParsers from '../option-parsers';
-import * as dindProbe from '../dind-probe';
-import * as dindBootstrap from '../dind-bootstrap';
-import * as preflight from './preflight';
-import * as signalHandler from './signal-handler';
-import * as validateOptions from './validate-options';
-import * as sbxManager from '../sbx-manager';
 import { DOH_PROXY_IP } from '../host-iptables-shared';
-import { MAIN_ACTION_STUB_CONFIG, setupMainActionTestHarness } from './main-action.test-utils';
+import {
+  MAIN_ACTION_STUB_CONFIG,
+  getMainActionMocks,
+  makeSbxConfig,
+  setupMainActionTestHarness,
+} from './main-action.test-utils';
 
-const mockedLogger = logger as jest.Mocked<typeof logger>;
-const mockedDockerManager = dockerManager as jest.Mocked<typeof dockerManager>;
-const mockedCliWorkflow = cliWorkflow as jest.Mocked<typeof cliWorkflow>;
-const mockedRedactSecrets = redactSecrets as jest.Mocked<typeof redactSecrets>;
-const mockedOptionParsers = optionParsers as jest.Mocked<typeof optionParsers>;
-const mockedDindProbe = dindProbe as jest.Mocked<typeof dindProbe>;
-const mockedDindBootstrap = dindBootstrap as jest.Mocked<typeof dindBootstrap>;
-const mockedPreflight = preflight as jest.Mocked<typeof preflight>;
-const mockedSignalHandler = signalHandler as jest.Mocked<typeof signalHandler>;
-const mockedValidateOptions = validateOptions as jest.Mocked<typeof validateOptions>;
-const mockedSbxManager = sbxManager as jest.Mocked<typeof sbxManager>;
+const {
+  mockedLogger,
+  mockedDockerManager,
+  mockedCliWorkflow,
+  mockedSignalHandler,
+  mockedValidateOptions,
+  mockedSbxManager,
+} = getMainActionMocks();
 
 describe('createMainAction coverage gaps', () => {
   let processExitSpy: jest.SpyInstance;
@@ -56,18 +32,7 @@ describe('createMainAction coverage gaps', () => {
   const savedGithubWorkspace = process.env.GITHUB_WORKSPACE;
 
   beforeEach(() => {
-    const harness = setupMainActionTestHarness({
-      mockedPreflight,
-      mockedValidateOptions,
-      mockedDockerManager,
-      mockedRedactSecrets,
-      mockedOptionParsers,
-      mockedDindProbe,
-      mockedDindBootstrap,
-      mockedSignalHandler,
-      mockedCliWorkflow,
-      mockedSbxManager,
-    });
+    const harness = setupMainActionTestHarness();
     processExitSpy = harness.processExitSpy;
     consoleErrorSpy = harness.consoleErrorSpy;
     getOptionValueSource = harness.getOptionValueSource;
@@ -85,10 +50,7 @@ describe('createMainAction coverage gaps', () => {
 
   describe('sbx: isSbxAvailable false throws', () => {
     it('throws when sbx CLI is not found', async () => {
-      const sbxConfig = {
-        ...MAIN_ACTION_STUB_CONFIG,
-        containerRuntime: 'sbx',
-      } as unknown as import('../types').WrapperConfig;
+      const sbxConfig = makeSbxConfig();
       mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
       mockedSbxManager.isSbxAvailable.mockResolvedValue(false);
       mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
@@ -107,12 +69,10 @@ describe('createMainAction coverage gaps', () => {
 
   describe('sbx: api-proxy reflection preflight failure', () => {
     it('fails closed when /reflect is unreachable', async () => {
-      const sbxConfig = {
-        ...MAIN_ACTION_STUB_CONFIG,
-        containerRuntime: 'sbx',
+      const sbxConfig = makeSbxConfig({
         enableApiProxy: true,
         containerWorkDir: '/workspace',
-      } as unknown as import('../types').WrapperConfig;
+      });
       mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
       mockedSbxManager.assertSbxApiProxyReflect.mockRejectedValue(
         new Error('sbx sandbox cannot reach the API proxy /reflect endpoint'),
@@ -136,12 +96,10 @@ describe('createMainAction coverage gaps', () => {
 
   describe('sbx: runAgentCommand logs api-proxy diagnostics on non-zero exit', () => {
     it('dumps api-proxy logs when agent exits non-zero with enableApiProxy', async () => {
-      const sbxConfig = {
-        ...MAIN_ACTION_STUB_CONFIG,
-        containerRuntime: 'sbx',
+      const sbxConfig = makeSbxConfig({
         enableApiProxy: true,
         containerWorkDir: '/workspace',
-      } as unknown as import('../types').WrapperConfig;
+      });
       mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
 
       // Reflection preflight is mocked separately; squid diag succeeds, agent fails.
@@ -186,11 +144,9 @@ describe('createMainAction coverage gaps', () => {
 
   describe('sbx cleanup: keepContainers=false removes sandbox', () => {
     it('calls removeSandbox during cleanup when not keepContainers', async () => {
-      const sbxConfig = {
-        ...MAIN_ACTION_STUB_CONFIG,
-        containerRuntime: 'sbx',
+      const sbxConfig = makeSbxConfig({
         keepContainers: false,
-      } as unknown as import('../types').WrapperConfig;
+      });
       mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
       mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, _deps, callbacks) => {
         await callbacks.performCleanup();
@@ -206,11 +162,9 @@ describe('createMainAction coverage gaps', () => {
 
   describe('sbx signal handling', () => {
     it('stops the selected external backend instead of the compose agent', async () => {
-      const sbxConfig = {
-        ...MAIN_ACTION_STUB_CONFIG,
-        containerRuntime: 'sbx',
+      const sbxConfig = makeSbxConfig({
         keepContainers: false,
-      } as unknown as import('../types').WrapperConfig;
+      });
       mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
       let signalOptions: Parameters<typeof mockedSignalHandler.registerSignalHandlers>[0] | undefined;
       mockedSignalHandler.registerSignalHandlers.mockImplementation((options) => {
@@ -228,11 +182,9 @@ describe('createMainAction coverage gaps', () => {
 
   describe('sbx cleanup: keepContainers=true skips removeSandbox', () => {
     it('does not call removeSandbox when keepContainers is true', async () => {
-      const sbxConfig = {
-        ...MAIN_ACTION_STUB_CONFIG,
-        containerRuntime: 'sbx',
+      const sbxConfig = makeSbxConfig({
         keepContainers: true,
-      } as unknown as import('../types').WrapperConfig;
+      });
       mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
       mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, _deps, callbacks) => {
         await callbacks.performCleanup();
@@ -274,12 +226,10 @@ describe('createMainAction coverage gaps', () => {
 
   describe('sbx: dnsOverHttps and difcProxyHost wiring', () => {
     it('sets dohProxyIp when dnsOverHttps is enabled', async () => {
-      const sbxConfig = {
-        ...MAIN_ACTION_STUB_CONFIG,
-        containerRuntime: 'sbx',
-        dnsOverHttps: true,
+      const sbxConfig = makeSbxConfig({
+        dnsOverHttps: 'https://dns.google/dns-query',
         containerWorkDir: '/workspace',
-      } as unknown as import('../types').WrapperConfig;
+      });
       mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
       mockedSbxManager.execInSandbox.mockResolvedValue({ exitCode: 0 });
       mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
@@ -307,11 +257,9 @@ describe('createMainAction coverage gaps', () => {
   describe('sbx: GITHUB_WORKSPACE env fallback', () => {
     it('falls back to cwd when GITHUB_WORKSPACE is not set', async () => {
       delete process.env.GITHUB_WORKSPACE;
-      const sbxConfig = {
-        ...MAIN_ACTION_STUB_CONFIG,
-        containerRuntime: 'sbx',
+      const sbxConfig = makeSbxConfig({
         containerWorkDir: '/workspace',
-      } as unknown as import('../types').WrapperConfig;
+      });
       mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
       mockedSbxManager.execInSandbox.mockResolvedValue({ exitCode: 0 });
       mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
@@ -330,11 +278,9 @@ describe('createMainAction coverage gaps', () => {
 
     it('uses GITHUB_WORKSPACE when set', async () => {
       process.env.GITHUB_WORKSPACE = '/github/workspace';
-      const sbxConfig = {
-        ...MAIN_ACTION_STUB_CONFIG,
-        containerRuntime: 'sbx',
+      const sbxConfig = makeSbxConfig({
         containerWorkDir: '/workspace',
-      } as unknown as import('../types').WrapperConfig;
+      });
       mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
       mockedSbxManager.execInSandbox.mockResolvedValue({ exitCode: 0 });
       mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {

@@ -71,10 +71,15 @@ body/stream to the caller.
 Contract revision: `awf-directed-protocol-v1`. Each contract pins its implementation
 bytes using SHA-256:
 
-- `wire-api-compat.js`: `99195a2687352cbb4c65aaa1c31b7f630f71ed1d0a3647638092e3a1e5676125`
+- `wire-api-compat.js`: `db7121abee27b8e453b1b7c4833fcb95c36523670d1829e7a9fb5805790bbff9`
 - `anthropic-chat-compat.js`: `47e879c966fca727e6a483649366a60f77e354adbeeede11b3c0c8b6853c0f2b`
 
-The revision test fails when either translator changes. Re-characterize affected
+The wire facade preserves the public API and `_testing` exports. Its implementation
+is split into `wire-api/shared.js`, `wire-api/request-translation.js`,
+`wire-api/response-translation.js`, and `wire-api/sse-transforms.js`; their SHA-256
+pins are recorded in the wire contract's immutable `implementation.dependencies`.
+
+The revision test fails when either translator or a pinned dependency changes. Re-characterize affected
 fixtures and conditions, update the implementation pin, and revise the contract
 revision when its meaning changes; do not merely update hashes to silence drift.
 
@@ -299,6 +304,17 @@ not turn a PAT into an endpoint-supported credential. See the
 fine-grained PAT rejection, OAuth/App-token caveats, and `pat_unsupported` log
 reason.
 
+On GitHub Copilot, `gpt-6-luna-decisions` uses `/v1/decisions`, and
+`microsoft-decision-1-1` uses `/v1/systemone`. These models are not automatic
+agent candidates. AWF checks the final model and endpoint before dispatch,
+including on retry. An incompatible pair returns HTTP 400 with
+`unsupported_endpoint_for_model`. The two request formats are not translated.
+For Responses WebSockets, AWF checks the model if the upgrade request
+identifies it. This check does not validate models supplied in later frames.
+Successful calls to either native Copilot decision endpoint count toward
+`AWF_MAX_RUNS`. Existing custom backends and Foundry deployments keep their
+own contracts.
+
 ### Restrict BYOK models
 
 Set `apiProxy.allowedModels` in the AWF config file to an operator-approved
@@ -308,6 +324,19 @@ For example, `{"apiProxy":{"allowedModels":["gpt-5.6-sol"]}}` rejects a
 request for `gpt-5.4`. An omitted allowlist does not restrict models; an
 empty list or invalid `AWF_ALLOWED_MODELS` value prevents the proxy from
 starting rather than silently disabling the policy.
+
+When an allowlist or denylist is configured, or the default Copilot retired-model
+policy applies, JSON inference requests with an
+unidentifiable model (including malformed JSON, a missing model, or a non-string
+or empty model) return HTTP 403 with `model_policy_violation` and reason
+`model_unverifiable`. Native Gemini, Vertex, and Bedrock model routes use the
+model in the upstream URL, regardless of listener. Requests whose URL cannot
+be classified are also rejected while a model policy applies.
+Non-inference endpoints, including multipart file uploads, are otherwise unaffected.
+Unresolved Copilot `auto` selectors (including provider-qualified and parameterized
+forms) return HTTP 403 with reason `dynamic_model_unverifiable` under the default
+policy. Selectors resolved locally to a concrete model are checked normally;
+existing explicit allowlist opt-ins remain supported.
 
 For gh-aw workflows, `models.allowed` and `models.blocked` set this request
 policy. On AWF v0.28.33 or later,
@@ -355,12 +384,16 @@ that catalog even when `chatgpt.com` is allowed, so `auto` can fail with
 This OpenAI-native `auto` limitation is separate from Copilot API-level `auto`
 selectors. For Pi's Chat Completions requests to GitHub Copilot, the sidecar
 omits the unsupported `model: "auto"` field, leaving selection to the upstream.
-For GitHub Copilot Responses requests, including Codex's
-`copilot/auto`, the sidecar selects the highest-version Codex model in the live
-Copilot inventory that advertises Responses support. It keeps the Copilot
-provider and credentials; if the inventory has no eligible model, the sidecar
-returns an explicit error. Custom Copilot/BYOK targets are not rewritten.
-Neither behavior provides [Copilot CLI native Auto routing](#copilot-cli-native-auto-routing-not-supported).
+For GitHub Copilot Responses requests, including bare `auto`, `copilot/auto`,
+and parameterized `auto?effort=...`, the sidecar uses AWF's shared coding-tier
+fallback selector (the same core backing `apiProxy.routing` fallback and
+`POST /select-model`) over models in the live Copilot inventory that advertise
+Responses support, including non-Codex-named Responses models such as
+`gpt-6.2-sol`. Explicit custom `apiProxy.models.auto` overrides take precedence
+normally. It keeps the Copilot provider and credentials; if the inventory has
+no eligible model, the sidecar returns an explicit error. Custom Copilot/BYOK
+targets are not rewritten. Neither behavior provides
+[Copilot CLI native Auto routing](#copilot-cli-native-auto-routing-not-supported).
 
 Since [PR #9005](https://github.com/github/gh-aw-firewall/pull/9005), the
 redundant `<provider>/` prefix strip applied above is unconditional for every
@@ -501,10 +534,15 @@ The API proxy sidecar receives **real credentials** and routing configuration:
 | `GITHUB_RUN_ID` | Forwarded GitHub Actions value | `GITHUB_RUN_ID` set on host (GitHub Actions runs) | Combined with `GITHUB_RUN_ATTEMPT` to derive a stable per-run `X-Interaction-Id` for Copilot API requests (CAPI prompt-cache key); see [Prompt-cache and attribution headers](./auth-matrix.md#prompt-cache-and-attribution-headers-githubcopilotcom-only) in the auth matrix. |
 | `GITHUB_RUN_ATTEMPT` | Forwarded GitHub Actions value | `GITHUB_RUN_ATTEMPT` set on host (GitHub Actions runs) | Paired with `GITHUB_RUN_ID` for the `X-Interaction-Id` derivation above; defaults to `1` if unset. |
 | `NODE_EXTRA_CA_CERTS` | `/usr/local/share/ca-certificates/awf-upstream-ca.crt` | `apiProxy.caCert` / `--api-proxy-ca-cert` set | Extends Node's trusted roots for private or corporate upstream gateways. |
-| `AWF_CLAUDE_HOSTED_WEB_POLICY` | Normalized policy JSON | `apiProxy.hostedWeb.claude` configured | AWF-owned domain policy for Anthropic-hosted `web_search_*`/`web_fetch_*` tools. Generated only from validated AWF config — never accepted from the agent. See [Claude hosted web search and fetch policy](#claude-hosted-web-search-and-fetch-policy). |
-| `AWF_CODEX_HOSTED_WEB_POLICY` | Normalized policy JSON | `apiProxy.hostedWeb.codex` configured | AWF-owned domain policy for OpenAI Responses `web_search` tools and Codex `/v1/alpha/search`. Generated only from validated AWF config — never accepted from the agent. See [Codex hosted web policy](#codex-hosted-web-policy). |
+| `AWF_CLAUDE_HOSTED_WEB_POLICY` | Normalized policy JSON | Always | AWF-owned domain policy for Anthropic-hosted `web_search_*`/`web_fetch_*` tools. Generated only from validated AWF config — never accepted from the agent. When absent, the adapter defaults to disabled. See [Claude hosted web search and fetch policy](#claude-hosted-web-search-and-fetch-policy). |
+| `AWF_CODEX_HOSTED_WEB_POLICY` | Normalized policy JSON | Always | AWF-owned domain policy for OpenAI Responses `web_search` tools and Codex `/v1/alpha/search`. Generated only from validated AWF config — never accepted from the agent. When absent, the adapter defaults to disabled. See [Codex hosted web policy](#codex-hosted-web-policy). |
+| `AWF_GEMINI_HOSTED_WEB_POLICY` | Normalized policy JSON | Always | AWF-owned hosted-retrieval policy enforced on Gemini and Vertex routes. Generated only from validated AWF config — never accepted from the agent. When absent, the adapter defaults to disabled. See [Gemini hosted web policy](#gemini-hosted-web-policy). |
 | `HTTP_PROXY` | `http://172.30.0.10:3128` | Always | Routes through Squid; sidecar traffic is exempt from domain ACLs |
 | `HTTPS_PROXY` | `http://172.30.0.10:3128` | Always | Routes through Squid; sidecar traffic is exempt from domain ACLs |
+
+The host normalizer always serializes hosted-web policies, using disabled
+policies for omitted provider configuration. Direct sidecar launches without
+these variables still default to disabled at the adapter.
 
 :::danger[Real credentials in api-proxy]
 The api-proxy container holds **real, unredacted credentials**. These are used to authenticate requests to LLM providers. This container is isolated from the agent and has all capabilities dropped for security.
@@ -516,10 +554,10 @@ The agent container receives **redacted placeholders** and proxy URLs:
 
 | Variable | Value | When set | Description |
 |----------|-------|----------|-------------|
-| `OPENAI_BASE_URL` | `http://172.30.0.30:10000` | `OPENAI_API_KEY` provided to host | Redirects OpenAI SDK to proxy |
-| `ANTHROPIC_BASE_URL` | `http://172.30.0.30:10001` | `ANTHROPIC_API_KEY` provided to host | Redirects Anthropic SDK to proxy |
-| `ANTHROPIC_AUTH_TOKEN` | `sk-ant-placeholder-key-for-credential-isolation` | `ANTHROPIC_API_KEY` provided to host, or Anthropic WIF configured | Non-secret placeholder accepted by Claude clients (real auth via `ANTHROPIC_BASE_URL`) |
-| `CLAUDE_CODE_API_KEY_HELPER` | `/usr/local/bin/get-claude-key.sh` | `ANTHROPIC_API_KEY` provided to host | Helper script for Claude Code CLI |
+| `OPENAI_BASE_URL` | `http://172.30.0.30:10000` | Static OpenAI key, native OpenAI WIF, or Databricks OIDC with an explicit OpenAI upstream | Redirects OpenAI SDK to proxy |
+| `ANTHROPIC_BASE_URL` | `http://172.30.0.30:10001` | Static Anthropic key, Anthropic WIF, or Databricks OIDC with an explicit Anthropic upstream | Redirects Anthropic SDK to proxy |
+| `ANTHROPIC_AUTH_TOKEN` | `sk-ant-placeholder-key-for-credential-isolation` | Static Anthropic key, Anthropic WIF, or eligible Databricks OIDC | Non-secret placeholder accepted by Claude clients (real auth via `ANTHROPIC_BASE_URL`) |
+| `CLAUDE_CODE_API_KEY_HELPER` | `/usr/local/bin/get-claude-key.sh` | Static Anthropic key, Anthropic WIF, or eligible Databricks OIDC | Helper script for Claude Code CLI |
 | `COPILOT_API_URL` | `http://172.30.0.30:10002` | `COPILOT_GITHUB_TOKEN` or `COPILOT_PROVIDER_API_KEY` provided to host | Redirects Copilot CLI to sidecar |
 | `COPILOT_TOKEN` | `ghu_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` | `COPILOT_GITHUB_TOKEN` or `COPILOT_PROVIDER_API_KEY` provided to host | Placeholder token (real auth via API_URL) |
 | `COPILOT_GITHUB_TOKEN` | `ghu_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` | `COPILOT_GITHUB_TOKEN` provided to host | Placeholder token protected by one-shot-token (real token in sidecar) |
@@ -532,8 +570,8 @@ The agent container receives **redacted placeholders** and proxy URLs:
 | `GEMINI_CLI_SYSTEM_SETTINGS_PATH` | `/etc/awf/gemini-cli/settings.json` | Compose-backed Gemini routed through the proxy, unless `GOOGLE_GENAI_USE_VERTEXAI`/`GOOGLE_GENAI_USE_GCA` is `true` | Root-owned, read-only Gemini CLI system settings file that pins `security.auth.selectedType` to `gemini-api-key` |
 | `GOOGLE_VERTEX_BASE_URL` | `http://172.30.0.30:10004` | `GOOGLE_API_KEY` or GCP OIDC configured | Redirects Vertex AI requests to proxy |
 | `GOOGLE_API_KEY` | `google-api-key-placeholder-for-credential-isolation` | `GOOGLE_API_KEY` or GCP OIDC configured | Placeholder so Vertex mode auth checks pass (real key or WIF token in sidecar) |
-| `OPENAI_API_KEY` | `sk-placeholder-for-api-proxy` | `OPENAI_API_KEY` provided to host | Non-secret placeholder required by newer Codex clients; the real host value is excluded and held in the sidecar |
-| `CODEX_API_KEY` | `sk-placeholder-for-api-proxy` | `OPENAI_API_KEY` provided to host | Non-secret placeholder for Codex routing; the sidecar replaces its auth header |
+| `OPENAI_API_KEY` | `sk-placeholder-for-api-proxy` | Static OpenAI key, native OpenAI WIF, or eligible Databricks OIDC | Non-secret placeholder required by newer Codex clients; the real host value is excluded and held in the sidecar |
+| `CODEX_API_KEY` | `sk-placeholder-for-api-proxy` | Static OpenAI key, native OpenAI WIF, or eligible Databricks OIDC | Non-secret placeholder for Codex routing; the sidecar replaces its auth header |
 | `ANTHROPIC_API_KEY` | Not set | Always | Excluded from agent (held in api-proxy) |
 | `HTTP_PROXY` | `http://172.30.0.10:3128` | Always | Routes through Squid proxy |
 | `HTTPS_PROXY` | `http://172.30.0.10:3128` | Always | Routes through Squid proxy |
@@ -584,6 +622,21 @@ API keys are held in the sidecar container, not the agent:
 - Agent code cannot read API keys from environment variables
 - A compromised agent cannot exfiltrate credentials
 - Keys are not exposed in the agent container's stdout/stderr logs
+
+#### Upstream credential-echo masking
+
+The sidecar also protects against an upstream that echoes the credential it was just given (for example in a `401`/`502` diagnostic body, a response header, or a transport error). For each request it remembers the credential values it actually injected: provider API keys, bearer tokens, the freshly minted OIDC token, trusted-service secret headers, and the AWS access key, session token and signature of a SigV4-signed request. It masks those values before anything reaches the agent or the sidecar log:
+
+- **Response bodies** are masked in a stream, holding back only a suffix that could complete a credential in the next chunk. For identity-encoded bodies, masking is same-byte-length (a byte that does not occur in any credential), so an existing `Content-Length` remains valid. JSON-escaped forms are masked as well.
+- **Response headers** whose name or value contain a credential are dropped or masked, and integrity headers (`ETag`, `Content-MD5`, `Digest`, `Content-Digest`, `Repr-Digest`) are removed from masked responses because they describe the original bytes.
+- **Body-bearing compressed responses** (`gzip`, `deflate`, `br`) are decoded, masked and re-encoded. Since the encoded body can change size, `Content-Length` is removed. An unsupported `Content-Encoding`, or a corrupt or truncated compressed body, fails closed: the client receives `502` `Upstream response could not be safely inspected` (or the connection is aborted) instead of unmasked bytes.
+- **Errors and logs** (`request_error`, WebSocket upgrade failures) pass through the same redaction, and WebSocket handshakes, message frames and close reasons are masked without buffering ordinary model output.
+
+Encoding validation applies only when a response body is present. `HEAD`, `204`, `205`, `304`, and responses with `Content-Length: 0` are treated as bodyless: their `Content-Encoding` is not decoded or validated and can be retained, including an unsupported value.
+
+Masking is a defense-in-depth layer for credentials the sidecar itself injected; it does not replace keeping keys out of the agent environment. A `502` with `Upstream response could not be safely inspected` is a masking failure, not a provider authentication error.
+
+Implementation: `containers/api-proxy/credential-protection.js`, `containers/api-proxy/credential-websocket.js`. Tests: `containers/api-proxy/credential-protection.test.js`, `containers/api-proxy/server.credential-isolation.test.js`.
 
 :::danger[Protect host credentials]
 API keys are stored in the sidecar container's environment and in the Docker Compose configuration on disk. Protect the host filesystem and configuration accordingly. Only non-sensitive key prefixes are logged for debugging.
@@ -642,7 +695,7 @@ OpenAI API
 ### 3. Header injection
 
 The Node.js proxy automatically:
-- **Strips** any client-supplied `Authorization`, `x-api-key`, `Proxy-Authorization`, and `X-Forwarded-*` headers
+- **Strips** any client-supplied `Authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `Proxy-Authorization`, `Forwarded`, `Via`, `x-awf-caller`, and `X-Forwarded-*` headers
 - **Injects** the correct authentication headers:
   - **OpenAI**: `Authorization: Bearer $OPENAI_API_KEY`
   - **Anthropic**: `x-api-key: $ANTHROPIC_API_KEY` and `anthropic-version: 2023-06-01` (if not already set by the client)
@@ -719,8 +772,15 @@ These entries document and constrain agent-originated traffic. They do not const
 | `--gemini-api-base-path <path>` | empty | Base path prefix for Gemini API requests. Can also be set via `GEMINI_API_BASE_PATH` env var. |
 | `--vertex-api-target <host>` | `aiplatform.googleapis.com` | Custom upstream for Vertex API requests. Can also be set via `VERTEX_API_TARGET` env var. |
 | `--vertex-api-base-path <path>` | empty | Base path prefix for Vertex API requests. Can also be set via `VERTEX_API_BASE_PATH` env var. |
-| `--openai-api-auth-header <name>` | `Authorization` (with `Bearer` prefix) | Custom auth header name for OpenAI requests — sends the raw key/token value with no prefix. Can also be set via `AWF_OPENAI_AUTH_HEADER` env var. |
-| `--anthropic-api-auth-header <name>` | `x-api-key` | Custom auth header name for Anthropic requests — sends the raw key/token value with no prefix. Can also be set via `AWF_ANTHROPIC_AUTH_HEADER` env var. |
+| `--openai-api-auth-header <name>` | `Authorization` (with `Bearer` prefix) | Custom auth header name for OpenAI requests — sends the raw key/token value with no prefix unless an auth scheme is configured. Can also be set via `AWF_OPENAI_AUTH_HEADER` env var. `traceparent`, `tracestate` and `baggage` are reserved and rejected at startup. |
+| `--anthropic-api-auth-header <name>` | `x-api-key` | Custom auth header name for Anthropic requests — sends the raw key/token value with no prefix unless an auth scheme is configured. Can also be set via `AWF_ANTHROPIC_AUTH_HEADER` env var. `traceparent`, `tracestate` and `baggage` are reserved and rejected at startup. |
+| `--openai-api-auth-scheme <scheme>` | Unset | Static-key scheme prefix, such as `Bearer`. Uses the custom auth header if set, otherwise `Authorization`. Also `AWF_OPENAI_AUTH_SCHEME` or `apiProxy.targets.openai.authScheme`. |
+| `--anthropic-api-auth-scheme <scheme>` | Unset | Static-key scheme prefix, such as `Bearer`. Uses the custom auth header if set, otherwise `Authorization`. Also `AWF_ANTHROPIC_AUTH_SCHEME` or `apiProxy.targets.anthropic.authScheme`. |
+
+`authScheme` accepts a non-empty HTTP authentication scheme token. A static
+credential already prefixed with that scheme (case-insensitive) is not prefixed
+again. Without this option, existing header behavior is unchanged. It does not
+change OIDC headers; Databricks OIDC always uses `Authorization: Bearer`.
 
 > **Important**: When using a custom `--openai-api-target` or `--anthropic-api-target`, you must add the target domain to `--allow-domains` so the firewall permits outbound traffic. AWF will emit a warning if a custom target is set but not in the allowlist.
 
@@ -765,6 +825,21 @@ apiProxy:
   anthropicCacheTailTtl: "1h"
 ```
 
+### Hosted web defaults and transport boundaries
+
+Omitting `apiProxy.hostedWeb.claude`, `.codex`, or `.gemini` disables hosted
+web retrieval features covered by those provider hosted-web policy paths. This
+default is enforced for those hosted-web controls even without a serialized
+policy, regardless of engine or BYOK configuration.
+`network.allowDomains` is not a fallback. There is no unrestricted setting:
+`enabled: true` requires an explicit allowlist or blocklist.
+
+HTTP requests and SSE responses are supported. Hosted-web-enforced routes reject
+opaque WebSocket upgrades because AWF cannot inspect later frames. Compressed
+request bodies are rejected with `hosted_web_transport_unsupported`. Embedded
+batch requests are inspected; opaque file-backed batch and cache references
+that hide hosted tools are rejected.
+
 ### Claude hosted web search and fetch policy
 
 Anthropic's hosted server tools (`web_search_YYYYMMDD`, `web_fetch_YYYYMMDD`) run on Anthropic infrastructure, not inside the agent container. Squid only ever sees the request to `api.anthropic.com`; the domain that was actually searched or fetched is never presented to the domain ACL and never appears in Squid access logs, and the retrieved content comes back inside an already-allowed API response.
@@ -788,7 +863,7 @@ Blocklist mode (`blockedDomains`) and a hard prohibition (`enabled: false`) are 
 
 The configured policy is an immutable upper bound. A request may narrow it — intersecting an allowlist, adding to a blocklist, or lowering `max_uses` — but can never broaden, replace, or remove it. Anything that cannot be represented safely (a cross-mode filter, an empty allowlist intersection, a malformed domain, an unrecognized hosted tool version) is rejected with a structured API-proxy error before the request reaches Anthropic; policy errors never include prompts, queries, URLs, or request bodies. Requests that contain no hosted web tool are forwarded unchanged.
 
-This setting is config-only — there is no CLI flag. AWF serializes the validated policy into the sidecar as `AWF_CLAUDE_HOSTED_WEB_POLICY`, which is generated solely from validated configuration and is never accepted from the agent; the sidecar fails startup if it is invalid. **Omitting `apiProxy.hostedWeb.claude` preserves the previous pass-through behaviour and does not constrain Claude-hosted egress.**
+This setting is config-only — there is no CLI flag. AWF serializes the validated policy into the sidecar as `AWF_CLAUDE_HOSTED_WEB_POLICY`, which is generated solely from validated configuration and is never accepted from the agent; the sidecar fails startup if it is invalid. **Omitting `apiProxy.hostedWeb.claude` disables Claude-hosted search and fetch.** Existing explicit enabled policies retain their allowlist/blocklist and `maxUses` behavior.
 
 See [§9.8 of the AWF config spec](./awf-config-spec.md#98-claude-hosted-web-search-and-fetch) for the complete precedence and error matrix.
 
@@ -829,11 +904,77 @@ malformed filters/domains/URLs, unsupported access modes, and unknown hosted
 search shapes fail closed with structured errors that exclude request content.
 Ordinary OpenAI requests without a hosted-web surface remain unchanged.
 
+OpenAI Chat hosted search is rejected because that surface has no supported
+domain filters. Use a supported Responses or standalone search route with an
+explicit policy instead. Agent session endpoints and requests referencing agent
+or session state are also rejected: their stored tools cannot be inspected or
+bounded by the sidecar, even when hosted web is enabled.
+
+Copilot BYOK and Foundry OpenAI-compatible requests also fail closed on
+`session_id` or `session`: an unknown provider may use these fields to restore
+opaque server-side state, even if they are intended as tracking metadata.
+Consequently, BYOK `AWF_PROVIDER_SESSION_ID` or extra body fields containing
+`session_id` may cause those requests to be rejected. Hosted retrieval on
+arbitrary compatible providers is rejected even when enabled, because their
+enforcement of OpenAI domain filters cannot be assumed.
+
 This setting is config-only. `AWF_CODEX_HOSTED_WEB_POLICY` is an internal value
 generated from validated config, and invalid serialization fails sidecar
-startup. Omitting `apiProxy.hostedWeb.codex` preserves pass-through behavior
-and **does not constrain Codex-hosted egress**. See [§9.9 of the AWF config
-spec](./awf-config-spec.md#99-codexopenai-hosted-web-policy).
+startup. **Omitting `apiProxy.hostedWeb.codex` disables Codex-hosted retrieval.**
+Existing explicit enabled allowlist/blocklist policies are unchanged.
+See [§9.9 of the AWF config spec](./awf-config-spec.md#99-codexopenai-hosted-web-policy).
+
+### Gemini hosted web policy
+
+`apiProxy.hostedWeb.gemini` uses the same configuration shape, domain validation,
+and positive-integer `maxUses` validation as Claude. The sidecar enforces
+`AWF_GEMINI_HOSTED_WEB_POLICY` on both Gemini and Vertex routes. Omission
+disables hosted retrieval, regardless of engine or BYOK configuration.
+
+The configuration contract accepts explicit policies, for example:
+
+```yaml
+apiProxy:
+  hostedWeb:
+    gemini:
+      enabled: true
+      blockedDomains:
+        - untrusted.example
+        - ads.example
+```
+
+:::caution[Accepted configuration does not enable hosted retrieval]
+All Gemini hosted retrieval is currently unsupported. An explicit enabled
+allowlist or blocklist is valid configuration, but matching tools are rejected
+before upstream dispatch with `gemini_hosted_web_policy_unsupported`.
+:::
+
+The Gemini Developer API does not support `excludeDomains`; the
+[public JavaScript SDK's Developer API converter](https://github.com/googleapis/js-genai/blob/0d73363e6cc1a88684963395c18cc518e2d3c2ac/src/converters/_models_converters.ts#L3290-L3306)
+rejects that field. AWF does not inject it or promise domain-scoped opt-in.
+The shared Vertex route uses the same conservative rejection because its
+exclusion filter's subdomain semantics are not established.
+
+Rejected hosted retrieval surfaces include:
+
+- `googleSearch` / `google_search`, under either allowlist or blocklist policies
+- `urlContext` / `url_context`
+- `googleSearchRetrieval` / `google_search_retrieval`
+- `enterpriseWebSearch` / `enterprise_web_search`, `retrieval`,
+  `googleMaps` / `google_maps`, and `fileSearch` / `file_search`
+- Unknown retrieval shapes, which fail closed
+
+Gemini Interactions typed retrieval tools are also unsupported: there is no
+proven provider-enforced domain filter. Non-retrieval tool declarations remain
+unchanged. Opaque batch and `cachedContent` / `cached_content` references are
+rejected rather than bypassing inspection.
+
+Agent-backed Interactions (including Deep Research via top-level `agent`) can
+enable hosted retrieval without `tools`. AWF rejects all such requests: disabled
+for omitted/disabled policies, unsupported for enabled policies.
+
+See [§9.11 of the AWF config spec](./awf-config-spec.md#911-gemini-hosted-web-policy)
+for the configuration and enforcement contract.
 
 ### Container configuration
 
@@ -841,7 +982,7 @@ The sidecar container:
 - **Image**: `ghcr.io/github/gh-aw-firewall/api-proxy:latest`
 - **Base**: `node:22-alpine`
 - **Network**: `awf-net` at `172.30.0.30`
-- **Ports**: 10000 (OpenAI), 10001 (Anthropic), 10002 (GitHub Copilot), 10003 (Google Gemini), 10004 (Google Vertex AI)
+- **Ports**: 10000 (OpenAI), 10001 (Anthropic), 10002 (GitHub Copilot), 10003 (Google Gemini), 10004 (Google Vertex AI), 10005 (Azure Foundry, optional: binds only when `FOUNDRY_API_TARGET` and `FOUNDRY_API_KEY` are set)
 - **Proxy**: Routes via Squid at `http://172.30.0.10:3128`
 
 ## Copilot CLI native Auto routing (not supported)
@@ -942,18 +1083,30 @@ model using the configured Copilot credentials:
 - Redundant backend prefixes such as `copilot/auto` are accepted. Query suffixes
   are preserved verbatim on the selected model and ranked retry candidates;
   this does not add support for options the selected model/upstream rejects.
-- Selection uses only this backend's live inventory and models whose runtime
-  `supported_endpoints` explicitly includes the requested protocol. A model ID
-  alone or a maintained model-name mapping is not sufficient, particularly for
-  native Messages. Backends that omit endpoint metadata cannot satisfy the
-  picker; AWF does not assume compatibility or switch to another backend.
-- Disabled picker models and models excluded by allow/deny policy are omitted.
-  Anthropic selection prefers the newest compatible Sonnet, then Opus, then
-  Haiku. Other families use highest-version ordering. Copilot Responses requests
-  containing Codex custom tools additionally require a Codex model.
+- Selection uses AWF's shared coding-tier fallback core (matching `POST /select-model`
+  and `apiProxy.routing` fallback) over this backend's live inventory, keeping
+  `model_provider` as a wire-compatibility model-family filter rather than a
+  `/select-model` parameter. On custom deployments, models must advertise live
+  `supported_endpoints` for the requested protocol: plain scoped `auto` (without
+  an effort override) can still select with effort omitted when the deployment
+  omits reasoning-effort metadata, while explicit effort overrides such as
+  `auto?effort=high` require deployment-local evidence for that effort, and
+  custom hosts without live endpoint evidence fail clearly.
+- Disabled picker models, retired models, and models excluded by allow/deny
+  policy or static preflight guards are omitted. Candidate ordering follows the
+  shared coding-tier fallback order (`standard`, then `premium`, then
+  `unclassified`, then `lightweight`). Within a tier, buckets come from each
+  model's recorded vendor in AWF's coding-tier facts: OpenAI and Anthropic
+  share the first bucket, followed by Google (Gemini), then all other vendors
+  (models without a recorded vendor sort with other vendors). Each bucket uses
+  newest release date first (undated last), then exact wire model ID. Responses
+  has no Codex-only model-name restriction (AWF translates `apply_patch` into a
+  standard function tool for any Responses model).
 - AWF removes `model_provider` before forwarding. Scoped requests never use the
-  global ordered fallback chain or unconstrained alias/middle-power fallback;
-  endpoint-blocked retries stay within the eligible ranked candidates.
+  global ordered fallback chain or automatic runtime recovery;
+  endpoint-blocked retries stay within the eligible ranked candidates and carry
+  each candidate's full `(model, effort)` tuple so retrying onto a no-effort
+  model (such as `claude-haiku-4.5`) cleanly strips the effort parameter.
 - Invalid combinations (including a concrete model with `model_provider`)
   return HTTP **400**. No eligible model after one inventory refresh returns
   HTTP **503**, code `scoped_auto_model_unavailable`, with troubleshooting advice.
@@ -991,53 +1144,73 @@ For failures, see [startup troubleshooting](troubleshooting.md#claudecodex-inlin
 
 ## Model Fallback
 
-When a model requested by an agent is unavailable on the target provider, the API proxy can automatically select an alternative using the **middle-power strategy**. This ensures requests complete without interruption.
+When a concrete model requested by an agent is unavailable on the target
+provider, the API proxy recovers at runtime using either an explicit ordered
+`apiProxy.fallbackModels` chain or same-provider automatic coding-tier recovery
+controlled by `apiProxy.modelFallback`.
+
+> **Legacy pre-dispatch fallback removal:** Pre-dispatch `middle_power` fallback
+> and hardcoded `gpt-5.<minor>` rewrites in `model-resolver.js` have been
+> removed. Concrete unavailable models pass through `model-resolver.js`
+> untouched and are handled uniformly by explicit `apiProxy.fallbackModels` or
+> coding-tier runtime recovery (`model-recovery.js`). Explicit `apiProxy.models`
+> aliases (including explicit `gpt-5` and `apiProxy.models[""]` for model-less
+> custom callers) remain supported. Legacy `apiProxy.modelFallback.strategy`
+> (such as `"middle_power"`) is accepted as a deprecated no-op and logs a
+> `model_fallback_strategy_deprecated` startup warning so existing compiled
+> lockfiles continue to work.
 
 ### Configuration
 
-Enable model fallback in your AWF config or via CLI:
+Configure automatic runtime recovery in your AWF config:
 
 **Config file:**
 ```yaml
 apiProxy:
   modelFallback:
     enabled: true
-    strategy: middle_power
+    excludeEngines: []
 ```
 
 **CLI:**
-Currently, model fallback is enabled by default when the API proxy is active. Set `apiProxy.modelFallback.enabled: false` in the config file to disable it.
+Automatic runtime recovery is enabled by default when no explicit
+`apiProxy.fallbackModels` chain is configured. Set
+`apiProxy.modelFallback.enabled: false` (or list providers in
+`apiProxy.modelFallback.excludeEngines`) to disable it.
 
-### How it works
+### How resolution and recovery interact
 
-When a model request is not found:
+1. **Exact model matches** already advertised by the active provider pass
+   through unchanged.
+2. **Explicit aliases** in `apiProxy.models` (including explicit `gpt-5` and
+   `apiProxy.models[""]` for model-less custom gateway requests) expand their
+   configured patterns and pick the highest-version eligible match.
+3. **Unavailable concrete models** (including unavailable `gpt-5.<minor>` IDs)
+   are not rewritten in `model-resolver.js`. Instead, if `apiProxy.fallbackModels`
+   is configured that chain owns recovery; otherwise, when
+   `apiProxy.modelFallback.enabled` is `true` and the provider is not in
+   `excludeEngines`, runtime recovery (`model-recovery.js`) selects the highest
+   compatible coding-tier replacement. When `apiProxy.modelFallback.enabled` is
+   `false` (or the provider is excluded), unavailable concrete models fail
+   closed.
 
-1. The proxy checks if an exact model match exists on the provider — if so, use it
-2. For `gpt-5.*` requests on OpenAI, check if a lower `gpt-5.*` version is available — if so, use it
-3. Check if a model alias can resolve the request — if so, use the result
-4. **Activate fallback** (if enabled): Select the median-tier model from all available models
-   - Sorts models by capability tier: **Opus/GPT-5** (tier 5) → **Sonnet/GPT-4** (tier 4) → **Haiku/GPT-3.5** (tier 3) → others
-   - Selects the middle model from this sorted list
-   - Logs the fallback reason and full candidate list
+### Models that can be chosen automatically
 
-For Copilot BYOK configurations that target non-`githubcopilot` endpoints (for
-example Azure OpenAI deployment URLs), middle-power fallback is automatically
-suppressed to avoid rewriting provider-specific deployment names.
-
-**Example:**
-```
-Agent requests: "unknown-model" on Anthropic
-Available models: ["claude-haiku-4-5", "claude-opus-4-1", "claude-sonnet-4-5"]
-Sorted by tier: ["claude-opus-4-1" (tier 5), "claude-sonnet-4-5" (tier 4), "claude-haiku-4-5" (tier 3)]
-Selected: claude-sonnet-4-5 (median)
-Reason: no_alias_match_and_not_in_available_models
-```
+Alias patterns containing `*`, scoped `auto`, Copilot `auto` on Responses, and
+automatic runtime recovery skip any model that the provider's own model list
+marks as unable to serve an agent: a Copilot model not enabled in the model
+picker, or a model whose `supported_endpoints` include none of Chat Completions,
+Responses, or Messages (for example a Decisions-only evaluation model). Models
+without that metadata stay eligible. A model ID requested directly, or an alias
+entry written without `*`, is never skipped. `/reflect` reports the decision per
+model in `routing_models[].automatic_selection_eligible`. See
+[the configuration spec](awf-config-spec.md#128-automatic-selection-is-restricted-to-models-that-can-serve-an-agent).
 
 ### Extended Alias Syntax
 
-Model aliases now support per-alias fallback control:
+Model aliases support per-alias recovery opt-out:
 
-**Legacy syntax** (string array) — fallback is **enabled**:
+**Legacy syntax** (string array), runtime recovery is **enabled**:
 ```yaml
 apiProxy:
   models:
@@ -1050,13 +1223,14 @@ apiProxy:
   models:
     fast:
       patterns: ["copilot/gpt-4*", "openai/gpt-4*"]
-      fallback: false  # Disable fallback for this alias
+      fallback: false  # Disable runtime recovery for this alias
     sonnet:
       patterns: ["copilot/*sonnet*"]
-      fallback: true   # Enable fallback (default)
+      fallback: true   # Enable runtime recovery (default)
 ```
 
-When `fallback: false`, if the alias patterns produce no candidates, resolution fails instead of trying middle-power fallback.
+When `fallback: false`, requests resolved through that alias opt out of
+automatic runtime recovery.
 
 ### Disabling Fallback
 
@@ -1080,32 +1254,70 @@ apiProxy:
 
 ### Retired and unavailable model recovery
 
-With `apiProxy.modelFallback.enabled` (the default), HTTP Responses, Chat
-Completions, and Messages inference requests recover from retired or unavailable
-models without requiring `fallbackModels`.
-Known-retired Copilot IDs prefer their suggested replacement if it is in the
-discovered catalogue, compatible, and permitted. Other candidates come from the
-same backend's captured catalogue in deterministic version-descending order.
-On native Copilot backends, a concrete ID missing from a populated catalogue is
-also recovered before dispatch. Custom deployment IDs are not presumed
-unavailable merely because a provider does not list them.
+AWF resolves one permitted fallback source per request and applies it
+consistently at both pre-dispatch local unavailability checks and upstream
+failure retries. For an upstream failure, the chosen source determines both
+the retry candidates and whether a replacement counts toward the automatic
+recovery limit:
 
-An upstream model-specific `400`/`404` (`model_not_supported`, `model_not_found`,
-or endpoint unavailability) can also trigger recovery. Configured
-`fallbackModels` retain their ordering and are tried before automatic catalogue
-alternatives. Automatic recovery never switches providers or credentials, never
-handles generic validation errors, `401`, `403`, `429`, or `5xx`, and makes at
-most three model substitutions per request, including a pre-dispatch replacement.
-Existing same-model endpoint recovery remains available.
+- **Explicit `apiProxy.fallbackModels` configured:** The configured chain is the
+  **only** replacement source for both local retirement/unavailability checks
+  and upstream failures (`5xx`, `404`, connection errors, `model_not_supported`,
+  `model_endpoint_incompatible`), including cross-provider entries. Automatic
+  catalogue recovery never appends unlisted models after an explicit chain.
+- **No `fallbackModels` configured, and `apiProxy.modelFallback.enabled` is
+  `true` (the default):** HTTP Responses, Chat Completions, and Messages
+  inference requests recover automatically on retired models, concrete IDs
+  missing from an authoritative Copilot catalogue, or upstream `400`/`404`
+  `model_not_supported` / `model_endpoint_incompatible` responses. Custom
+  deployment IDs are not presumed unavailable merely because a provider does not
+  list them.
+- **No `fallbackModels` configured, and `apiProxy.modelFallback.enabled` is
+  `false` (or the provider is excluded):** Concrete models fail closed without
+  substitution.
+
+Automatic recovery stays strictly within the same provider, never handles
+generic validation errors, `401`, `403`, `429`, or `5xx`, and makes at most
+three model substitutions per request, including a pre-dispatch replacement.
+Admitted candidates are ranked with AWF's shared coding-tier order (`standard`,
+`premium`, `unclassified`, `lightweight`, `none`), matching `apiProxy.routing`
+fallback and `POST /select-model`. Within a tier, buckets come from each
+model's recorded vendor in AWF's coding-tier facts: OpenAI and Anthropic share
+the first bucket, followed by Google (Gemini), then all other vendors (models
+without a recorded vendor sort with other vendors). Each bucket uses newest
+`releaseDate` first (undated last), then exact wire model ID.
+Known-retired model suggestions are retained in error diagnostics rather than
+overriding coding-tier order. Existing same-model endpoint recovery remains
+available.
 
 Automatic candidates must preserve the client's endpoint/protocol, tools,
 streaming, structured-output and multimodal requirements, explicit reasoning
-effort, and known context/output limits. Unknown feature support fails closed:
-AWF does not drop tools, remove request fields, or normalize an unsupported
-effort to make a replacement work. Every replacement passes the existing
-allow/deny, multiplier, credit-pricing, and budget guards. Enclave capability
+effort (and omitted effort without injecting an unrequested effort field), and
+known context/output limits. On Copilot, live `capabilities.supports` metadata
+from `/models` is enforced; on native OpenAI and Anthropic (whose `/v1/models`
+responses return ID-only records), verified coding-tier models (`standard`,
+`premium`, `lightweight`) with exact-ID protocol evidence in
+`native-protocols.json` are admitted for standard streaming and function-tool
+requests on Anthropic `/v1/messages` and OpenAI `/v1/responses` (and
+streaming-only on OpenAI `/v1/chat/completions`, since models like
+`gpt-6.2-sol` require `/responses` for tool calling) when known capacity bounds
+and `assessRequestCompatibility` pass, while unverified models, models lacking
+capacity metadata for a requested limit, and unsupported exotic content types
+(such as audio or video) continue to fail closed. Every replacement passes the
+existing allow/deny, multiplier, credit-pricing, and budget guards. Enclave
+capability
 checks and per-attempt reservations still run before each upstream dispatch.
 Requests whose model remains available are unchanged by this recovery path.
+
+On native OpenAI Responses, `store: false` does not prevent automatic recovery.
+A replacement with verified reasoning support can honor Codex's
+`include: ["reasoning.encrypted_content"]` without changing the requested effort.
+Automatic reasoning summaries and text verbosity also require verified support
+on the replacement model.
+The retry preserves the include, prompt cache key, and client metadata. Stored
+response or conversation references, item references, replayed reasoning or
+encrypted input, and server-issued Codex turn state still prevent automatic
+substitution even with `store: false`.
 
 Each substitution emits a structured `model_fallback` warning containing the
 requested/from/to model, provider, and retirement/unavailability reason, without
@@ -1174,9 +1386,9 @@ Before an automatic upstream inference attempt, a candidate must have a
 `compatible` assessment for the captured request and concrete endpoint plan.
 Both `incompatible` and `unverified` candidates are skipped, preserving candidate
 order and all existing policy, retirement, harness, recovery opt-out and budget
-checks. This applies to ordered/automatic replacement, synthesized initial
-resolver fallback, alias endpoint recovery and alternate wire-endpoint retry,
-not primary direct-request pass-through or an explicitly matched alias.
+checks. This applies to ordered/automatic replacement, alias endpoint recovery
+and alternate wire-endpoint retry, not primary direct-request pass-through or
+an explicitly matched alias.
 No new opt-in flag or recovery trigger is introduced. Skips dispatch no inference
 and consume no inference usage or extra pricing selection.
 Existing same-provider Gemini/Vertex native model-path rewrites remain
@@ -1209,9 +1421,7 @@ fallbacks retain native passthrough when only the path's model identifier change
 the body, backend, method and query remain unchanged. No directed translation
 contract or native feature-support claim is invented. Candidate policy,
 eligibility and budget checks still apply; unknown methods and cross-provider
-native directions remain unverified or unroutable. Initial synthesized resolver
-fallbacks use the same recognized native inference paths; an unchanged unknown
-endpoint does not establish passthrough compatibility. Primary direct requests
+native directions remain unverified or unroutable. Primary direct requests
 on those endpoints retain their existing behavior.
 Native Gemini/Vertex endpoints remain outside the endpoint-scoped recent
 compatibility diagnostics.
@@ -1230,10 +1440,10 @@ A permanent endpoint rejection never justifies an unchanged transient retry loop
 ### Health check
 
 Docker healthcheck on the `/health` endpoint (port 10000):
-- **Interval**: 1s
-- **Timeout**: 1s
-- **Retries**: 5
-- **Start period**: 2s
+- **Interval**: 2s
+- **Timeout**: 3s
+- **Retries**: 15
+- **Start period**: 30s
 
 The `/health` endpoint returns a JSON object that includes a `models_fetch_complete` field, indicating whether the startup model-discovery pass has finished:
 
@@ -1245,11 +1455,12 @@ The `/health` endpoint returns a JSON object that includes a `models_fetch_compl
   "providers": { "openai": true, "anthropic": false, "gemini": false, "copilot": false },
   "key_validation": { "complete": true, "results": { "openai": "valid" } },
   "models_fetch_complete": true,
-  "model_fallback": { "enabled": true, "strategy": "middle_power" },
   "metrics_summary": { "total_requests": 0, "success_rate": 100, "avg_latency_ms": 0 },
   "rate_limits": {}
 }
 ```
+
+`status` is `healthy` (HTTP 200) unless the Copilot token broker (`AWF_COPILOT_TOKEN_BROKER=true`, with `renewableAuth`) has no ready token. That case reports `status: "unavailable"` with HTTP 503 and `providers.copilot: false`. Static and cloud OIDC providers do not affect `status`. Model fallback settings are not part of `/health`; they appear in `/reflect` as `model_fallback`.
 
 Use `models_fetch_complete` as a readiness gate before submitting the first inference request, ensuring model lists are warm. See the [Readiness polling](#readiness-polling) recipe below.
 
@@ -1280,6 +1491,8 @@ curl -sf http://172.30.0.30:10000/reflect | jq '.models_fetch_complete, .endpoin
 
 The management port (10000) also exposes a `GET /reflect` endpoint for dynamic provider and model discovery. This allows agent harnesses to query which providers are configured and which models are available at runtime.
 
+Endpoint entries include `auth_type` when supplied by the adapter, such as `github-oidc/openai`, `github-oidc/azure`, or `static-key`. It reports the credential the proxy actually uses: for example, Anthropic reports `static-key` when OIDC is requested without the Actions OIDC variables but `ANTHROPIC_API_KEY` is set.
+
 ```bash
 curl http://172.30.0.30:10000/reflect
 ```
@@ -1298,19 +1511,23 @@ curl http://172.30.0.30:10000/reflect
       "routing_models": [
         {
           "model_id": "gpt-5.4",
+          "automatic_selection_eligible": true,
           "source": "maintained",
           "supported_endpoints": ["chat_completions", "responses"],
           "supported_reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
           "context_window_tokens": 1050000,
-          "candidate_metadata_complete": true
+          "candidate_metadata_complete": true,
+          "automatic_selection_eligible": true
         },
         {
           "model_id": "o3",
+          "automatic_selection_eligible": true,
           "source": "incomplete",
           "supported_endpoints": ["responses"],
           "supported_reasoning_efforts": null,
           "context_window_tokens": null,
-          "candidate_metadata_complete": false
+          "candidate_metadata_complete": false,
+          "automatic_selection_eligible": true
         }
       ],
       "models_url": "http://api-proxy:10000/v1/models"
@@ -1366,10 +1583,97 @@ Fields:
 - `models` — list of model IDs fetched from the provider at startup; `null` if the provider is not configured or model fetch failed
 - `model_metadata` — sanitized provider metadata, including pricing and provenance when the provider supplies it; currently Copilot supplies runtime pricing
 - `routing_models` — per-discovered-model endpoint, reasoning-effort, and context metadata used by task routing. `source` identifies provider-supplied or maintained fields; `candidate_metadata_complete: false` means the model cannot be offered as a route. `candidate_metadata_reason` explains known exclusions, such as a Copilot model not enabled in the model picker
+- `routing_models[].automatic_selection_eligible` — AWF's shared provider-metadata decision for automatic model selection. It is `false` for Copilot models explicitly disabled in the picker, models whose live `capabilities.type` is not `chat`, models reporting `capabilities.supports.tool_calls: false`, or models whose advertised endpoints include none of Chat Completions, Responses, or Messages (including an empty endpoint list). Missing metadata remains eligible. `automatic_selection_reason`, when present, gives the provider evidence (`model_picker_disabled`, `non_chat_model`, `tool_calls_unsupported`, or `no_agent_endpoint`). This decision uses the run's provider metadata, not model-name exclusions or maintained endpoint guesses. Explicit IDs and literal alias entries remain selectable even when it is `false`. Consumers that resolve `auto` before calling AWF, including gh-aw's Copilot harness, must use this field instead of independently inferring eligibility. A `true` value does not replace request-specific endpoint, capability, policy, or harness checks; it is independent of `candidate_metadata_complete`. See [the configuration spec](awf-config-spec.md#128-automatic-selection-is-restricted-to-models-that-can-serve-an-agent).
 - `copilot_native_auto` — Copilot-only CLI launch compatibility diagnostic, separate from API-level `automatic_model_selection`; currently `supported: false`. See [native Auto limitations](#copilot-cli-native-auto-routing-not-supported)
 - `model_api_mapping` — maintained endpoint and routing metadata, with source references, for model families where provider `/models` APIs do not publish those limits
 - `models_fetch_complete` — `true` once the startup model-fetch pass has finished
+- `model_selector` — advertises the management-port tier-fallback selection endpoint (`{ endpoint: "/select-model", method: "POST", supported_providers: [...] }`), listing the native/Copilot providers supported on this proxy instance (`copilot`, native `openai` on `api.openai.com`, native `anthropic` on `api.anthropic.com`, and native `gemini` on `generativelanguage.googleapis.com` using a static API key)
 - `models_url` — URL to query for the live model list
+
+The startup `models.json` snapshot also records `models_fetch_complete` and a
+safe `providers.<provider>.routing_models` projection containing model IDs,
+supported endpoints, reasoning efforts, and context windows. Missing capability
+fields are unknown; an empty array is an explicit empty list. The session
+artifact uses this projection rather than inferring routing capabilities from
+the pricing-only `model_metadata`.
+
+### Model selection endpoint (`POST /select-model`)
+
+The management port (10000) exposes a sandbox-local, read-only `POST /select-model` endpoint backed by the same static-admission, preflight, and deterministic coding-tier fallback core used by `apiProxy.routing` fallback. Non-routed callers can query it at startup to choose a model and endpoint, with or without negotiating a reasoning effort, without starting the router container.
+
+`POST /select-model` is strictly read-only over the pinned discovery catalogue and server-derived policy: it never triggers upstream catalogue refreshes, inference calls, routing state commits, or credit debits, and never invokes live per-invocation dispatch counters. If discovery for a supported provider is still `pending`, the endpoint awaits the bounded discovery readiness window before returning `catalog_unavailable`.
+
+**Supported providers:** `copilot` (GitHub Copilot catalog target), native `openai` (`https://api.openai.com`), native `anthropic` (`https://api.anthropic.com`), and native `gemini` (`https://generativelanguage.googleapis.com` with static `GEMINI_API_KEY` and no custom base path). Custom or unsupported deployments (Vertex, Gemini GCP OIDC, custom Gemini/OpenAI/Anthropic hosts, Foundry, Copilot BYOK) return `unsupported_provider` and never inherit native provider facts. Native Gemini selection is scoped to `POST /select-model` and does not extend `apiProxy.routing` router classification.
+
+An available endpoint is not necessarily suitable for a tool-using agent. Both
+`POST /select-model` and `apiProxy.routing` (as well as same-provider automatic
+recovery) read exact reviewed per-endpoint `features.tool_calls` facts projected
+into `modelProtocols` from `shared/model-information/sources/native-protocols.json`
+and `shared/model-information/sources/decisions.json`. Native OpenAI models
+whose Chat Completions endpoint does not unconditionally support tool calls
+(such as `gpt-6.2-sol`, `gpt-6.2-astra`, and `gpt-6.1-terra`, which require
+`/responses` for tool calling) are excluded from Chat Completions for tool-using
+automatic launches and tool-using recovery. When `/responses` is allowed, those
+models remain eligible there. If Chat Completions is the only allowed endpoint
+and no other model qualifies, `POST /select-model` returns
+`no_eligible_candidate`. On native Gemini, `POST /select-model` selects only
+exact model IDs with reviewed `generate_content` protocol support and
+affirmative `tool_calls` support. When the caller supplies an effort list,
+the model also needs reviewed `thinkingLevel` facts compatible with the
+requested settings. Exact model pins and plain Chat Completions requests
+without tools are unchanged.
+
+**Request bounds:** 16 KiB maximum body size (`413`, `Connection: close`), 5-second body read timeout (`408`, `Connection: close`), closed JSON schema rejecting unknown fields (`400`), at most 64 `candidate_models` patterns of up to 128 characters each, and linear-time non-backtracking wildcard matching.
+
+```bash
+curl -sS -X POST http://172.30.0.30:10000/select-model \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "provider": "copilot",
+    "endpoints": ["/responses", "/chat/completions"],
+    "candidate_models": null,
+    "supported_efforts": ["low", "medium", "high"],
+    "allow_no_effort": true,
+    "effort_override": null,
+    "objective": "default"
+  }'
+```
+
+**Request fields:**
+- `provider` *(required)*: target provider name (`"copilot"`, `"openai"`, `"anthropic"`, `"gemini"`, or another provider name which yields `unsupported_provider`)
+- `supported_efforts` *(required)*:
+  - A non-empty array lists unique efforts the caller can send (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+  - `[]` requires verified omission: only models that forbid effort or are verified to allow omitting it are eligible.
+  - `null` selects a model and endpoint without negotiating effort. Models known to require effort are excluded, but unknown omission support does not disqualify a model. Compatible models follow the shared coding-tier order. Within a tier, buckets come from each model's recorded vendor in AWF's coding-tier facts: OpenAI and Anthropic share the first bucket, followed by Google (Gemini), then all other vendors (models without a recorded vendor sort with other vendors). Within each bucket, the newest release date comes first (undated last), then exact wire model ID breaks ties. The selector returns `effort: null`; this does not guarantee that the provider accepts omitted effort.
+- `endpoints` *(optional)*: `null` (defaults to all supported agent endpoints) or a non-empty array of unique agent endpoints (`"/responses"`, `"/chat/completions"`, `"/v1/messages"`, `"/v1beta/models/:generateContent"`)
+- `candidate_models` *(optional)*: `null` or non-empty array of literal wildcard narrowing patterns (intersected with server `allowedModels` / `disallowedModels`; never widens server policy)
+- `allow_no_effort` *(optional, default `true`)*: when `false`, excludes omitted-effort choices and models that forbid reasoning effort; when `true` and `effort_override` is `null`, effort-optional models (`mode: "optional"`) with no overlap with `supported_efforts` yield a valid omitted-effort (`effort: null`) choice
+- `effort_override` *(optional)*: `null` or a single effort level validated against `supported_efforts` and the model's reasoning capabilities before protocol selection
+- `objective` *(optional, default `"default"`)*: `"default"`, `"balanced"`, `"economy"`, `"robust"`, or `"auto"` (`"robust"` orders `premium` before `standard`; other modes order `standard` before `premium`)
+
+**Response statuses (HTTP `200`):**
+- `selected`: one concrete validated tuple:
+  ```json
+  {
+    "status": "selected",
+    "provider": "copilot",
+    "wire_model": "gpt-6.2-sol",
+    "endpoint": "/responses",
+    "effort": "medium",
+    "tier": "standard",
+    "selection_source": "tier_fallback"
+  }
+  ```
+- `unsupported_provider`: `{ "status": "unsupported_provider", "provider": "..." }` when the provider or deployment is outside the supported native/Copilot matrix
+- `catalog_unavailable`: `{ "status": "catalog_unavailable", "provider": "...", "discovery_state": "failed" | "pending" }` when provider discovery failed or remained `pending` after the bounded readiness wait
+- `no_eligible_candidate`: `{ "status": "no_eligible_candidate", "provider": "..." }` when the provider is supported and `ready` (including ready-but-empty `[]`), but no candidate passes policy, `candidate_models`, endpoints, effort, or static preflight guards (`max-model-multiplier`, verified pricing under `AWF_MAX_AI_CREDITS`, retired-model, latched pricing-failure, and harness eligibility checks)
+
+For example, if the Copilot catalogue advertises `claude-sonnet-5.5` on
+`/chat/completions` with supported efforts but no omission rule, `null` can
+select it with `effort: null`, while `[]` skips it. With `supported_efforts: null`,
+`allow_no_effort: false` or a valid non-null `effort_override` yields
+`no_eligible_candidate`. This model-only mode is specific to `/select-model`;
+it does not change `apiProxy.routing` or inject effort into inference requests.
 
 #### Model decision diagnostics: agent workflow
 
@@ -1575,6 +1879,42 @@ unchanged, and only an unrecovered failure publishes the terminal private result
 and primary `stage: "failure"` record. Independent nonzero harness exits remain
 nonzero.
 
+### Task classification
+
+When a v3 router table lists decision classifiers, the proxy can try Copilot's
+System One endpoint (`/v1/systemone`) or the Decisions endpoint (`/v1/decisions`)
+before the existing generative order. Decisions uses `gpt-6-luna-decisions` on
+GitHub Copilot and `gpt-6-luna` on native OpenAI, with the configured provider's
+credentials and exact support for the canonical `/v1/decisions` path. Both
+protocols send the same four rubric questions and one escaped conversation,
+without reasoning effort, and ask for an uncompressed JSON reply. Decisions
+matches choices by answer name, not array order. Copilot's dedicated decision
+models are not agent candidates.
+A Decisions call does not remove native Luna from the generative order. Other
+providers, older routers, and tables without a decision order keep the
+generative path.
+
+The proxy skips entries it cannot use with the configured provider, model policy,
+context limit, or credit budget. With an active AI-credit cap, a classifier
+needs a known endpoint rate. Neither Luna Decisions path has a rate enabled
+for automatic classification, so both are skipped under a cap. Automatic
+`microsoft-decision-1-1` classification sent to
+exactly `/v1/systemone` on first-party GitHub Copilot qualifies at
+[0 AI credits](model-catalogue-publication.md#active-canonical-fallback-pricing).
+Token usage is still recorded, and an exhausted cap still blocks requests.
+Skips do not consume attempts. A refusal, unusable answer, or recognized endpoint rejection
+uses one of the two attempts; the remaining attempt goes to the generative list,
+not another decision model. Usage reported in uncompressed JSON within the
+existing accounting limits, including on a recognized rejection, is recorded
+under the dispatched model and endpoint before fallback. Authentication,
+quota, budget, policy, and cancellation failures
+do not trigger another classifier call.
+
+Each attempt has at most 30 seconds within the 90-second bootstrap (or shorter
+job deadline). The proxy leaves time for `/route` if classification runs out of
+time or has no usable candidate. In automatic mode, routing without a
+classification uses balanced mode.
+
 ### Model-routing audit log
 
 When task-level routing is active, the sidecar always writes
@@ -1590,16 +1930,27 @@ Every record includes `_schema: "model-routing/v<AWF_VERSION>"`, an ISO 8601
 UTC `timestamp`, `event: "model_routing"`, and a `stage` of `classification`,
 `selection`, `failure`, or `request`.
 
+If startup cannot load a configured provider's model catalogue and key validation
+reports an authentication rejection, the CLI and the failure record report
+`provider_auth_failed`. For an HTTP 401 or 403, the detail includes the status
+but not the credential or response body. Check that the credential is valid and
+has access to the provider. A failed egress proxy connection does not count as
+provider rejection. Without evidence of rejection, a missing catalogue still
+reports `provider_unavailable`.
+
 Selection records describe the decision, not merely the winning model:
 
 | Field | Meaning |
 |-------|---------|
 | `selected_model`, `selected_effort`, `selected_provider` | Canonical provider-qualified model, selected effort (or `null`), and provider. |
 | `wire_model`, `endpoint` | Wire model and endpoint advertised in `/reflect` for the selected model. |
+| `selection_source` | `router` when the router's validated rank chose, or `fallback` when AWF walked the eligible pool in coding-tier order. |
+| `fallback_reason` | Routing error code that triggered fallback (such as `no_route`, `router_unavailable`, `routing_contract_error`, `routing_timeout`, or a per-model guard code), or `null` for a router pick. |
+| `fallback_tier` | Coding tier chosen by fallback (`standard`, `premium`, `unclassified`, `lightweight`, or `none`), or `null` for a router pick. |
 | `labels`, `mode` | Validated classification labels and mode, or `null` when classification did not succeed. |
 | `classifier_model`, `classifier_effort` | Successful classifier's canonical model and effort, or `null` when no classifier succeeded. |
-| `router` | Router identity as `{name, version}`. |
-| `ranked_choices` | Ordered router choices, each containing `model` and `effort`. |
+| `router` | Router identity as `{name, version}`, or `null` when the router could not supply capabilities before fallback. |
+| `ranked_choices` | Ordered router choices, each containing `model` and `effort`, or `null` when the router did not return a validated rank. |
 | `objective`, `provider` | Routing objective and configured routing provider. |
 | `conversation_sha256` | SHA-256 digest of `JSON.stringify` of the validated staged conversation, not the original file bytes. |
 | `interaction_id` | ID produced by the existing Copilot interaction-ID builder. |
@@ -1675,6 +2026,26 @@ override bundled prices, including default and long-context tiers. Other
 providers continue to use bundled pricing because their model-list APIs do not
 currently advertise token prices. Failed or empty refreshes retain the last
 successful snapshot.
+
+Validated Copilot `billing.promo` discounts apply to provider-priced credit
+components after default or long-context tier selection. `discount_percent`
+must be a finite number from 0 to 100, `ends_at` must be an RFC3339 instant,
+and optional `starts_at` must precede it. The start is inclusive and expiry is
+exclusive, evaluated when accounting resolves pricing. Expired, future, malformed,
+or subsequently removed promotions do not discount usage. Canonical runtime
+rates remain list prices; operator overrides, configured catalogs/defaults, and
+fallback components are never implicitly discounted.
+
+Runtime `model_metadata[].promotion` describes the advertised promotion and its
+current `active` status; `applied: false` means the catalog's displayed prices
+remain undiscounted. Its banner is generated from validated fields and the model
+display name, not a provider-supplied message. Usage logs expose `pricing_promotion`
+and token-usage JSONL records expose `ai_credits_pricing_promotion`, including
+`applied`, `discountedComponents`, promotion ID/expiry, and list/effective source
+and tier. The standalone discount percentage is advertised metadata, not proof
+that a discount was applied. Reflection's `ai_credits.by_model[].pricing_promotion`
+describes the latest priced request, while credit totals aggregate the run.
+A 100% promotion records zero credits and still emits pricing metadata.
 
 Explicit `apiProxy.providers` model-cost overlays take precedence over all other
 pricing sources. A versioned `apiProxy.modelPricingCatalog` takes precedence
@@ -1884,18 +2255,22 @@ AWF supports OIDC-based credential exchange with multiple cloud providers via Gi
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `AWF_AUTH_TYPE` | ✅ | Set to `github-oidc` to enable OIDC authentication |
-| `AWF_AUTH_PROVIDER` | No | Cloud provider: `azure` (default), `aws`, `gcp`, `anthropic`, or `openai` |
-| `AWF_AUTH_OIDC_AUDIENCE` | No | Override the OIDC audience (provider-specific defaults apply) |
+| `AWF_AUTH_PROVIDER` | No | Provider: `azure` (default), `aws`, `gcp`, `anthropic`, `openai`, or `databricks` |
+| `AWF_AUTH_OIDC_AUDIENCE` | Required for Databricks | Override the OIDC audience (other providers have defaults) |
 | `ACTIONS_ID_TOKEN_REQUEST_URL` | ✅ | Provided automatically by the GitHub Actions runtime |
 | `ACTIONS_ID_TOKEN_REQUEST_TOKEN` | ✅ | Provided automatically by the GitHub Actions runtime |
 
 Never print or inspect either Actions OIDC variable. Documentation audits should verify the `id-token: write` permission and the presence/consistency of non-secret provider configuration instead.
 
 :::note[OIDC request capability is sidecar-only]
-AWF forwards `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` only to the api-proxy sidecar when `AWF_AUTH_TYPE=github-oidc`. The variables are excluded from the agent even when `--env-all`, `--env-file`, or explicit `--env` options request them. The minted GitHub JWT and exchanged provider credentials also remain inside the sidecar.
+AWF forwards `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` only to the api-proxy sidecar when `AWF_AUTH_TYPE=github-oidc` or when `GH_AW_OTLP_WORKLOAD_IDENTITY` is set for OTLP exporter workload identity (`buildOtelEnv()` in `src/services/api-proxy-env-config.ts`). The variables are excluded from the agent even when `--env-all`, `--env-file`, or explicit `--env` options request them. The minted GitHub JWT and exchanged provider credentials also remain inside the sidecar.
 
 GitHub Agentic Workflows handles HTTP MCP `auth.type: github-oidc` separately: the compiler-generated, runner-owned **Start MCP Gateway** step passes the Actions variables directly to the MCP gateway, which mints an audience-bound JWT for the remote server. AWF neither launches nor configures that gateway, and the variables do not need to pass through the agent. [github/gh-aw#50053](https://github.com/github/gh-aw/issues/50053) is resolved by [github/gh-aw#50054](https://github.com/github/gh-aw/pull/50054); recompile older workflow lock files that predate this direct runner-to-gateway path.
 :::
+
+### Cloud OIDC target binding
+
+Azure, AWS, GCP and Databricks credentials (`AWF_AUTH_PROVIDER=azure|aws|gcp|databricks`) are bound to the origin (scheme, host and port) of `COPILOT_PROVIDER_BASE_URL` when present. Otherwise, explicitly configured adapter targets must all have the same origin; conflicting or invalid targets disable cloud OIDC binding. Eligible adapters are `COPILOT_API_TARGET` (set by the CLI from the BYOK URL), `OPENAI_API_TARGET` or the Azure BYOK provider URL (`COPILOT_PROVIDER_TYPE=azure`), `ANTHROPIC_API_TARGET`, and Gemini/Vertex only when `AWF_AUTH_PROVIDER=gcp`. With no explicit target, only GCP OIDC remains available to the default Gemini and Vertex endpoints. Databricks has no such exception: it requires at least one explicit OpenAI, Anthropic, or Copilot target, and every explicit target (including `COPILOT_PROVIDER_BASE_URL`) must match the `AWF_AUTH_DATABRICKS_HOST` origin. Adapter selection is checked first: a default/unselected adapter, or one whose target does not match the selected origin, logs `cloud_oidc_not_bound` and does not initialize cloud OIDC; an available static credential remains usable. Only a selected Databricks target that reaches the workspace-origin check and fails it logs `cloud_oidc_target_refused` and disables static-key fallback. The sidecar also refuses to bind cloud credentials to `api.openai.com`, `api.anthropic.com`, `*.githubcopilot.com` and `copilot-api.*.ghe.com`, logging `cloud_oidc_target_refused` for a selected adapter. An adapter with no bound OIDC and no static credential follows its unconfigured behavior (for example, the OpenAI listener returns `404 OpenAI proxy not configured`). Neither event logs a token. See registry finding `AUTH-008`. Native OpenAI (`openai`) and Anthropic (`anthropic`) workload identity are unaffected. The OpenAI adapter inherits an Azure BYOK API key only when its effective target has the same origin as the BYOK URL.
 
 When `AWF_AUTH_TYPE=github-oidc` is set but `ACTIONS_ID_TOKEN_REQUEST_URL`/`ACTIONS_ID_TOKEN_REQUEST_TOKEN` are not available in the sidecar, Anthropic OIDC requests fail closed with:
 
@@ -1917,7 +2292,7 @@ Exchanges the GitHub OIDC JWT for an Azure AD access token via workload identity
 Default OIDC audience: `api://AzureADTokenExchange`
 
 :::caution[Agent routing is not automatically configured]
-Azure OIDC can initialize in the sidecar, but OIDC configuration alone does not set `OPENAI_BASE_URL` or OpenAI compatibility placeholders in the agent. `buildOpenAiCredentialEnv()` currently enables agent routing only when `OPENAI_API_KEY` is configured. Until OIDC-aware OpenAI routing is implemented, AWF does not provide a complete keyless Azure OpenAI invocation path.
+Azure OIDC can initialize in the sidecar, but OIDC configuration alone does not set `OPENAI_BASE_URL` or OpenAI compatibility placeholders in the agent. Agent routing is enabled by a static OpenAI key, native OpenAI WIF, or Databricks OIDC with an explicit eligible OpenAI upstream. Azure OIDC does not enable that path. AWF does not provide a complete keyless Azure OpenAI invocation path.
 :::
 
 ### AWS Bedrock
@@ -1959,7 +2334,7 @@ Exchanges the GitHub OIDC JWT for a GCP access token via the Security Token Serv
 Default GitHub OIDC audience: `https://iam.googleapis.com/` followed by the `gcpWorkloadIdentityProvider` value. `AWF_AUTH_OIDC_AUDIENCE` overrides this default; the STS audience remains `//iam.googleapis.com/` followed by the provider resource name.
 
 :::note
-`ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` are injected by the Actions runner automatically. AWF forwards them to the sidecar when `AWF_AUTH_TYPE=github-oidc` and excludes them from the agent container.
+`ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` are injected by the Actions runner automatically. AWF forwards them to the sidecar when `AWF_AUTH_TYPE=github-oidc` or when `GH_AW_OTLP_WORKLOAD_IDENTITY` is set for OTLP exporter workload identity, and excludes them from the agent container.
 :::
 
 :::tip
@@ -1974,6 +2349,85 @@ Regional locations use `LOCATION-aiplatform.googleapis.com`; the `us` and `eu` m
 OpenAI-compatible Vertex endpoints can still use the OpenAI adapter (`OPENAI_API_TARGET` plus a resource-specific `OPENAI_API_BASE_PATH` such as `/v1/projects/PROJECT_ID/locations/LOCATION/endpoints/openapi`).
 :::
 
+### Databricks OAuth token federation
+
+Select `provider: databricks` to exchange a GitHub Actions OIDC token for a
+Databricks workspace OAuth token, including for Unity Gateway model APIs.
+
+| Environment variable | Required | Description |
+|---|---|---|
+| `AWF_AUTH_DATABRICKS_HOST` | ✅ | HTTPS workspace origin, without credentials, path (other than `/`), query, or fragment |
+| `AWF_AUTH_DATABRICKS_CLIENT_ID` | No | Service-principal application ID; omit for account-wide federation policies |
+| `AWF_AUTH_OIDC_AUDIENCE` | ✅ | Federation-policy audience, typically the Databricks account ID; no default |
+
+The sidecar posts a form-encoded RFC 8693 exchange to
+`<workspace>/oidc/v1/token` with `scope=all-apis` and optional `client_id`,
+then injects the access token as `Authorization: Bearer`. No refresh token is
+issued. AWF bounds the cached lifetime by the GitHub JWT expiry and a
+conservative five-minute cap, then refreshes at 75% of that remaining lifetime,
+avoiding immediate refresh loops for tokens lasting five minutes or less.
+
+```yaml
+apiProxy:
+  targets:
+    anthropic:
+      host: dbc-1234.cloud.databricks.com
+      basePath: /ai-gateway/anthropic
+  auth:
+    type: github-oidc
+    provider: databricks
+    databricksHost: https://dbc-1234.cloud.databricks.com
+    databricksClientId: <service-principal-application-id>
+    oidcAudience: <databricks-account-id>
+```
+
+Run AWF with this config in a job with `permissions: id-token: write`.
+When using `sudo`, preserve `ACTIONS_ID_TOKEN_REQUEST_URL` and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN` for the host AWF process.
+Allowlist the workspace hostname. Databricks OIDC enables
+`ANTHROPIC_BASE_URL` and Claude compatibility placeholders without a static
+Anthropic key. Configuring an explicit OpenAI upstream likewise enables
+`OPENAI_BASE_URL` and Codex placeholders without a static OpenAI key. All
+targets must satisfy [cloud OIDC binding](#cloud-oidc-target-binding); default
+first-party upstreams never receive Databricks tokens, and the selected target
+origin must match `databricksHost`. Databricks bearer
+requests do not receive Anthropic's `oauth-2025-04-20` beta header.
+Unselected adapters retain their independent static credentials. An explicitly
+selected Databricks adapter does not fall back to a static key when its OIDC
+binding is refused or its token is unavailable.
+Federated tokens are restricted to model inference and model discovery routes:
+OpenAI- and Anthropic-compatible routes at the root, `/serving-endpoints`, or
+`/ai-gateway/openai` and `/ai-gateway/anthropic`, plus
+`/serving-endpoints/<endpoint>/invocations`. Discovery is GET-only and inference
+is POST-only. Other workspace APIs and WebSocket upgrades are rejected.
+Static-key adapters are not subject to this restriction.
+
+For Codex, select an explicit Responses provider pointing at the sidecar;
+`OPENAI_BASE_URL` alone does not reliably route the built-in provider's
+WebSocket requests. For example, in Codex `config.toml`:
+
+```toml
+model_provider = "awf"
+
+[model_providers.awf]
+name = "AWF"
+base_url = "http://172.30.0.30:10000"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+```
+
+For a static Databricks token instead, set the corresponding host-side API key
+and `apiProxy.targets.anthropic.authScheme: Bearer` (or
+`--anthropic-api-auth-scheme Bearer`). This sends bearer authorization instead
+of `x-api-key`, without storing the scheme in the secret.
+
+The exchange is covered by mocked HTTP tests, not live workspace verification.
+Using these fields in gh-aw workflow frontmatter also requires compiler support
+to emit them into AWF configuration.
+
+**Official docs:** [OAuth token federation](https://docs.databricks.com/aws/en/dev-tools/auth/oauth-federation-exchange) · [Unity Gateway](https://docs.databricks.com/aws/en/unity-gateway/concepts)
+
 ### OpenAI native workload identity federation
 
 Exchanges the GitHub OIDC JWT at `https://auth.openai.com/oauth/token` for a short-lived OpenAI access token, then injects it as `Authorization: Bearer` on upstream OpenAI requests. Select it with `AWF_AUTH_PROVIDER=openai`. Agent base-URL/placeholder routing is enabled from this configuration alone, without a static `OPENAI_API_KEY`.
@@ -1985,6 +2439,8 @@ Exchanges the GitHub OIDC JWT at `https://auth.openai.com/oauth/token` for a sho
 | `AWF_AUTH_OIDC_AUDIENCE` | No | OIDC audience (default `https://api.openai.com/v1`) |
 
 Both OpenAI IDs must be set for the sidecar to treat OpenAI WIF as configured. See [auth-matrix.md](auth-matrix.md#openai-native-workload-identity-federation) for the header and egress details.
+
+The sidecar caps the exchanged token lifetime at 3600 seconds, even when the exchange returns a longer `expires_in`. It caches the access token and refreshes it at 75% of its lifetime: a 300-second token refreshes after 225 seconds, rather than immediately. If a refresh fails, the sidecar retries no later than halfway through the token's remaining lifetime and, once the token has expired, keeps retrying with a fixed backoff.
 
 ### Anthropic API
 

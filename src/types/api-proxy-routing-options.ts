@@ -2,13 +2,39 @@
  * API proxy upstream routing and target customization options.
  */
 
-export type ModelRoutingGoal = 'cost' | 'cost-speed';
+export type ModelRoutingGoal = 'cost';
 export type ModelRoutingMode = 'economy' | 'balanced' | 'robust' | 'auto';
 export type ModelRoutingProvider = 'copilot' | 'openai' | 'anthropic';
+export type ModelRoutingEndpoint = '/responses' | '/chat/completions' | '/v1/messages';
+export type ModelRoutingEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface ModelRoutingConfig {
   provider?: ModelRoutingProvider;
   candidateModels?: string[];
+  /**
+   * Optional unordered list of inference endpoints the workflow's engine speaks.
+   * When set, AWF keeps only choices served on one of these endpoints in the candidate pool
+   * and selects each candidate's protocol from this list.
+   */
+  endpoints?: ModelRoutingEndpoint[];
+  /**
+   * Optional unordered list of reasoning effort values the workflow's engine driver supports.
+   * When set, AWF keeps only reasoning choices whose effort is in this list while keeping
+   * naturally effort-free models eligible unless `allowNoEffort` is `false`.
+   */
+  supportedEfforts?: ModelRoutingEffort[];
+  /**
+   * Whether naturally effort-free models remain eligible in the candidate pool.
+   * Defaults to `true`.
+   */
+  allowNoEffort?: boolean;
+  /** Request a private shortlist of up to this many distinct eligible bases (1 through 32). */
+  topK?: number;
+  /**
+   * Host path to gh-aw's evidence summary for adaptive selection. AWF reads it once before the
+   * agent starts and stages a private copy; the file must not be in an agent-visible path.
+   */
+  adaptiveSummaryFile?: string;
   objective: {
     goal: ModelRoutingGoal;
     mode: ModelRoutingMode;
@@ -25,6 +51,9 @@ export interface ModelRoutingBootstrapState {
   inputFile: string;
   containerInputFile: string;
   containerOutputDir: string;
+  /** Staged copy of the adaptive evidence summary, when `adaptiveSummaryFile` is configured. */
+  adaptiveInputFile?: string;
+  containerAdaptiveInputFile?: string;
 }
 
 export interface ApiProxyRoutingOptions {

@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { getPricingSnapshot, readPricingSnapshot, PricingSnapshot } from '../../shared/model-information/pricing-consumer';
 
 const { json, digest } = require('../../shared/model-information/publication-contract.cjs');
-const { resolveCentralTariff } = require('../../shared/model-information/pricing-resolution');
+const { resolveCentralTariff, resolvePricing } = require('../../shared/model-information/pricing-resolution');
 const root = path.resolve(__dirname, '../..');
 const filename = 'shared/model-information/pricing-consumer.v1.generated.json';
 type Mutable<T> = T extends object ? { -readonly [K in keyof T]: Mutable<T[K]> } : T;
@@ -16,6 +16,29 @@ const seal = (snapshot: Mutable<PricingSnapshot>) => {
 };
 
 describe('offline pricing consumer v1', () => {
+  it('leaves Copilot Decisions unpriced and rejects ordinary Luna tariffs in that endpoint scope', () => {
+    const snapshot = getPricingSnapshot();
+    expect(snapshot.maintained.some(model =>
+      model.identity.key === 'copilot/gpt-6-luna-decisions')).toBe(false);
+    const ordinary = snapshot.maintained.find(model => model.identity.key === 'copilot/gpt-6-luna')!;
+    expect(ordinary.tariffs.length).toBeGreaterThan(0);
+    const capture = {
+      identity: ordinary.identity, scope: { provider: 'copilot', channel: 'copilot-api' },
+      endpoint: 'decisions', inputTokens: 1000,
+      time: Date.parse('2026-11-29T18:04:52Z'), maxAge: 90 * 24 * 3600 * 1000,
+    };
+    const fact = { record: ordinary, source: 'offline-fixture', revision: snapshot.revision };
+    expect(resolveCentralTariff(capture, fact)).toBeNull();
+    const sources = Object.fromEntries([
+      'operator', 'configured', 'runtime', 'central', 'curated', 'imported',
+      'selector', 'configuredDefault', 'median', 'sentinel',
+    ].map(name => [name, () => { throw new Error(`Unscoped source reached: ${name}`); }]));
+    expect(resolvePricing({ ...capture, sources })).toMatchObject({
+      endpoint: 'decisions', result: null, missingModelPricing: true, componentSources: {},
+    });
+    expect(resolveCentralTariff({ ...capture, endpoint: undefined }, fact)).not.toBeNull();
+  });
+
   it('projects existing authorities losslessly, without staged facts or runtime observations', () => {
     const snapshot = getPricingSnapshot();
     const catalogue = require('../../shared/model-information/catalog.generated.json');
@@ -35,12 +58,34 @@ describe('offline pricing consumer v1', () => {
       scope: { provider: 'openrouter', channel: 'native-api' },
       prices: fallback.imported.openrouter,
     }]);
-    for (const id of ['gpt-5.6-sol-fast', 'gpt-6.1-sol-fast', 'mai-code-2-flash']) {
+    for (const id of ['gpt-5.6-sol-fast', 'gpt-6.1-sol-fast']) {
       expect(snapshot.maintained.some(model => model.identity.rawId === id)).toBe(false);
     }
     expect(snapshot.maintained.length).toBeGreaterThan(0);
     expect(Object.keys(snapshot.imported[0].prices).length).toBeGreaterThan(0);
   });
+
+  it.each([
+    ['gpt-5.6-luna', 200000, ['0.2', '0.02', '0.25', '1.2'], ['0.4', '0.04', '0.5', '1.8']],
+    ['gpt-6-luna', 272000, ['0.1', '0.01', '0.125', '0.5'], ['0.2', '0.02', '0.25', '0.75']],
+  ])('exports %s pricing for downstream accounting without borrowing Decisions tariffs',
+    (id, threshold, basePrices, longPrices) => {
+      const snapshot = readPricingSnapshot(JSON.stringify(getPricingSnapshot()));
+      const record = snapshot.maintained.find(model => model.identity.key === `copilot/${id}`)!;
+      expect(record.identity.rawId).toBe(id);
+      expect(record.tariffs).toHaveLength(2);
+      for (const [tier, prices] of [['default', basePrices], ['long_context', longPrices]] as const) {
+        const tariff = record.tariffs.find(item => item.tier === tier)!;
+        expect(tariff.scope).toEqual({ provider: 'copilot', channel: 'copilot-api' });
+        expect(tariff.currency).toBe('USD');
+        expect(tariff.unit).toBe('USD_PER_1M_TOKENS');
+        expect(['input', 'cachedInput', 'cacheWrite', 'output']
+          .map(field => tariff.components[field as keyof typeof tariff.components]!.price)).toEqual(prices);
+        expect(tariff.promptTokensAbove).toBe(tier === 'long_context' ? threshold : undefined);
+      }
+      expect(snapshot.maintained.some(model => model.identity.rawId === `${id}-decisions`)).toBe(false);
+    },
+  );
 
   it('retains decimal text, absent, unavailable and zero components, and exact scoped identities', () => {
     const snapshot = fixture();

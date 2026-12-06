@@ -2,6 +2,7 @@ import { WrapperConfig } from '../../types';
 import { applyAgentTimeout } from '../../option-parsers';
 import { logger } from '../../logger';
 import { buildConfig } from '../build-config';
+import type { ParsedCliOptions } from '../parsed-cli-options';
 import { LogAndLimitsResult } from './log-and-limits';
 import { NetworkOptionsResult } from './network-options';
 import { AgentOptionsResult } from './agent-options';
@@ -24,6 +25,7 @@ import {
 } from '../../nvx/runtime-validation';
 import { assertProtectedCommandOutputCaptureSupported } from '../../protected-command-output-capture';
 import { assertFilesystemWritePolicyCompatibility } from '../../filesystem-policy';
+import { assertPrivateHostSocketRuntime } from '../../private-host-sockets';
 import { withEarlyStartupDiagnostics } from '../../logs/early-startup-diagnostics';
 import {
   formatCloudHypervisorDockerFallbackWarning,
@@ -62,7 +64,7 @@ export function assembleAndValidateConfig(
   agentOptions: AgentOptionsResult,
 ): WrapperConfig {
   const config = buildConfig({
-    options,
+    options: options as ParsedCliOptions,
     agentCommand,
     logLevel: logAndLimits.logLevel,
     allowedDomains: networkOptions.allowedDomains,
@@ -97,6 +99,7 @@ export function assembleAndValidateConfig(
 
   try {
     assertProtectedCommandOutputCaptureSupported(config);
+    assertPrivateHostSocketRuntime(config);
   } catch (error) {
     logger.error(`❌ ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);

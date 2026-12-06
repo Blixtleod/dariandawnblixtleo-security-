@@ -3,6 +3,48 @@
 For mount destinations, service identities, host modes and runtime-specific
 sharing, see the [Filesystem Sharing Contract](filesystem-sharing-contract.md).
 
+## Host configuration: `AWF_CONFIG`
+
+Set `AWF_CONFIG` in the host environment to a complete AWF configuration
+document as JSON text, without creating a file or consuming stdin:
+
+```bash
+AWF_CONFIG='{"network":{"allowDomains":["github.com"]}}' \
+  awf -- curl https://api.github.com
+```
+
+This source accepts JSON only, not YAML or base64. It uses the same schema,
+validation, and configuration mapping as `--config`. An unset, empty, or
+whitespace-only variable is ignored.
+
+Explicit `--config <path>` or `--config -` selects the file or stdin instead
+of `AWF_CONFIG`; the documents are not merged, and the environment document
+is not parsed in that case. Explicit CLI flags override values in the
+selected document, and AWF defaults supply any remaining values.
+Invalid JSON or invalid configuration aborts before agent startup with a
+diagnostic identifying `AWF_CONFIG`, without echoing its contents.
+
+Use this variable for **non-secret configuration only**. Keep API keys,
+tokens, and other credentials in their existing dedicated environment
+variables or credential mechanisms, not inside `AWF_CONFIG`.
+`AWF_CONFIG` is host-only and is not forwarded to the agent, including through
+`--env-all`, `--env`, or `--env-file`.
+This is a host configuration source, distinct from `--env` and `--env-file`,
+which configure the agent's environment. When using `sudo`, ensure
+`AWF_CONFIG` is preserved, for example with `sudo --preserve-env=AWF_CONFIG awf`.
+
+### GitHub Actions example
+
+With AWF already installed:
+
+```yaml
+- name: Run with JSON configuration
+  env:
+    AWF_CONFIG: >-
+      {"network":{"allowDomains":["github.com"]},"logging":{"logLevel":"info"}}
+  run: sudo --preserve-env=AWF_CONFIG awf -- curl https://api.github.com
+```
+
 ## Usage
 
 ```bash
@@ -24,11 +66,42 @@ awf --env-file /tmp/runtime-paths.env -e MY_VAR=override 'command'
 
 ## Default Behavior
 
-When using `sudo -E`, these host variables are automatically passed: `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PERSONAL_ACCESS_TOKEN`, `USER`, `TERM`, `HOME`, `XDG_CONFIG_HOME`.
+When using `sudo -E`, these host variables are automatically passed: `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PERSONAL_ACCESS_TOKEN`, `USER`, `TERM`, `HOME`, `XDG_CONFIG_HOME`, `CHROME_CONFIG_HOME`.
 
-GitHub Actions supplies `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` when the job grants `id-token: write`. Never print or inspect either value. AWF excludes them from the agent environment. It forwards them directly to the API-proxy sidecar when `AWF_AUTH_TYPE=github-oidc`, and also when `GH_AW_OTLP_WORKLOAD_IDENTITY` is set to enable OIDC workload identity for the OTLP trace exporter (`src/services/api-proxy-env-config.ts`).
+GitHub Actions supplies `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` when the job grants `id-token: write`. Never print or inspect either value. AWF excludes them from the agent environment. It forwards them directly to the API-proxy sidecar when `AWF_AUTH_TYPE=github-oidc`, and also when `GH_AW_OTLP_WORKLOAD_IDENTITY` is set to enable OIDC workload identity for the OTLP trace exporter (`buildOtelEnv()` in `src/services/api-proxy-env-config.ts`).
 
 The following are always set/overridden: `PATH` (container values).
+
+**Temporary directory:** Compose agents default `TMPDIR` to their writable,
+private `/tmp`, rather than inheriting the host value through `--env-all`.
+AWF warns when it discards a non-default host `TMPDIR`, unless an explicit
+sandbox value or `--exclude-env TMPDIR` already expresses that choice.
+The host `TMPDIR` still controls AWF's host-side temporary files. To use a
+different sandbox temp directory, set `TMPDIR` explicitly with `--env-file`
+or `--env`; that path must exist and be writable inside the sandbox.
+
+**Chromium configuration (Compose Docker/chroot and gVisor):** Unless a nonempty
+`CHROME_CONFIG_HOME` is supplied, the entrypoint creates a unique mode-`0700`
+directory at `/tmp/awf-chromium.*` as the command user. This is sandbox-private
+tmpfs storage, removed when the container stops, not host `/tmp`. Chromium's
+Crashpad database uses this default config root even when Playwright supplies a
+temporary `--user-data-dir`. No host Chrome configuration or credentials are
+copied. `XDG_CONFIG_HOME` remains unchanged for other tools; Chromium uses the
+more specific `CHROME_CONFIG_HOME`.
+
+`CHROME_CONFIG_HOME` from `--env` takes precedence over `--env-file`, which
+takes precedence over the host value. A nonempty value is preserved, not cleaned up by AWF, and must
+be an absolute directory writable inside the sandbox. The entrypoint creates
+the directory if needed and checks an actual temporary-directory create/remove
+as the command user; an unusable override fails startup with an actionable
+diagnostic rather than silently falling back. For example, use
+`--env CHROME_CONFIG_HOME=/tmp/my-browser-config`. This grants no additional
+mount access. Host executable/install paths remain read-only, including a
+covering home `.config` bind when a protected child cannot be mounted safely.
+Other tools needing writable sibling state must use their own narrowly scoped
+runtime-state settings; the read-only covering-bind fallback is not relaxed.
+This entrypoint default does not establish support for sbx, NVX, or Cloud
+Hypervisor browser configuration.
 
 ### Self-hosted runner home directory support
 
@@ -36,7 +109,64 @@ AWF derives the effective home directory at runtime from the host environment (`
 
 This means self-hosted Linux runners with non-standard service-account homes are supported, as long as `$HOME` is set correctly before invoking `awf`.
 
-Variables from `--env` flags override everything else.
+For Compose agents on runners with an NFS or shared home, use `--home <path>`
+to select an existing, runner-writable, job-scoped directory on local disk:
+
+```bash
+job_home="$(mktemp -d /var/tmp/awf-home.XXXXXX)"
+awf --home "$job_home" --allow-domains github.com -- copilot
+# Remove "$job_home" after collecting this job's outputs.
+```
+
+AWF uses this path for the agent's `HOME`, allowlisted home-directory mount
+sources, and credential-mask destinations. It does not change the host process's
+`HOME`, copy the runner's caches, credentials, or Copilot history, or mount the
+entire selected directory. The resolved directory must be owned by the invoking
+user (or by root or `SUDO_UID` when running as root) and must not be writable by
+group or other users. Provision required tools in system paths or the
+selected home's allowlisted tool directories. Copilot session state remains
+bound to this run's session directory (`--session-state-dir` /
+`AWF_SESSION_STATE_DIR` when configured). `--home` takes precedence over
+environment-supplied `HOME`; any `chroot.identity.home` must match.
+External microVM runtimes and ARC/DinD sysroot staging reject this option.
+
+Permission failures preparing home paths or inspecting credential masks fail
+closed and identify the path. On NFS, root-squash can deny root access even
+when the runner user can write; use a local job home rather than disabling
+credential masks. Masks for files confirmed absent are omitted without
+creating placeholder credential files on the host; permission errors are
+never treated as absence.
+
+The gh-aw `copy_copilot_session_state.sh` collector is maintained in
+`github/gh-aw`, not AWF. It must collect only the current run's session directory,
+without falling back to the runner's global `$HOME/.copilot/session-state`;
+that upstream change is tracked by [github/gh-aw#76904](https://github.com/github/gh-aw/issues/76904).
+
+For Docker/gVisor Compose agents whose effective home is on **root-squashed NFS**,
+AWF stages allowlisted home tool directories in its local, disposable chroot
+home instead of bind-mounting them from NFS. Credential stores are excluded
+before copying; Docker does not create credential-mask mountpoints in the real
+home. The runner user must be able to read the tool state. No sudo or home
+ownership changes are required.
+Allowlisted tool roots must be real directories, not symlinks; symlinks within
+them are preserved without copying their targets.
+
+Use a private `--work-dir` on a **local filesystem outside the NFS home**,
+writable by the runner and accessible to the Docker daemon (the default
+`/tmp/awf-*` normally meets this requirement). Allow enough space for the
+allowlisted tool caches and installations, including any runner tool cache
+under the home directory. Home-state changes in the sandbox
+are discarded at cleanup rather than written back to NFS; configured session
+state and log directories remain separate live mounts. Workspace, tool-cache
+sources outside the home, custom mount, session-state, and log sources must
+still be accessible to Docker; use local workspace/log storage when NFS denies
+Docker access.
+This automatic staging does not apply to ARC/DinD or non-compose runtimes. Using
+`--home` selects a job-scoped home without copying the runner's tool state or
+credentials.
+
+Variables from `--env` flags override other environment values, except the home
+identity selected by `--home`.
 
 **Proxy variables set automatically:** `HTTP_PROXY`, `HTTPS_PROXY`, and `https_proxy` are always set to point to the Squid proxy (`http://172.30.0.10:3128`). Note that lowercase `http_proxy` is intentionally **not** set — some curl builds on Ubuntu 22.04 ignore uppercase `HTTP_PROXY` for HTTP URLs (httpoxy mitigation), so HTTP traffic falls through to iptables DNAT interception instead. iptables DNAT serves as a defense-in-depth fallback for both HTTP and HTTPS.
 

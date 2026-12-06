@@ -196,6 +196,13 @@ NVX phase acceptance and Docker integration evidence must likewise be recorded
 per host, artifact set, role and combination. No full cross-backend conformance
 certificate is asserted here.
 
+The enclave live-smoke entry point remains a CommonJS compatibility facade.
+Its helpers live in `scripts/ci/enclave-smoke/`, grouped by MCP assertions,
+startup evidence, VM readiness, guest probes, crash recovery, fixtures and
+artifact preparation. Scenario functions share run context while retaining
+the existing acceptance order and cleanup checks. This organization does not
+change the acceptance scope or establish cross-backend parity.
+
 ### Resource-limit semantics
 
 Limits are scoped and must not be conflated:
@@ -1316,10 +1323,14 @@ The default `gh-aw --rootless` mode means an unprivileged **AWF process**, not a
 rootless Docker daemon. Docker enclaves retain their rootful local daemon,
 namespace/identity checks and network restrictions. AWF without `CAP_SYS_ADMIN`
 uses the version-matched host storage helper installed by the authenticated
-`install.sh`. Run that installer using sudo as the workflow's host user; it
+`install.sh`. Run that installer with `--install-enclave-storage-helper` using
+sudo as the workflow's host user; it
 installs a root-owned Python helper and an exact, noninteractive sudo rule for
 that numeric user. Installation as root without `SUDO_UID` does not authorize
-an additional user. npm/source installs alone do not install privileged support.
+an additional user. Ordinary CLI installs (including pinned/rootless installs)
+and npm/source installs alone do not install privileged support. Helper opt-in
+retains the attested identity, manifest and payload checks even with a trusted
+manifest pin, and cannot be combined with the installer's `--rootless` flag.
 Authenticated legacy releases whose signed checksum manifest predates the helper
 still install the ordinary CLI, with an explicit unsupported-helper warning;
 a listed helper may never be skipped on download or authentication failure.
@@ -1513,7 +1524,7 @@ script does not change already-generated workflows.
 The script requires Linux x64 or ARM64, Bash, GNU coreutils, and root execution
 from authenticated, protected staging. It writes exactly one absolute canonical
 Node executable path to stdout; errors and package-manager output go to stderr.
-Its Node API baseline is >=20.19, matching AWF, not an exact distribution version.
+Its Node API baseline is >=22, matching AWF, not an exact distribution version.
 Selection order is:
 
 1. Explicit `--node-path /absolute/path` candidates (repeatable), then
@@ -1524,7 +1535,7 @@ Selection order is:
    architecture are checked, not inferred from directory names.
 3. With `--install`, refresh the system's authenticated APT repositories and
    inspect the `nodejs` candidate before installing. APT installs only a candidate
-   at or above the Node >=20.19 baseline; repository update and candidate-query
+   at or above the Node >=22 baseline; repository update and candidate-query
    failures are fatal. APT manages architecture, package authentication and its
    normal download cache. No Node archive URL, tar member, architecture digest
    table or AWF runtime distribution is maintained.

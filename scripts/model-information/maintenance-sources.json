@@ -6,6 +6,12 @@
     "kind": "documentation"
   },
   {
+    "id": "copilot-model-comparison",
+    "scope": "GitHub's positioning of coding model lines for tier review; not endpoint, tool, effort, pricing or availability evidence",
+    "urls": ["https://docs.github.com/en/copilot/reference/ai-models/model-comparison"],
+    "kind": "documentation"
+  },
+  {
     "id": "copilot-pricing",
     "scope": "GitHub Copilot / copilot-api published billing tariffs in USD per million tokens, including table-associated footnotes; not native API prices or Copilot CLI eligibility",
     "urls": ["https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"],
@@ -30,6 +36,12 @@
     "kind": "documentation"
   },
   {
+    "id": "openai-mini-nano-announcement",
+    "scope": "Official first announcement and positioning of GPT-5.4 mini and nano; no provider eligibility inference",
+    "urls": ["https://openai.com/index/introducing-gpt-5-4-mini-and-nano/"],
+    "kind": "announcement"
+  },
+  {
     "id": "openai-pricing",
     "scope": "OpenAI native API published tariffs only, not Copilot or OpenRouter billing",
     "urls": ["https://developers.openai.com/api/docs/pricing"],
@@ -39,6 +51,12 @@
     "id": "openai-responses",
     "scope": "OpenAI Responses API explicit support; no family-wide inference",
     "urls": ["https://developers.openai.com/api/reference/responses/overview"],
+    "kind": "documentation"
+  },
+  {
+    "id": "openai-reasoning",
+    "scope": "OpenAI native API reasoning effort and reasoning mode documentation; no Copilot or custom-deployment inference",
+    "urls": ["https://developers.openai.com/api/docs/guides/reasoning"],
     "kind": "documentation"
   },
   {
@@ -81,6 +99,15 @@
     "id": "gemini-models",
     "scope": "Google Gemini native API model limits and explicit capabilities, not Copilot deployability",
     "urls": ["https://ai.google.dev/gemini-api/docs/models?hl=en"],
+    "kind": "documentation"
+  },
+  {
+    "id": "gemini-thinking",
+    "scope": "Google Gemini native API generateContent thinkingLevel support, defaults, and restrictions; no Vertex, Copilot, or custom-deployment inference",
+    "urls": [
+      "https://ai.google.dev/gemini-api/docs/thinking?generate-content=true",
+      "https://ai.google.dev/gemini-api/docs/thinking"
+    ],
     "kind": "documentation"
   },
   {

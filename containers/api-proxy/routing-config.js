@@ -1,9 +1,15 @@
 'use strict';
 
 const { createRoutingError } = require('./routing-errors');
-const { normalizePolicyList } = require('./routing-candidates');
+const {
+  assertValidTopK,
+  normalizePolicyList,
+  normalizeRoutingAllowNoEffort,
+  normalizeRoutingEndpoints,
+  normalizeRoutingSupportedEfforts,
+} = require('./routing-candidates');
 
-const ROUTING_GOALS = new Set(['cost', 'cost-speed']);
+const ROUTING_GOALS = new Set(['cost']);
 const ROUTING_MODES = new Set(['economy', 'balanced', 'robust', 'auto']);
 const ROUTING_PROVIDERS = new Set(['copilot', 'openai', 'anthropic']);
 
@@ -47,7 +53,22 @@ function parseRoutingConfig(raw) {
     throw configurationError('AWF_ROUTING_CONFIG must contain valid JSON');
   }
 
-  requireClosedObject(value, 'routing', ['objective', 'task'], ['objective', 'task', 'provider', 'candidateModels']);
+  requireClosedObject(
+    value,
+    'routing',
+    ['objective', 'task'],
+    [
+      'objective',
+      'task',
+      'provider',
+      'candidateModels',
+      'endpoints',
+      'supportedEfforts',
+      'allowNoEffort',
+      'topK',
+      'adaptiveSummaryFile',
+    ],
+  );
   requireClosedObject(value.objective, 'routing.objective', ['goal', 'mode']);
   requireClosedObject(value.task, 'routing.task', ['conversationFile']);
 
@@ -68,10 +89,30 @@ function parseRoutingConfig(raw) {
     }
     candidateModels = normalizePolicyList(value.candidateModels, 'routing.candidateModels');
   }
+  let endpoints;
+  if (Object.hasOwn(value, 'endpoints')) {
+    endpoints = normalizeRoutingEndpoints(value.endpoints, 'routing.endpoints');
+  }
+  let supportedEfforts;
+  if (Object.hasOwn(value, 'supportedEfforts')) {
+    supportedEfforts = normalizeRoutingSupportedEfforts(value.supportedEfforts, 'routing.supportedEfforts');
+  }
+  let allowNoEffort;
+  if (Object.hasOwn(value, 'allowNoEffort')) {
+    allowNoEffort = normalizeRoutingAllowNoEffort(value.allowNoEffort, 'routing.allowNoEffort');
+  }
+  if (Object.hasOwn(value, 'topK')) assertValidTopK(value.topK);
 
   const config = {
     provider,
     ...(candidateModels ? { candidateModels: Object.freeze(candidateModels) } : {}),
+    ...(endpoints ? { endpoints } : {}),
+    ...(supportedEfforts ? { supportedEfforts } : {}),
+    ...(allowNoEffort !== undefined ? { allowNoEffort } : {}),
+    ...(value.topK !== undefined ? { topK: value.topK } : {}),
+    ...(value.adaptiveSummaryFile !== undefined ? {
+      adaptiveSummaryFile: requireNonblankString(value.adaptiveSummaryFile, 'routing.adaptiveSummaryFile'),
+    } : {}),
     objective: Object.freeze({
       goal: value.objective.goal,
       mode: value.objective.mode,

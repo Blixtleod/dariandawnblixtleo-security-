@@ -7,6 +7,7 @@ const source = fs.readFileSync(path.join(workflowsDir, 'model-api-mapping-update
 const lockText = fs.readFileSync(path.join(workflowsDir, 'model-api-mapping-updater.lock.yml'), 'utf8');
 const frontmatter = yaml.load(source.split('---')[1]) as Record<string, any>;
 const lock = yaml.load(lockText) as Record<string, any>;
+const tools = '/opt/gh-aw/model-maintenance';
 
 describe('scheduled canonical model source maintenance', () => {
   it('pins reviewed Copilot downloads in source and both installer jobs, independent of cache availability', () => {
@@ -82,6 +83,55 @@ describe('scheduled canonical model source maintenance', () => {
     expect(create['github-token-for-extra-empty-commit']).toBe('none');
   });
 
+  it('omits unused GitHub MCP tools while retaining pre-agent PR selection and safe outputs', () => {
+    expect(frontmatter.tools.github).toBe(false);
+    const manifestLine = lockText.split('\n').find(line => line.startsWith('# gh-aw-manifest: '))!;
+    const manifest = JSON.parse(manifestLine.slice('# gh-aw-manifest: '.length));
+    expect(manifest.mcp_servers.some((server: { name: string }) => server.name === 'github')).toBe(false);
+    expect(manifest.mcp_servers.some((server: { name: string }) => server.name === 'safeoutputs')).toBe(true);
+    const selector = frontmatter.jobs.select_maintenance_pr.steps.find((step: any) => step.id === 'select');
+    expect(selector.run).toContain('gh pr list');
+    expect(selector.env.GH_TOKEN).toBe('${{ github.token }}');
+  });
+
+  it('indexes original captures before upload and requires bounded non-repeated evidence reads', () => {
+    for (const producer of [frontmatter.jobs.select_maintenance_pr, lock.jobs.select_maintenance_pr]) {
+      const capture = producer.steps.findIndex((step: any) => step.id === 'capture');
+      const index = producer.steps.findIndex((step: any) =>
+        step.run === 'node scripts/model-information/maintain.cjs index-captures');
+      const context = producer.steps.findIndex((step: any) =>
+        step.run === 'node scripts/model-information/maintain.cjs build-context');
+      const upload = producer.steps.findIndex((step: any) => step.name === 'Upload captured evidence');
+      expect(index).toBeGreaterThan(capture);
+      expect(context).toBeGreaterThan(index);
+      expect(context).toBeLessThan(upload);
+    }
+    expect(source).toContain('{source-id}.index.json');
+    expect(source).toContain('locator-only `fact-cards.jsonl`');
+    expect(source).toContain('at most 150 lines and at most 1,500');
+    expect(source).toContain("`jq -Rrs '.[START:END]'` slices of at most 1,500 characters");
+    expect(source).toContain('Never re-read a window already in context');
+    expect(source).toContain('Ground all claims and verbatim quotes in unchanged approved captures');
+  });
+
+  it('starts with bounded doc digests instead of whole-file views while preserving receipt and validation gates', () => {
+    expect(source).toContain('/tmp/gh-aw/model-maintenance/context/sources.json');
+    for (const digest of ['ownership', 'maintenance', 'coding-tiers', 'reasoning', 'protocols', 'credentials']) {
+      expect(source).toContain(`\`${digest}.json\``);
+    }
+    expect(source).toContain('Do not view whole docs');
+    expect(source).toContain('at least 20 characters');
+    expect(source).toContain('beforeSha256');
+    expect(source).toContain('afterSha256');
+    const body = source.split('\n---\n')[1];
+    expect(Buffer.byteLength(body)).toBeLessThan(11000);
+    expect(body).toMatch(/run generate\n.*run report\n.*run check\n.*run verify/);
+    expect(body).toContain('Never\ncreate a second PR');
+    expect(body).toContain('No auto-merge');
+    expect(frontmatter.engine).not.toHaveProperty('max-turns');
+    expect(frontmatter.tools).not.toHaveProperty('max-calls');
+  });
+
   it('preserves independent validation, reuses the selected branch, and gates safe outputs', () => {
     const steps = frontmatter.steps as { name: string; run?: string; if?: string }[];
     const prepare = steps.find(step => step.name === 'Check out the selected maintenance PR')!.run!;
@@ -90,8 +140,13 @@ describe('scheduled canonical model source maintenance', () => {
     expect(prepare).toContain('git checkout -B "$SELECTED_PR_HEAD" "refs/remotes/origin/$SELECTED_PR_HEAD"');
     expect(prepare).toContain('= "$SELECTED_PR_BASE"');
     expect(prepare).toContain('git rev-parse HEAD');
-    const stageCommand = 'install -m 0555 scripts/model-information/maintenance-command.cjs /tmp/gh-aw/model-maintenance-command.cjs';
+    const stageCommand = 'git archive "$REVIEW_BASE" scripts/model-information shared/model-information containers/api-proxy/catalogue-contract';
     expect(prepare).toContain(stageCommand);
+    expect(frontmatter.sandbox.agent.mounts).toContain(`${tools}:${tools}:ro`);
+    expect(prepare).toContain(`tools=${tools}`);
+    expect(prepare).toContain('npm ci --prefix "$tools" --ignore-scripts');
+    expect(prepare).not.toContain('$GITHUB_WORKSPACE/node_modules');
+    expect(prepare).toContain('ln -s scripts/model-information/maintenance-command.cjs "$tools/run"');
     expect(prepare.indexOf(stageCommand)).toBeLessThan(prepare.indexOf('git checkout -B'));
     expect(steps.some(step => step.run?.includes('maintain.cjs capture'))).toBe(false);
     expect(frontmatter['post-steps']).toBeUndefined();
@@ -112,8 +167,8 @@ describe('scheduled canonical model source maintenance', () => {
       },
     });
     expect(outputSteps[processorIndex].if).toBeUndefined();
-    expect(source).toContain('model-maintenance-command.cjs verify');
-    expect(source).toContain('/tmp/gh-aw/model-maintenance-command.cjs generate');
+    expect(source).toContain(`${tools}/run verify`);
+    expect(source).toContain(`${tools}/run generate`);
     expect(source).toContain('npm run models:check');
     expect(source).toContain('npm test -- --runInBand');
     expect(source).toContain('report_incomplete');
@@ -132,6 +187,7 @@ describe('scheduled canonical model source maintenance', () => {
     expect(select.run).toContain('test "$GITHUB_REF" = refs/heads/main');
     expect(select.run).not.toContain('--base main');
     expect(select.run).toContain('maintain.cjs select-pr');
+    expect(select.run).toContain('check-pending-tiers "$base" "$review_base"');
     expect(select.run).toContain('.number // 0');
     expect(select.run).toContain('>> "$GITHUB_OUTPUT"');
     expect(frontmatter.jobs.agent.needs).toContain('select_maintenance_pr');
@@ -188,20 +244,28 @@ describe('scheduled canonical model source maintenance', () => {
 
   it('grants only required script invocations, not unrestricted interpreters or package runners', () => {
     expect(frontmatter.tools.bash).toEqual([
-      'cat', 'jq', 'sha256sum', 'git show:*', 'git diff:*',
-      '/tmp/gh-aw/model-maintenance-command.cjs',
+      'cat', 'jq', 'sha256sum', 'git show:*', 'git diff:*', 'git status:*', 'git log:*',
+      `${tools}/run`,
     ]);
     for (const tool of ['shell(node', 'shell(npm', 'shell(npx', 'shell(git:*)']) {
       expect(lockText).not.toContain(tool);
     }
     const launch = lock.jobs.agent.steps.find((step: { run?: string }) =>
       step.run?.includes('copilot_harness.cjs'))!.run;
-    expect(launch).toContain('shell(/tmp/gh-aw/model-maintenance-command.cjs)');
+    expect(launch).toContain(`shell(${tools}/run)`);
+    // Run 44968178263 lost its proposal when `git status --short` and
+    // `git --no-pager log` segments of a chained commit were denied unattended.
+    for (const tool of ['shell(git status:*)', 'shell(git log:*)', 'shell(git add:*)', 'shell(git commit:*)']) {
+      expect(launch).toContain(tool);
+    }
+    expect(source).toContain('Do not use global git options');
+    expect(source).toContain('do not chain or pipe publishing');
     const entrypoint = path.resolve(__dirname, '../model-information/maintenance-command.cjs');
     expect(fs.statSync(entrypoint).mode & 0o111).not.toBe(0);
-    for (const command of ['refresh-copilot-pricing', 'generate', 'report', 'test', 'test-api-proxy', 'check', 'verify']) {
-      expect(source).toContain(`/tmp/gh-aw/model-maintenance-command.cjs ${command}`);
+    for (const command of ['refresh-copilot-pricing', 'generate', 'report', 'check', 'verify']) {
+      expect(source).toContain(`${tools}/run ${command}`);
     }
+    expect(source).not.toContain(`${tools}/run test`);
     expect(source).toContain('exactly one of');
     expect(source).toContain('not inline scripts or unlisted helpers');
   });
@@ -218,7 +282,7 @@ describe('scheduled canonical model source maintenance', () => {
     expect(source).toContain('Explicitly unavailable cache-write');
     expect(source).toContain('Never infer cached-input prices');
     expect(source).toContain('preserve all unrelated staged availability, reasoning, routing');
-    expect(source).toContain('catalogue-pricing.test.js guards/ai-credits-guard.test.js');
+    expect(source).toContain('catalogue-pricing.test.js guards/ai-credits-tariff.test.js guards/ai-credits-notices.test.js guards/ai-credits-promotions.test.js guards/ai-credits-pricing-fallback.test.js');
     expect(frontmatter['safe-outputs']['create-pull-request']['allowed-files'])
       .not.toContain('containers/api-proxy/*.js');
     for (const file of [
@@ -241,9 +305,24 @@ describe('scheduled canonical model source maintenance', () => {
     expect(source).toContain('PAT rejection is not model incompatibility');
     expect(source).toContain('Report failed documentation retrieval');
     expect(source).toContain('Do not hand-edit `modelProtocols`');
+    expect(sources.find((entry: any) => entry.id === 'openai-reasoning')).toMatchObject({
+      kind: 'documentation',
+      urls: ['https://developers.openai.com/api/docs/guides/reasoning'],
+    });
+    expect(source).toContain('shared/model-information/sources/native-protocols.json');
+    expect(source).toContain('shared/model-information/sources/mapping.json');
+    expect(source).toContain('features.tool_calls');
+    expect(source).toContain('feature: "tool_calls"');
+    expect(source).toContain('Copilot captures and OpenRouter listings never vouch for native');
+    expect(source).toContain('openai-reasoning');
+    expect(source).toContain('omit\n`routing.contextWindowTokens` instead of inventing a capacity');
     const check = frontmatter.jobs.validate_model_proposal.steps.at(-1).run;
     for (const test of ['model-api-mapping.test.js', 'runtime-model-catalog.test.js',
-      'routing-catalogue.test.js', 'wire-api-compat.test.js', 'server.decisions.test.js']) {
+      'routing-catalogue.test.js', 'routing-candidates.test.js', 'routing-fallback.test.js',
+      'tier-model-selector.parity.test.js', 'tier-model-selector.effort.test.js',
+      'tier-model-selector.narrowing.test.js', 'tier-model-selector.http-contract.test.js',
+      'tier-model-selector.gemini.test.js', 'server.model-recovery.test.js',
+      'wire-api-compat.test.js', 'server.decisions.test.js']) {
       expect(check).toContain(test);
       expect(lock.jobs.validate_model_proposal.steps.at(-1).run).toContain(test);
     }
@@ -260,7 +339,7 @@ describe('scheduled canonical model source maintenance', () => {
     expect(safeTools).not.toContain('create_release');
     expect(safeTools).not.toContain('create_issue');
     expect(lockText).not.toContain('GH_AW_CI_TRIGGER_TOKEN');
-    expect(lockText.split('\n')[0]).toContain('"compiler_version":"v1.2.2"');
+    expect(lockText.split('\n')[0]).toContain('"compiler_version":"v1.4.8"');
   });
 
   it('creates maintenance PR titles accepted by the existing repository title gate', () => {

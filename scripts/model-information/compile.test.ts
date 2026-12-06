@@ -23,6 +23,35 @@ const copyLegacyPricingProjections = (directory: string) => {
 };
 
 describe('maintained model compilation', () => {
+  it('generates and checks selected-branch data without using a compiler or package scripts from that branch', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-tier-workspace-'));
+    try {
+      for (const file of ['shared/model-information/sources', 'containers/api-proxy/models.dev.catalog.json',
+        'shared/model-information/imported/legacy-models-dev.metadata.json']) {
+        fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+        fs.cpSync(path.join(root, file), path.join(cwd, file), { recursive: true });
+      }
+      const tierSource = path.join(cwd, 'shared/model-information/sources/coding-tiers.json');
+      const tiers = JSON.parse(fs.readFileSync(tierSource, 'utf8'));
+      tiers.entries = [{ lookupId: 'selected-only', codingTier: 'standard',
+        evidence: [{ url: 'https://example.invalid/model', quote: 'A reviewed model tier in the selected workspace.' }] }];
+      fs.writeFileSync(tierSource, JSON.stringify(tiers));
+      const olderContract = path.join(cwd, 'src/model-information-contract/pricing-resolution.js');
+      fs.mkdirSync(path.dirname(olderContract), { recursive: true });
+      fs.writeFileSync(olderContract, '// contract from the pending branch\n');
+      const wrapper = path.join(__dirname, 'maintenance-command.cjs');
+      for (const command of ['generate', 'check']) {
+        execFileSync(process.execPath, [wrapper, command], { cwd: root, env: { ...process.env, GITHUB_WORKSPACE: cwd } });
+      }
+      const file = 'containers/api-proxy/model-information.coding-tiers.generated.json';
+      expect(JSON.parse(fs.readFileSync(path.join(cwd, file), 'utf8'))).toEqual({ 'selected-only': { tier: 'standard' } });
+      expect(fs.readFileSync(olderContract, 'utf8')).toBe('// contract from the pending branch\n');
+      expect(fs.existsSync(path.join(cwd, 'containers/api-proxy/catalogue-contract'))).toBe(false);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('checks repeatable generated outputs without refreshing timestamps', () => {
     expect(run('--check')).toMatch(/Checked model catalogue/);
     expect(run('--check', `--root=${root}`)).toMatch(/Checked model catalogue/);
@@ -129,11 +158,58 @@ describe('maintained model compilation', () => {
     }
   });
 
+  it('projects exact native OpenAI and Anthropic protocols while keeping v1 and v2 snapshot schemas compatible', () => {
+    const source = require('../../shared/model-information/sources/native-protocols.json');
+    const baseline = require('../../shared/model-information/catalog.generated.json');
+    const target = require('../../shared/model-information/target.generated.json');
+    const mapping = require('../../docs/model-api-mapping.json');
+    const v1 = require('../../shared/model-information/publication.cjs');
+    const v2 = require('../../shared/model-information/publication.v2.cjs');
+    const v1Snapshot = v1.buildSnapshot(baseline, 'a'.repeat(40), source.provenance.at);
+    const v2Snapshot = v2.buildSnapshot(baseline, 'a'.repeat(40), source.provenance.at);
+    expect(v1.schemaHash).toBe('8e631bcac2398743dceec874e5eb7bbde0e31f5b482e8c7855e80b73890be21e');
+    expect(v1.validateSnapshot(v1Snapshot).models.every((item: any) => !item.protocols)).toBe(true);
+    const parsedV2 = v2.validateSnapshot(v2Snapshot);
+    for (const model of source.models) {
+      expect(mapping.providers[model.identity.provider].modelProtocols[model.identity.rawId])
+        .toEqual(model.protocols);
+      expect(baseline.models.find((item: any) => item.identity.key === model.identity.key).protocols)
+        .toEqual(model.protocols);
+      expect(target.models.find((item: any) => item.identity.key === model.identity.key).protocols)
+        .toEqual(model.protocols);
+      expect(parsedV2.models.find((item: any) => item.identity.key === model.identity.key).protocols)
+        .toEqual(model.protocols);
+    }
+    expect(mapping.providers.openai.modelProtocols['gpt-4o-transcribe']).toBeUndefined();
+    expect(mapping.providers.openai.modelProtocols['gpt-6-luna'].map((item: any) => item.protocol))
+      .toEqual(['chat_completions', 'responses', 'decisions']);
+    expect(mapping.providers.gemini.modelProtocols['gemini-4-neon']).toEqual([
+      expect.objectContaining({
+        protocol: 'generate_content',
+        support: expect.objectContaining({ state: 'supported' }),
+        features: expect.objectContaining({
+          tool_calls: expect.objectContaining({ state: 'supported' }),
+        }),
+      }),
+    ]);
+    expect(mapping.providers.gemini.modelProtocols['gemini-3.1-flash-image']).toBeUndefined();
+    expect(require('../../containers/api-proxy/model-api-mapping.json')).toEqual(mapping);
+  });
+
   it('projects the reviewed finite accounting families without authorizing additional model facts', () => {
     const naming = require('../../shared/model-information/naming.generated.json');
     const catalogue = require('../../shared/model-information/catalog.generated.json');
     const members = naming.models.filter((model: { identity: { family?: string } }) => model.identity.family);
-    expect(naming.models).toHaveLength(58);
+    const nativeProtocols = require('../../shared/model-information/sources/native-protocols.json');
+    expect(naming.models).toHaveLength(64 + nativeProtocols.models.length);
+    expect(naming.models).toContainEqual({
+      identity: {
+        key: 'copilot/microsoft-decision-1-1',
+        provider: 'copilot',
+        rawId: 'microsoft-decision-1-1',
+        lookupId: 'microsoft-decision-1-1',
+      },
+    });
     expect(members).toHaveLength(22);
     expect(new Set(members.map((model: { identity: { family: string } }) => model.identity.family)).size).toBe(9);
     expect(naming.rules).toEqual([]);
@@ -237,6 +313,8 @@ describe('maintained model compilation', () => {
       fs.mkdirSync(path.dirname(rawPath), { recursive: true });
       fs.copyFileSync(path.join(root, 'containers/api-proxy/models.dev.catalog.json'), rawPath);
       copyLegacyPricingProjections(temp);
+      const contractFile = path.join(temp, 'shared/model-information/pricing-resolution.js');
+      fs.appendFileSync(contractFile, '\n// target-specific contract revision\n');
       const sourcePath = path.join(temp, 'shared/model-information/sources/copilot-main.json');
       const source = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
       const model = source.models.find((entry: { identity: { rawId: string } }) =>
@@ -249,6 +327,7 @@ describe('maintained model compilation', () => {
       fs.writeFileSync(sourcePath, JSON.stringify(source));
       const tempCompiler = path.join(temp, 'scripts/model-information/compile.cjs');
       execFileSync(process.execPath, [tempCompiler], { cwd: temp });
+      expect(run('--check', `--root=${temp}`)).toMatch(/Checked model catalogue/);
       const staged = JSON.parse(fs.readFileSync(
         path.join(temp, 'containers/api-proxy/model-information.pricing.generated.json'), 'utf8',
       ));
@@ -268,9 +347,12 @@ describe('maintained model compilation', () => {
         authority: 'policy', confidence: 'policy_fallback', channel: 'native-api',
         sourceProvenance: require('../../shared/model-information/sources/pricing-reference.json').provenance,
       });
+      const importedModels = require('../../shared/model-information/imported/legacy-models-dev.snapshot.v1.json').models;
       expect(Object.keys(active.imported.openrouter)).toHaveLength(
-        require('../../shared/model-information/imported/legacy-models-dev.snapshot.v1.json').accepted,
+        importedModels.filter((model: { importedPricing?: unknown }) => model.importedPricing).length,
       );
+      expect(active.imported.openrouter).not.toHaveProperty('deepseek/deepseek-v4.1-flash-1017');
+      expect(active.imported.openrouter).not.toHaveProperty('minimax/minimax-m3.1-flash');
       expect(require('../../containers/api-proxy/ai-credits-pricing')['gpt-5-codex-mini'].input).toBe(0.25);
       expect(execFileSync(process.execPath, [tempCompiler, '--check'], { cwd: temp, encoding: 'utf8' }))
         .toContain('Checked');
@@ -457,9 +539,9 @@ describe('maintained model compilation', () => {
     expect(lookup('openai/gpt-6.1-sol').reasoning.selectableEfforts).not.toContain('none');
     expect(lookup('openai/gpt-5.6-sol').reasoning.selectableEfforts).toContain('none');
     expect(lookup('openai/gpt-5.6-cyber').reasoning.support).toBe('unknown');
-    expect(lookup('anthropic/claude-opus-4.6').reasoning).toBeUndefined();
-    expect(lookup('anthropic/claude-opus-4.8').reasoning).toBeUndefined();
-    expect(lookup('anthropic/claude-fable-5.1').reasoning.selectableEfforts).toContain('xhigh');
+    expect(lookup('anthropic/claude-opus-4-6').reasoning).toBeUndefined();
+    expect(lookup('anthropic/claude-opus-4-8').reasoning).toBeUndefined();
+    expect(lookup('anthropic/claude-fable-5-1').reasoning.selectableEfforts).toContain('xhigh');
     expect(lookup('anthropic/claude-mythos-preview').reasoning.selectableEfforts).not.toContain('xhigh');
     expect(delta.mapping.target.providers.anthropic.models.find(
       (entry: { family: string }) => entry.family === 'claude-mythos-preview',
@@ -512,6 +594,72 @@ describe('maintained model compilation', () => {
     }
   });
 
+  type TierEntry = { lookupId: string; [field: string]: unknown };
+  type TierSource = { provenance: Record<string, unknown>; entries: TierEntry[] };
+  const codex = (source: TierSource) =>
+    source.entries.find(entry => entry.lookupId === 'gpt-5-3-codex') as TierEntry;
+  const checkCodingTiersFixture = (mutate: (source: TierSource) => void) => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-coding-tiers-'));
+    try {
+      fs.cpSync(path.join(root, 'shared/model-information/sources'), temp, { recursive: true });
+      const source = {
+        schemaVersion: 1,
+        provenance: {
+          authority: 'maintained',
+          source: 'offline test fixture',
+          at: '2026-11-23T00:00:00Z',
+          confidence: 'verified',
+        },
+        entries: [{
+          lookupId: 'gpt-5-3-codex',
+          codingTier: 'standard',
+          releaseDate: '2026-11-01',
+          vendor: 'openai',
+          evidence: [{ url: 'https://github.blog/changelog/', quote: 'Reviewed announcement in an offline compiler fixture.' }],
+        }],
+      };
+      mutate(source);
+      fs.writeFileSync(path.join(temp, 'coding-tiers.json'), JSON.stringify(source));
+      run('--check', `--source-dir=${temp}`);
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  };
+  it.each([
+    { name: 'an unknown tier', mutate: (source: TierSource) => { codex(source).codingTier = 'Standard'; },
+      diagnostic: /gpt-5-3-codex coding tier must be one of standard, premium, lightweight, none/ },
+    { name: 'an invalid vendor', mutate: (source: TierSource) => { codex(source).vendor = 'OpenAI'; },
+      diagnostic: /gpt-5-3-codex vendor must be a lowercase provider name such as openai/ },
+    { name: 'an impossible date', mutate: (source: TierSource) => { codex(source).releaseDate = '2026-02-30'; },
+      diagnostic: /gpt-5-3-codex release date must be a calendar date/ },
+    { name: 'a date after the review', mutate: (source: TierSource) => { codex(source).releaseDate = '2027-01-01'; },
+      diagnostic: /gpt-5-3-codex release date is after the review date 2026-11-23/ },
+    { name: 'a future review', mutate: (source: TierSource) => {
+      source.provenance.at = '2099-01-02T00:00:00Z';
+      codex(source).releaseDate = '2099-01-01';
+    }, diagnostic: /review date 2099-01-02T00:00:00Z is in the future/ },
+    { name: 'a provider spelling', mutate: (source: TierSource) => { codex(source).lookupId = 'gpt-5.3-codex'; },
+      diagnostic: /lookupId must be a normalized lookup ID/ },
+    { name: 'a duplicate model',
+      mutate: (source: TierSource) => { source.entries.push(structuredClone(source.entries[source.entries.length - 1])); },
+      diagnostic: /is duplicated or out of order/ },
+    { name: 'an unquoted fact', mutate: (source: TierSource) => {
+      codex(source).evidence = [{ url: 'https://github.blog/changelog/', quote: 'too short' }];
+    }, diagnostic: /gpt-5-3-codex needs evidence with an https url/ },
+    { name: 'a free-text field', mutate: (source: TierSource) => { codex(source).productLine = 'Codex'; },
+      diagnostic: /expected only lookupId, codingTier, releaseDate, vendor and evidence/ },
+  ])('rejects coding tiers with $name', ({ mutate, diagnostic }) => {
+    expect(() => checkCodingTiersFixture(mutate)).toThrow(diagnostic);
+  });
+
+  it('accepts a vendor-only coding-tiers entry without tier or releaseDate', () => {
+    // Passes validation and only fails later because the checked-in projection differs from the single-entry fixture.
+    expect(() => checkCodingTiersFixture(source => {
+      delete codex(source).codingTier;
+      delete codex(source).releaseDate;
+    })).toThrow(/model-information\.coding-tiers\.generated\.json: stale; run npm run models:generate/);
+  });
+
   it.each([
     { reasoningMode: 'invented' },
     { defaultEffort: 'max' },
@@ -520,7 +668,12 @@ describe('maintained model compilation', () => {
     { reasoningMode: 'required', reasoningEfforts: [], defaultEffort: undefined },
     { reasoningEfforts: ['none', 42] },
     { reasoningEfforts: ['none', ''] },
-  ])('rejects invalid reviewed routing mode/default %j before generation', fields => {
+    { contextWindowTokens: 0 },
+    { contextWindowTokens: -1 },
+    { contextWindowTokens: 1.5 },
+    { contextWindowTokens: null },
+    { contextWindowTokens: '400000' },
+  ])('rejects invalid reviewed routing mode/default/context %j before generation', fields => {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-model-routing-'));
     try {
       fs.cpSync(path.join(root, 'shared/model-information/sources'), temp, { recursive: true });
@@ -532,6 +685,55 @@ describe('maintained model compilation', () => {
       Object.assign(mini.routing, fields);
       fs.writeFileSync(file, JSON.stringify(source));
       expect(() => run('--check', `--source-dir=${temp}`)).toThrow(/mapping.json: openai.*invalid mapping entry/);
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('compiles an effort-only exact-ID OpenAI source fixture without contextWindowTokens and rejects wildcard/missing routingPatterns', () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-effort-only-compile-'));
+    try {
+      for (const file of ['shared/model-information/sources', 'containers/api-proxy/models.dev.catalog.json',
+        'shared/model-information/imported/legacy-models-dev.metadata.json']) {
+        fs.mkdirSync(path.dirname(path.join(temp, file)), { recursive: true });
+        fs.cpSync(path.join(root, file), path.join(temp, file), { recursive: true });
+      }
+      const mappingFile = path.join(temp, 'shared/model-information/sources/mapping.json');
+      const source = JSON.parse(fs.readFileSync(mappingFile, 'utf8'));
+      source.mapping.providers.openai.models.unshift({
+        family: 'gpt-6.9-effort-only',
+        patterns: ['gpt-6.9-effort-only'],
+        routingPatterns: ['gpt-6.9-effort-only'],
+        endpoints: ['responses'],
+        routing: { reasoningEfforts: ['low', 'medium', 'high'] },
+      });
+      fs.writeFileSync(mappingFile, JSON.stringify(source));
+
+      const wrapper = path.join(__dirname, 'maintenance-command.cjs');
+      for (const command of ['generate', 'check']) {
+        execFileSync(process.execPath, [wrapper, command], { cwd: root, env: { ...process.env, GITHUB_WORKSPACE: temp } });
+      }
+      const generatedMapping = JSON.parse(fs.readFileSync(
+        path.join(temp, 'containers/api-proxy/model-api-mapping.json'), 'utf8',
+      ));
+      const entry = generatedMapping.providers.openai.models.find(
+        (item: { family: string }) => item.family === 'gpt-6.9-effort-only',
+      );
+      expect(entry.routing).toEqual({ reasoningEfforts: ['low', 'medium', 'high'] });
+      expect(entry.routing).not.toHaveProperty('contextWindowTokens');
+
+      // Wildcard routingPatterns, missing routingPatterns, and empty effort-only lists must fail.
+      for (const mutation of [
+        (model: any) => { model.routingPatterns = ['gpt-6.9-effort-only*']; },
+        (model: any) => { delete model.routingPatterns; },
+        (model: any) => { model.routing.reasoningEfforts = []; },
+      ]) {
+        const bad = structuredClone(source);
+        mutation(bad.mapping.providers.openai.models[0]);
+        fs.writeFileSync(mappingFile, JSON.stringify(bad));
+        expect(() => run('--check', `--source-dir=${path.join(temp, 'shared/model-information/sources')}`))
+          .toThrow(/mapping.json: openai.*invalid mapping entry/);
+      }
     } finally {
       fs.rmSync(temp, { recursive: true, force: true });
     }
@@ -698,9 +900,41 @@ describe('maintained model compilation', () => {
     }
   });
 
+  it('projects coding-tiers.json only for the routing fallback and keeps published v1/v2 snapshots unchanged', () => {
+    const source = require('../../shared/model-information/sources/coding-tiers.json');
+    const projected = require('../../containers/api-proxy/model-information.coding-tiers.generated.json');
+    const expected = Object.fromEntries(source.entries.map((entry: {
+      lookupId: string;
+      codingTier?: string;
+      releaseDate?: string;
+      vendor?: string;
+    }) => [
+      entry.lookupId,
+      {
+        ...(entry.codingTier !== undefined ? { tier: entry.codingTier } : {}),
+        ...(entry.releaseDate !== undefined ? { releaseDate: entry.releaseDate } : {}),
+        ...(entry.vendor !== undefined ? { vendor: entry.vendor } : {}),
+      },
+    ]));
+    expect(projected).toEqual(expected);
+
+    const mapping = require('../../docs/model-api-mapping.json');
+    expect(JSON.stringify(mapping)).not.toContain('codingTier');
+
+    const baseline = require('../../shared/model-information/catalog.generated.json');
+    const v1 = require('../../shared/model-information/publication.cjs');
+    const v2 = require('../../shared/model-information/publication.v2.cjs');
+    const snapV1 = v1.buildSnapshot(baseline, 'a'.repeat(40), baseline.generatedAt);
+    const snapV2 = v2.buildSnapshot(baseline, 'a'.repeat(40), baseline.generatedAt);
+    expect(snapV1).not.toContain('codingTier');
+    expect(snapV2).not.toContain('codingTier');
+  });
+
   it('resolves generated proxy assets independently of repository shared modules', () => {
     const dockerfile = fs.readFileSync(path.join(root, 'containers/api-proxy/Dockerfile'), 'utf8');
     expect(dockerfile).toMatch(/model-information\.pricing\.generated\.json model-information\.fallback-pricing\.generated\.json model-information\.retired\.generated\.json/);
+    expect(dockerfile).toMatch(/model-information\.coding-tiers\.generated\.json/);
+    expect(dockerfile).toMatch(/routing-fallback-order\.js/);
     expect(dockerfile).toMatch(/model-eligibility\.js/);
     expect(dockerfile).toMatch(/model-reasoning\.js/);
     expect(dockerfile).toMatch(/harness-observation\.js/);

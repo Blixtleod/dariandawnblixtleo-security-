@@ -1,9 +1,12 @@
 'use strict';
 
 const { computeTokenBudgetUsage } = require('./token-budget-log');
+const { getPricingEndpoint, DECISIONS_PATH } = require('./proxy-utils');
+const { getReasoningScope } = require('./model-reasoning');
+const { extractRequestModel } = require('./upstream-error-logging');
 
 function setupTokenTracking(proxyRes, body, {
-  requestId, provider, req, res, startTime, billingInfo,
+  requestId, provider, req, res, targetHost, targetScheme = 'https', upstreamPath, startTime, billingInfo,
   initiatorSent, span, isStreaming,
   trackTokenUsage, sanitizeForLog, metrics, otel, logRequest, wireApiCompatibility,
 }) {
@@ -11,17 +14,21 @@ function setupTokenTracking(proxyRes, body, {
   const steering = req.awfSteering;
   const requestedEndpoint = wireApiCompatibility?.requestedEndpoint || null;
   const upstreamEndpoint = wireApiCompatibility?.upstreamEndpoint || null;
-  // Extract model from request body as fallback for token tracking when the
-  // upstream response omits the model field (e.g., Copilot SDK streaming).
-  let requestModel = null;
-  if (body && body.length > 0) {
-    try {
-      const parsed = JSON.parse(body.toString('utf8'));
-      if (parsed && typeof parsed.model === 'string') requestModel = parsed.model;
-    } catch { /* non-JSON body */ }
-  }
+  const endpoint = getPricingEndpoint(upstreamEndpoint || upstreamPath || requestedEndpoint || req.url);
+  const githubCopilotBackend = provider === 'copilot' && targetHost
+    ? getReasoningScope(provider, targetHost, targetScheme).deployment === undefined
+    : undefined;
+  const automaticDecision = purpose === 'routing_classification' &&
+    ((provider === 'copilot' && githubCopilotBackend && endpoint !== undefined) ||
+      (provider === 'openai' && endpoint === 'decisions'));
+  const requestModel = extractRequestModel(body);
+  const canonicalDecision = provider === 'openai' && purpose === 'routing_classification' && endpoint === 'decisions';
+  const nonOpenAiUpstreamPath = provider !== 'openai' && automaticDecision && upstreamPath;
   trackTokenUsage(proxyRes, {
-    requestId, provider, path: sanitizeForLog(req.url), res, startTime, metrics, billingInfo, initiatorSent, requestModel, purpose, steering,
+    requestId, provider, path: canonicalDecision ? DECISIONS_PATH : sanitizeForLog(nonOpenAiUpstreamPath || req.url),
+    pathSource: canonicalDecision ? 'canonical_endpoint' : nonOpenAiUpstreamPath ? undefined : 'logical_request',
+    res, startTime, metrics, billingInfo, initiatorSent, requestModel, automaticDecision, purpose, steering,
+    isDecisionEndpoint: endpoint === 'decisions',
     caller: req.awfCaller || null,
     ...(requestedEndpoint ? { requestedEndpoint, upstreamEndpoint } : {}),
     ...(req.awfModelFallback ? { modelFallback: req.awfModelFallback } : {}),
@@ -35,7 +42,8 @@ function setupTokenTracking(proxyRes, body, {
       otel.setTokenAttributes(span, { provider, model, normalizedUsage, streaming: isStreaming });
       const budgetResult = computeTokenBudgetUsage({
         logRequest, requestId, provider, purpose, catalogue: req.awfCatalogue,
-        runtimeCatalog: req.awfRuntimePricing,
+        runtimeCatalog: req.awfRuntimePricing, endpoint, upstreamPath,
+        githubCopilotBackend,
       }, normalizedUsage, model);
       otel.setBudgetAttributes(span, budgetResult);
       return budgetResult;

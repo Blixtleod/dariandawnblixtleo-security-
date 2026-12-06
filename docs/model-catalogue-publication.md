@@ -51,6 +51,95 @@ compiler integration in github/gh-aw#70728).
 
 ## Active canonical fallback pricing
 
+### Copilot Luna Decisions pricing blocker
+
+As of 2026-11-29, the [official Copilot rate card](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing)
+does not publish a Decisions-specific tariff for `copilot/gpt-6-luna-decisions`.
+Its input, output, cache-read, cache-write and reasoning prices, currency, units,
+tier thresholds and effective dates all remain unknown. The review timestamp
+is not a tariff effective date. Obtain an authoritative Copilot Decisions rate
+card from GitHub's billing owners before adding numeric prices.
+
+`shared/model-information/sources/decisions.json` records
+`decisions.features.endpoint_pricing.state: "unknown"` for this Copilot identity.
+The existing catalogue publication v2 preserves that protocol-scoped blocker.
+The pricing consumer v1 snapshot deliberately has no tariff for it: absence means
+unresolved, not zero. No currency, units, tiers or effective dates are invented to
+fit an unverified tariff into the numeric contract.
+
+A Copilot `/v1/decisions` response may identify its model as `gpt-6-luna`.
+Accounting retains the upstream endpoint and serving backend context and rejects ordinary Copilot
+prices, runtime model-level prices, configured defaults and median estimates for
+Decisions. Canonical Decisions-only identities are also unresolved without that
+context. `unsupported_endpoint_ai_credits_pricing` warns that usage is unpriced;
+token counts remain recorded, but no zero-dollar charge is emitted. Such usage
+is excluded from AI-credit totals, so budget enforcement can undercount spending.
+This exclusion applies to GitHub Copilot backends, not custom backends using the
+Copilot adapter, whose configured pricing remains eligible.
+
+AWF accounts for automatic routing classification sent as
+`microsoft-decision-1-1` to exactly `/v1/systemone` on first-party GitHub Copilot
+at 0 AI credits (`endpoint_policy`). This applies to organization-billed
+GitHub Actions as well. A priced zero keeps token counts and the cumulative
+total in the usage record. It is not a fallback for models missing from the
+[Copilot rate card](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing),
+and does not change pricing for explicit calls, other models, or custom backends.
+
+For internal routing classification on either decision API, AWF records the
+dispatched model ID even if the response echoes a different name. For example,
+`gpt-6-luna-decisions` remains the usage identity when Copilot returns
+`gpt-6-luna`. Explicit calls and agent inference retain their existing
+response-model attribution.
+
+Ordinary `copilot/gpt-6-luna` tariffs, including estimated legacy components,
+do not establish Decisions pricing. The [native OpenAI Decisions guide](https://developers.openai.com/api/docs/guides/decisions)
+is separate provider/endpoint evidence, not a Copilot tariff, and is not copied
+into Copilot accounting. A verified endpoint tariff will require a versioned
+contract preserving provider, channel, endpoint and request/returned model
+identity; existing v1 model-level rates must not be reinterpreted.
+See [AWF #12330](https://github.com/github/gh-aw-firewall/issues/12330) for the pricing
+blocker and [gh-aw #82243](https://github.com/github/gh-aw/issues/82243) for the separate
+catalogue-wiring gap. This change does not resolve that downstream wiring issue.
+
+### Reporting missing or incorrect pricing
+
+Report catalogue gaps in
+[github/gh-aw-firewall using the pricing issue form](https://github.com/github/gh-aw-firewall/issues/new?template=pricing.yml),
+and link the affected consumer issue or run. Include the exact wire/returned
+model ID, serving provider, channel, endpoint, default/custom deployment and
+override status, AWF/consumer versions, pricing source and snapshot revision,
+observation/refresh status, and redacted token counts and accounting outcome.
+Use `unknown` for unavailable metadata. Never attach credentials, prompts,
+request bodies, private deployment URLs, or full environment dumps. Supply
+authoritative tariff evidence with currency, units, tiers and effective dates
+when available; do not invent a price.
+
+The proxy's `estimated_model_ai_credits_pricing` and
+`unknown_model_ai_credits_pricing` warnings include a `report_url` pointing to
+that form. The link contains no request data and does not automatically submit
+an issue. Estimates count toward budgets but are not verified billing; usage
+with no eligible price or estimate remains excluded, not free.
+
+**Luna is already covered:** the maintained Copilot catalogue and exported
+pricing snapshot contain `copilot/gpt-5.6-luna` and `copilot/gpt-6-luna`, including
+their long-context tiers. Preserve each component's evidence: the base rates
+retain estimated legacy provenance, not newly verified billing. These entries
+do not establish a tariff for `gpt-6-luna-decisions` or the native Decisions
+endpoint. Do not substitute Decisions' protocol-specific zero-output pricing
+for normal Copilot calls.
+
+A downstream report of Luna tokens without pricing, such as
+[gh-aw#82004](https://github.com/github/gh-aw/pull/82004), must first distinguish
+a missing catalogue input from a missing AWF tariff. Evaluation and daily
+guardrail jobs need the same validated, pinned AWF snapshot as other accounting
+consumers. If the required scoped tariff exists there, report the
+loading/propagation failure in the consumer repository and cross-link the AWF
+issue; adding another AWF price will not fix a job that receives no catalogue.
+Missing accounting must remain visibly unresolved or estimated, never silently
+become zero consumption. Reviewed catalogue corrections follow the existing
+source maintenance, `models:generate`/`models:check`, and publication process
+below; pricing updates do not require a firewall release.
+
 ### Independently published pricing consumer contract v1
 
 AWF is the maintained pricing authority. Downstream consumers, including gh-aw,
@@ -176,7 +265,7 @@ independently curated prices with pinned/generated AWF data, distinguish genuine
 user overrides from catalogue defaults, and migrate reporting consumers. These
 are later migration steps; this change does not modify gh-aw, remove automatic
 overrides, or finish #10297. Evidence for uncovered
-`gpt-5.6-sol-fast`, `gpt-6.1-sol-fast` and `mai-code-2-flash` must be migrated
+`gpt-5.6-sol-fast` and `gpt-6.1-sol-fast` must be migrated
 separately; this export does not manufacture their coverage. Packaging tests
 extract an actual npm tarball off-tree and exercise its JSON, schemas, readonly
 types and frozen API with network access prohibited.
@@ -374,11 +463,21 @@ Original pages were also refreshed for the remaining proposed OpenAI IDs:
 [`gpt-6-sol`](https://developers.openai.com/api/docs/models/gpt-6-sol),
 [`gpt-6-luna`](https://developers.openai.com/api/docs/models/gpt-6-luna), and
 [`gpt-6.1-sol`](https://developers.openai.com/api/docs/models/gpt-6.1-sol).
-Their targets remain **inactive**, not automatically approved by this review.
-Notably, GPT-6 Sol/Luna restrict Chat Completions function calling to effort
-`none`; GPT-6.1 Sol's marketed native 1,050,000 context is distinct from its
-documented 500K default in Codex/ChatGPT Work. These conditions must not be lost
-in a broader activation.
+In #12264, cited exact-ID native OpenAI reasoning-effort facts for these models
+along with `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-5.3-codex`
+were seeded into `shared/model-information/sources/mapping.json` and compiled
+into `model-api-mapping.json` while preserving per-model conditions in
+`routingEvidence` (such as GPT-6 Sol/Luna restricting Chat Completions function
+calling to effort `none` and GPT-6.1 Sol's 1,050,000 native API context being
+distinct from its 500K Codex/ChatGPT Work default). `compile.cjs` enforces
+exact-ID `routingPatterns` on native OpenAI entries and permits an omitted
+`contextWindowTokens` on effort-only verified exact-ID entries (rejecting
+invalid supplied values and leaving the classifier's separate context-window
+requirement unchanged). The Model source maintenance workflow maintains future
+native OpenAI reasoning-effort facts from captured OpenAI documentation
+(`openai-models`, `openai-responses`, `openai-reasoning`) with per-model
+evidence receipts, leaving unreviewed variants (`-pro`, `-cyber`, `-research`,
+`-healthcare`, `-decisions`, `gpt-5.4-nano`, future dated snapshots) excluded.
 
 Anthropic's refreshed effort/context guides and
 [model overview](https://platform.claude.com/docs/en/models/overview) corroborate
@@ -503,7 +602,7 @@ job. The exact commands are:
 
 ```sh
 npm test -- --runInBand scripts/model-information/publication.test.ts
-npm test --prefix containers/api-proxy -- --runInBand catalogue-loader.test.js catalogue-proxy.test.js guards/ai-credits-guard.test.js runtime-model-catalog.test.js token-budget-log.test.js upstream-token.test.js upstream-http.test.js
+npm test --prefix containers/api-proxy -- --runInBand catalogue-loader.test.js catalogue-proxy.test.js guards/ai-credits-tariff.test.js guards/ai-credits-notices.test.js guards/ai-credits-promotions.test.js guards/ai-credits-pricing-fallback.test.js runtime-model-catalog.test.js token-budget-log.test.js upstream-token.test.js upstream-http.test.js
 ```
 
 These replace the former

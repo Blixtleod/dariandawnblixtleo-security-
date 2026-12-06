@@ -13,7 +13,7 @@ AWF implements **granular selective mounting** to protect against credential exf
 - Subdirectories with credentials (e.g., `~/.config/hub/config`) were fully accessible
 
 **Fixed Implementation**: As of v0.14.1, AWF uses **granular mounting**:
-- Mount **only** the workspace directory (`$GITHUB_WORKSPACE` or current working directory) and `/tmp`, plus selected system paths
+- Mount **only** the workspace directory (`$GITHUB_WORKSPACE` or current working directory), `/tmp/gh-aw` handoff, and selected system paths; `/tmp` itself is private tmpfs
 - Mount selected home tool directories and `~/.copilot/logs` separately for agent state
 - Apply `/dev/null` overlays as defense-in-depth
 - Never mount the entire `$HOME` directory
@@ -85,18 +85,29 @@ runtime and options; consult the generated relationships in the contract,
 not a copied sample Compose configuration.
 
 The Copilot CLI's `~/.copilot/session-state` and `~/.copilot/logs` are separate
-read-write bind targets. Before Docker starts, AWF creates any missing host-side
-target directories with the safe runner UID:GID and mode `0755`. Existing
-directories retain their ownership, mode, and contents; a non-directory target
-is rejected. The `rw` bind mode does not override host ownership, permissions,
-ACLs, or a read-only filesystem, so it does not guarantee effective write access.
+read-write bind targets. Before Docker starts, AWF creates the host-side bind
+sources (`agent-session-state` and `agent-logs` in the work directory, or the
+configured session-state directory) without an explicit mode, then makes a
+best-effort `chown` to the safe runner UID:GID; that `chown` is also applied to
+existing directories, whose contents are left in place. Any missing nested
+`~/.copilot/session-state` and `~/.copilot/logs` target directories are created
+with mode `0755`, and a non-directory target is rejected. The `rw` bind mode
+does not override host ownership, permissions, ACLs, or a read-only filesystem,
+so it does not guarantee effective write access.
+`/tmp` and `/host/tmp` are private tmpfs mounts; the host `/tmp` is never exposed.
+Host paths below `/tmp` are therefore not implicitly available to the agent. To
+use one with `filesystem.allowWrite`, first expose only the required directory
+with a narrow custom volume mount; the whole host `/tmp` remains prohibited.
 
 **What gets hidden:** known credential paths are overlaid with `/dev/null:ro`
-at direct and `/host` destinations when mountable. Missing paths under
-read-only binds may have unmountable overlays pruned; they must not exist
-behind that bind. Other credential locations outside mounted directories
-remain invisible. A custom bind or symlink alias can defeat an otherwise
-narrow mount policy and must be reviewed separately.
+at direct and `/host` destinations when mountable. An overlay whose target is
+missing behind a bind that the runner can inspect is pruned, for read-only and
+read-write binds alike, because AWF does not create credential placeholders on
+the host. Existing credential paths stay masked regardless of bind mode, and a
+credential path created behind a bind after that startup check is not masked.
+Other credential locations outside mounted directories remain invisible. A
+custom bind or symlink alias can defeat an otherwise narrow mount policy and
+must be reviewed separately.
 
 **Additional security:**
 - Docker socket hidden by default: `/dev/null:/host/var/run/docker.sock:ro` and
@@ -240,7 +251,7 @@ sudo awf --keep-containers --allow-domains github.com -- echo "test"
 docker inspect awf-agent --format '{{json .Mounts}}' | jq
 
 # You should see:
-# - /tmp mounted
+# - Private /tmp available; only /tmp/gh-aw is shared with the host
 # - empty chroot home and selected tool directories (not real $HOME wholesale)
 # - /dev/null mounted over credential files
 # - NO /:/host mount

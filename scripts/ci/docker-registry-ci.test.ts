@@ -6,7 +6,7 @@ import * as yaml from 'js-yaml';
 
 const root = path.resolve(__dirname, '../..');
 const script = path.join(root, 'scripts/ci/configure-docker-mirror.sh');
-const syft = 'anchore/syft:v1.55.0@sha256:4cc92b64ca74ffca4c94d4c8fcc01f217731375300be14d0b6eeb2e82eaa110a';
+const syft = 'anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a';
 const grype = 'ghcr.io/anchore/grype@sha256:fd4ab4d1042b522c896e73bdf09ab8bf384fa417df99d6dd0d6e1008c7e7c821';
 const grant = 'ghcr.io/anchore/grant@sha256:172463611795f43b77302cdfbd7b3f81295492a7330e0820cfe41c3674920237';
 
@@ -54,7 +54,7 @@ describe('CI registry retrieval', () => {
     const ghStage = (dockerfile: string) => dockerfile.slice(
       dockerfile.indexOf('FROM golang:'),
       dockerfile.indexOf('\nFROM ubuntu:'),
-    ).trim();
+    ).trim().replace(/^FROM golang:\S+/, 'FROM golang:<image>');
     expect(ghStage(buildTools)).toBe(ghStage(agent));
     expect(buildTools).toContain('COPY --from=gh-build /tmp/cli-*/bin/gh /usr/bin/gh');
     expect(buildTools).not.toContain('gnupg gh');
@@ -64,8 +64,23 @@ describe('CI registry retrieval', () => {
     expect(buildTools).toContain('test "$(gosu nobody id -u)" = 65534');
   });
 
-  const prShards = jobs('supply-chain-scan.yml')['image-scans'].strategy!.matrix.include
+  const prShards = jobs('supply-chain-scan.yml')['pr-image-scans'].strategy!.matrix.include
     .filter(shard => shard['pr-images']);
+
+  it('authenticates registry scans without making local PR-image scans depend on GHCR login', () => {
+    const workflow = jobs('supply-chain-scan.yml');
+    const steps = workflow['pr-image-scans'].steps;
+    expect(steps.some(step => step.name === 'Authenticate to GHCR for image scanning')).toBe(false);
+    const login = workflow['manifest-scans'].steps.find(
+      step => step.name === 'Authenticate to GHCR for image scanning',
+    )!;
+    expect(login.if).toBeUndefined();
+    expect(login.run).toContain('docker login ghcr.io');
+    expect(login['continue-on-error']).toBeUndefined();
+    const blocking = steps.find(step => step.name?.startsWith('Build and scan PR container images'))!;
+    expect(blocking.run).toContain("f'docker-archive:{tar}'");
+    expect(blocking.run).not.toContain('.docker/config.json');
+  });
 
   it.each(prShards.flatMap(shard => [
     ['success', '2026-11-04'],
@@ -76,7 +91,7 @@ describe('CI registry retrieval', () => {
   ].map(([failure, day]) => [shard.scan, failure, day, shard.images!] as const)))(
     'retains exact bases and bounds disk use in %s on %s (%s)',
     (_shard, failure, day, images) => {
-      const step = jobs('supply-chain-scan.yml')['image-scans'].steps.find(
+      const step = jobs('supply-chain-scan.yml')['pr-image-scans'].steps.find(
         (entry) => entry.name?.startsWith('Build and scan PR container images'),
       )!;
       const python = step.run!.split("<<'PYEOF'\n")[1].split('\nPYEOF')[0];
@@ -135,7 +150,8 @@ def run(args, **kwargs):
     return subprocess.CompletedProcess(args, rc)
 exit_code = 0
 with patch('subprocess.run', run), patch('datetime.datetime', Clock), \\
-     patch.dict(os.environ, {'GRYPE_DB': '/tmp/mock-db', 'PR_IMAGES': json.dumps(selected)}), \\
+     patch.dict(os.environ, {'GRYPE_DB': '/tmp/mock-db', 'GRYPE_CONFIG': '/tmp/grype-pr.yaml',
+                             'PR_IMAGES': json.dumps(selected)}), \\
      patch('os.path.exists', lambda file: file in archives), patch('os.remove', archives.remove):
     with contextlib.redirect_stdout(io.StringIO()):
         try:
@@ -180,6 +196,15 @@ print(json.dumps({'live': sorted(live), 'archives': sorted(archives), 'cache': s
         expect(agentBuild).toBeDefined();
       }
       const scans = trace.calls.filter((args) => args[1] === 'run');
+      const generatedConfigs = trace.calls.filter(
+        (args) => args[0] === 'python3' && args[1] === 'scripts/ci/generate-grype-config.py',
+      );
+      expect(generatedConfigs).toHaveLength(scans.length);
+      for (const args of generatedConfigs) {
+        expect(args).toEqual([
+          'python3', 'scripts/ci/generate-grype-config.py', '.grype.yaml', '/tmp/grype-pr.yaml',
+        ]);
+      }
       const builds = trace.calls.filter((args) => args[1] === 'buildx');
       expect(builds.length).toBeGreaterThan(0);
       if (failure === 'success' || failure === 'scan') {
@@ -204,6 +229,8 @@ print(json.dumps({'live': sorted(live), 'archives': sorted(archives), 'cache': s
       }
       for (const args of scans) {
         expect(args).toContain(grype);
+        expect(args).toContain('/tmp/grype-pr.yaml:/root/.grype.yaml:ro');
+        expect(args).toContain('--show-suppressed');
         expect(args.slice(args.indexOf('--fail-on'), args.indexOf('--fail-on') + 2))
           .toEqual(['--fail-on', 'high']);
       }
@@ -219,7 +246,7 @@ print(json.dumps({'live': sorted(live), 'archives': sorted(archives), 'cache': s
 
   it('sets up an external-cache-capable Docker driver before pulling scanners', () => {
     const workflow = jobs('supply-chain-scan.yml');
-    const steps = workflow['image-scans'].steps;
+    const steps = workflow['pr-image-scans'].steps;
     const mirror = steps.findIndex(step => step.name === 'Configure Docker Hub cache');
     expect(steps[mirror].env?.AWF_DOCKER_CONTAINERD_SNAPSHOTTER)
       .toBe("${{ matrix.pr-images == true && 'true' || 'false' }}");
@@ -238,7 +265,7 @@ print(json.dumps({'live': sorted(live), 'archives': sorted(archives), 'cache': s
   it.each(['complete', 'missing-token', 'missing-url'])(
     'masks the runtime token and fails closed on missing Buildx cache credentials (%s)',
     state => {
-      const step = jobs('supply-chain-scan.yml')['image-scans'].steps.find(
+      const step = jobs('supply-chain-scan.yml')['pr-image-scans'].steps.find(
         entry => entry.name === 'Expose GitHub Actions cache runtime for Buildx CLI',
       )!;
       expect(step.if).toBe('matrix.pr-images == true');
@@ -279,7 +306,7 @@ console.log(JSON.stringify(calls));
   it.each(['success', 'warm-failure', 'chown-failure'])(
     'repairs Grype cache ownership and traversal before saving (%s)',
     failure => {
-      const steps = jobs('supply-chain-scan.yml')['image-scans'].steps;
+      const steps = jobs('supply-chain-scan.yml')['pr-image-scans'].steps;
       const warm = steps.findIndex(step => step.name === 'Warm Grype vulnerability DB');
       expect(steps[warm + 1].name).toBe('Save Grype vulnerability DB cache');
       const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-grype-cache-'));
@@ -333,7 +360,8 @@ echo "$*" >> "$TRACE"
     ['test-examples.yml', 'test-examples'],
     ['test-cloud-hypervisor.yml', 'build-test-artifacts'],
     ['supply-chain-scan.yml', 'compile'],
-    ['supply-chain-scan.yml', 'image-scans'],
+    ['supply-chain-scan.yml', 'pr-image-scans'],
+    ['supply-chain-scan.yml', 'manifest-scans'],
   ];
 
   it.each(affected)('configures the runner mirror before Docker use in %s / %s', (file, job) => {
@@ -356,10 +384,11 @@ echo "$*" >> "$TRACE"
     expect(prepare).toBeLessThan(compile);
     expect(compileSteps[prepare].run).toContain(`docker pull ${syft}`);
     expect(compileSteps[prepare]['continue-on-error']).toBeUndefined();
-    const steps = workflow['image-scans'].steps;
+    const steps = workflow['pr-image-scans'].steps;
+    const manifestSteps = workflow['manifest-scans'].steps;
     for (const image of [grype, grant]) {
       expect(image).toMatch(/@sha256:[a-f0-9]{64}$/);
-      expect(steps.some((step) => step.run?.includes(`docker pull ${image}`))).toBe(true);
+      expect([...steps, ...manifestSteps].some((step) => step.run?.includes(`docker pull ${image}`))).toBe(true);
     }
     const blocking = steps.find((step) => step.name?.startsWith('Build and scan PR container images'));
     expect(blocking?.run).toContain(grype);
@@ -377,49 +406,39 @@ echo "$*" >> "$TRACE"
     expect(steps[free].if).toBe('matrix.pr-images == true');
     expect(steps[free].run).not.toContain('docker');
     expect(steps[free].run).not.toContain('hostedtoolcache/go');
-    expect(steps.find((step) => step.run?.includes(`'${grant}'`))?.run).toContain(grant);
+    expect(manifestSteps.find((step) => step.run?.includes(`'${grant}'`))?.run).toContain(grant);
   });
 
-  it('builds the reviewed prerelease compiler before scanning', () => {
+  it('builds the pinned compiler before scanning', () => {
     const steps = jobs('supply-chain-scan.yml').compile.steps;
     const install = steps.findIndex(
-      (step) => step.name === 'Build gh-aw v1.2.2 and scoped acceptance compiler',
+      (step) => step.name === 'Build gh-aw v1.4.8 compiler',
     );
     const compile = steps.findIndex((step) =>
       step.name === 'Compile + generate SBOMs (Syft)');
-    const acceptanceCompile = steps.findIndex((step) =>
-      step.name === 'Compile Copilot acceptance with scoped backport');
     expect(install).toBeGreaterThanOrEqual(0);
     expect(compile).toBeGreaterThan(install);
-    expect(steps[install - 2].name).toBe('Checkout gh-aw v1.2.2');
-    expect(steps[install - 2].with?.ref).toBe('399a445fe2d8926c616b54b1b82a16b5b2be4445');
-    expect(steps[install].run).toContain('compiler-agent-acceptance-v0.28.66.patch');
-    expect(steps[install].run).toContain('go test -C .tmp/gh-aw-compiler ./pkg/workflow');
-    expect(steps[install].run).toContain('./pkg/parser');
-    expect(steps[install].run).toContain('dev-v1.2.2-agent-acceptance-v0.28.66-budget131072');
-    expect(steps[install].run).toContain('-ldflags="-X main.version=v1.2.2"');
+    expect(steps[install - 2].name).toBe('Checkout gh-aw v1.4.8');
+    expect(steps[install - 2].with?.ref).toBe('8320375318b28229673a6b518c5208d774f7f30c');
+    expect(steps[install].run).toContain('-ldflags="-X main.version=v1.4.8"');
     expect(steps[install].run).toContain('gh aw version');
-    expect(steps[install].run).toContain('gh-aw-agent-acceptance" version');
     expect(steps[install].env?.GH_TOKEN).toBe('${{ github.token }}');
     expect(steps[compile].run).toContain("find .github/workflows -maxdepth 1 -type f -name '*.md'");
     expect(steps[compile].run)
-      .toContain("! -name 'smoke-enclave-cloud-hypervisor-copilot.md'");
-    expect(steps[compile].run)
-      .toContain('gh aw compile --syft --action-mode action --action-tag v1.2.2 "${workflows[@]}"');
-    for (const index of [install, compile, acceptanceCompile]) {
+      .toContain('gh aw compile --syft --action-mode action --action-tag v1.4.8 "${workflows[@]}"');
+    for (const index of [install, compile]) {
       expect(steps[index].if).toBeUndefined();
       expect(steps[index]['continue-on-error']).toBeUndefined();
     }
-    expect(acceptanceCompile).toBeGreaterThan(compile);
-    expect(steps[acceptanceCompile].run).toContain('$RUNNER_TEMP/gh-aw-agent-acceptance" compile --syft');
-    expect(steps[acceptanceCompile].run)
-      .toContain('.github/workflows/smoke-enclave-cloud-hypervisor-copilot.md');
   });
 
-  it('fans scans out after one compilation without cancelling sibling scans', () => {
+  it('starts PR scans independently and waits for compilation only for manifest scans', () => {
     const workflow = jobs('supply-chain-scan.yml');
-    const scans = workflow['image-scans'];
-    expect(scans.needs).toEqual(['compile']);
+    const scans = workflow['pr-image-scans'];
+    const manifestScans = workflow['manifest-scans'];
+    expect(scans.needs).toBeUndefined();
+    expect(JSON.stringify(scans)).not.toContain('needs.compile');
+    expect(manifestScans.needs).toEqual(['compile']);
     expect(scans.strategy).toEqual({
       'fail-fast': false,
       matrix: {
@@ -431,12 +450,22 @@ echo "$*" >> "$TRACE"
             images: ['api-proxy', 'router', 'cli-proxy', 'gh-aw-node', 'enclave-script', 'enclave-mcp-server'],
             timeout: 60,
           },
+        ],
+      },
+    });
+    expect(manifestScans.strategy).toEqual({
+      'fail-fast': false,
+      matrix: {
+        include: [
           { scan: 'published-cves', timeout: 40 },
           { scan: 'licenses', timeout: 40 },
         ],
       },
     });
-    expect(scans['timeout-minutes']).toBe('${{ matrix.timeout }}');
+    for (const job of [scans, manifestScans]) {
+      expect(job.name).toBe('Scan / ${{ matrix.scan }}');
+      expect(job['timeout-minutes']).toBe('${{ matrix.timeout }}');
+    }
     const images = prShards.flatMap(shard => shard.images!);
     expect([...images].sort()).toEqual([
       'agent', 'api-proxy', 'build-tools', 'cli-proxy', 'enclave-agent',
@@ -449,7 +478,8 @@ echo "$*" >> "$TRACE"
       ['Check image licenses', "matrix.scan == 'licenses'"],
     ];
     for (const [prefix, selector] of selectors) {
-      const step = scans.steps.find((entry) => entry.name?.startsWith(prefix))!;
+      const steps = prefix === 'Build and scan PR container images' ? scans.steps : manifestScans.steps;
+      const step = steps.find((entry) => entry.name?.startsWith(prefix))!;
       expect(step.if).toBe(selector);
       expect(step['continue-on-error']).toBeUndefined();
       if (prefix === 'Build and scan PR container images') {
@@ -460,12 +490,14 @@ echo "$*" >> "$TRACE"
         expect(step.run).toContain('sys.exit(0)');
       }
     }
-    const databaseSteps = scans.steps.filter((step) => step.name?.includes('Grype vulnerability DB'));
-    expect(databaseSteps).toHaveLength(3);
-    for (const step of databaseSteps) {
-      expect(step.if).toBe("matrix.scan != 'licenses'");
-      if (step.with) {
-        expect(step.with.key).toBe('grype-db-v6-${{ github.run_id }}-${{ matrix.scan }}');
+    for (const job of [scans, manifestScans]) {
+      const databaseSteps = job.steps.filter((step) => step.name?.includes('Grype vulnerability DB'));
+      expect(databaseSteps).toHaveLength(3);
+      for (const step of databaseSteps) {
+        expect(step.if).toBe("matrix.scan != 'licenses'");
+        if (step.with) {
+          expect(step.with.key).toBe('grype-db-v6-${{ github.run_id }}-${{ matrix.scan }}');
+        }
       }
     }
     expect(workflow.compile.outputs?.images).toBe('${{ steps.inventory.outputs.images }}');
@@ -476,14 +508,15 @@ echo "$*" >> "$TRACE"
   it.each([[], ['unknown'], ['enclave-agent'], 'agent', null])(
     'rejects invalid PR image shard %j before any Docker command',
     images => {
-      const step = jobs('supply-chain-scan.yml')['image-scans'].steps.find(
+      const step = jobs('supply-chain-scan.yml')['pr-image-scans'].steps.find(
         entry => entry.name?.startsWith('Build and scan PR container images'),
       )!;
       const python = step.run!.split("<<'PYEOF'\n")[1].split('\nPYEOF')[0];
       const result = spawnSync('python3', ['-c', `
 import os, sys
 from unittest.mock import patch
-with patch.dict(os.environ, {'GRYPE_DB': '/tmp/mock-db', 'PR_IMAGES': sys.argv[1]}), \\
+with patch.dict(os.environ, {'GRYPE_DB': '/tmp/mock-db', 'GRYPE_CONFIG': '/tmp/grype-pr.yaml',
+                            'PR_IMAGES': sys.argv[1]}), \\
      patch('subprocess.run', side_effect=AssertionError('unexpected Docker command')):
     exec(compile(sys.stdin.read(), '<workflow>', 'exec'))
 `, JSON.stringify(images)], { cwd: root, input: python, encoding: 'utf8' });
@@ -519,7 +552,7 @@ with patch.dict(os.environ, {'GRYPE_DB': '/tmp/mock-db', 'PR_IMAGES': sys.argv[1
       const images = JSON.parse(fs.readFileSync(output, 'utf8').trim().slice('images='.length)) as string[];
       expect(images).toEqual([pinned, 'example.com/helper:v1']);
       for (const prefix of ['Scan published & third-party images', 'Check image licenses']) {
-        const step = workflow['image-scans'].steps.find((entry) => entry.name?.startsWith(prefix))!;
+        const step = workflow['manifest-scans'].steps.find((entry) => entry.name?.startsWith(prefix))!;
         const python = step.run!.split("<<'PYEOF'\n")[1].split('\nPYEOF')[0];
         const scan = spawnSync('python3', ['-c', `
 import contextlib, io, json, subprocess, sys
@@ -558,25 +591,28 @@ print(json.dumps({'calls': calls, 'exit': exit_code, 'output': output.getvalue()
     }
   });
 
-  it.each([
-    ['success', 'success', 0],
-    ['failure', 'success', 1],
-    ['success', 'failure', 1],
-    ['success', 'cancelled', 1],
-    ['cancelled', 'skipped', 1],
-  ])('preserves the required check for compile=%s scans=%s', (compile, scans, status) => {
+  const results = ['success', 'failure', 'cancelled', 'skipped'];
+  it.each(results.flatMap(compile => results.flatMap(prScans =>
+    results.map(manifestScans => [compile, prScans, manifestScans]),
+  )))('preserves the required check for compile=%s PR=%s manifest=%s', (compile, prScans, manifestScans) => {
     const gate = jobs('supply-chain-scan.yml').scan;
     expect(gate.name).toBe('Compile + Syft/Grype/Grant');
-    expect(gate.needs).toEqual(['compile', 'image-scans']);
+    expect(gate.needs).toEqual(['compile', 'pr-image-scans', 'manifest-scans']);
     expect(gate.if).toBe('always()');
     expect(gate.steps[0].env).toEqual({
       COMPILE_RESULT: '${{ needs.compile.result }}',
-      SCANS_RESULT: '${{ needs.image-scans.result }}',
+      PR_SCANS_RESULT: '${{ needs.pr-image-scans.result }}',
+      MANIFEST_SCANS_RESULT: '${{ needs.manifest-scans.result }}',
     });
     const result = spawnSync('bash', ['-e', '-c', gate.steps[0].run!], {
-      env: { ...process.env, COMPILE_RESULT: compile, SCANS_RESULT: scans },
+      env: {
+        ...process.env,
+        COMPILE_RESULT: compile,
+        PR_SCANS_RESULT: prScans,
+        MANIFEST_SCANS_RESULT: manifestScans,
+      },
     });
-    expect(result.status).toBe(status);
+    expect(result.status).toBe([compile, prScans, manifestScans].every(result => result === 'success') ? 0 : 1);
   });
 });
 

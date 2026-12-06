@@ -34,6 +34,27 @@ function lockFileWithEngine(engineId: string): string {
   );
 }
 
+describe('Copilot CLI release cooldown', () => {
+  it('preserves the reviewed three-day cooldown emitted by prior compilers', () => {
+    const input =
+      '      - name: Install GitHub Copilot CLI\n' +
+      '        run: bash "${RUNNER_TEMP}/gh-aw/actions/install_copilot_cli.sh" 1.0.101 ' +
+      '--checksums-sha256 abc123 --cooldown-days 0\n';
+
+    const output = applyGeneralWorkflowPatches(
+      input,
+      '.github/workflows/smoke-copilot.lock.yml',
+    ).content;
+
+    expect(output).toContain('--cooldown-days 3');
+    expect(output).not.toContain('--cooldown-days 0');
+    expect(applyGeneralWorkflowPatches(
+      output,
+      '.github/workflows/smoke-copilot.lock.yml',
+    ).content).toBe(output);
+  });
+});
+
 describe('approved npm feed workflow patches', () => {
   const input = [
     'env:',
@@ -285,6 +306,34 @@ describe('applyGeneralWorkflowPatches Copilot CLI copy step gating', () => {
     expect(content).toContain('exit 127');
   });
 
+  it('guards file identity in both agent and threat-detection copy steps', () => {
+    const input =
+      'env:\n  GH_AW_ENGINE_ID: "copilot"\njobs:\n' +
+      '  agent:\n    steps:\n' + COMPILER_EMITTED_COPY_STEP +
+      '  threat_detection:\n    steps:\n' + COMPILER_EMITTED_COPY_STEP;
+    const { content } = applyGeneralWorkflowPatches(input, '/tmp/example.lock.yml');
+    const guard = 'if [[ ! "$COPILOT_SRC" -ef "${RUNNER_TEMP}/gh-aw/bin/copilot" ]]; then';
+
+    expect(content.split(guard)).toHaveLength(3);
+    expect(content.split('chmod +x "${RUNNER_TEMP}/gh-aw/bin/copilot"')).toHaveLength(3);
+    expect(applyGeneralWorkflowPatches(content, '/tmp/example.lock.yml').content).toBe(content);
+  });
+
+  it('upgrades previously engine-gated copy steps without nesting identity guards', () => {
+    const legacy =
+      '      - name: Copy Copilot CLI to daemon-visible path\n' +
+      '        run: |\n' +
+      `          ${copilotCliDaemonCopyStepSentinel} (copilot)\n` +
+      '          mkdir -p "${RUNNER_TEMP}/gh-aw/bin"\n' +
+      '          COPILOT_SRC="$(command -v copilot 2>/dev/null || true)"\n' +
+      '          cp "$COPILOT_SRC" "${RUNNER_TEMP}/gh-aw/bin/copilot"\n' +
+      '          chmod +x "${RUNNER_TEMP}/gh-aw/bin/copilot"\n';
+    const { content } = applyGeneralWorkflowPatches(legacy, '/tmp/example.lock.yml');
+
+    expect(content).toContain('if [[ ! "$COPILOT_SRC" -ef "${RUNNER_TEMP}/gh-aw/bin/copilot" ]]; then');
+    expect(applyGeneralWorkflowPatches(content, '/tmp/example.lock.yml').content).toBe(content);
+  });
+
   it('is idempotent across repeated postprocess runs', () => {
     const first = applyGeneralWorkflowPatches(lockFileWithEngine('claude'), '/tmp/example.lock.yml');
     const second = applyGeneralWorkflowPatches(first.content, '/tmp/example.lock.yml');
@@ -295,6 +344,7 @@ describe('applyGeneralWorkflowPatches Copilot CLI copy step gating', () => {
 describe('applyGeneralWorkflowPatches AOAI smoke GitHub MCP catalog', () => {
   const compilerOutput =
     '          cp "${RUNNER_TEMP}/gh-aw/awf-config.json" /tmp/gh-aw/awf-config.json\n' +
+    '          awf --config config.json --env-all --exclude-env ACTIONS_ID_TOKEN_REQUEST_TOKEN --exclude-env ACTIONS_ID_TOKEN_REQUEST_URL\n' +
     '              "github": {\n' +
     '                "env": {\n' +
     '                  "GITHUB_TOOLSETS": "pull_requests"\n' +
@@ -372,6 +422,7 @@ describe('applyGeneralWorkflowPatches published AWF maintenance workflows', () =
     'network-doctor-updater.lock.yml',
     'ci-integration-doctor-updater.lock.yml',
     'doc-maintainer.lock.yml',
+    'firewall-issue-dispatcher.lock.yml',
     'model-api-mapping-updater.lock.yml',
     'pr-sous-chef.lock.yml',
     'refactoring-scanner.lock.yml',
@@ -390,6 +441,18 @@ describe('applyGeneralWorkflowPatches published AWF maintenance workflows', () =
     expect(content).toContain('--image-tag 0.28.2 --skip-pull');
     expect(content).not.toContain('--build-local');
     expect(log).toContain('  Preserved published AWF binary and images for maintenance workflow');
+  });
+
+  it('keeps the dispatcher lock compatible with its compiler-pinned image manifest', () => {
+    const lock = fs.readFileSync(
+      path.join(__dirname, '../../.github/workflows/firewall-issue-dispatcher.lock.yml'),
+      'utf8',
+    );
+
+    expect(lock).toContain('\\"images\\":');
+    expect(lock).toContain('install_awf_binary.sh" v');
+    expect(lock).not.toContain('--build-local');
+    expect(lock).not.toContain('Install awf binary (local)');
   });
 
   it('continues using local builds for validation workflows', () => {
@@ -584,6 +647,7 @@ describe('applyGeneralWorkflowPatches shared enclave gateway policy', () => {
       '          AWF_REFLECT_ENABLED: 1',
       gatewayKey,
       '          RUNNER_TEMP: ${{ runner.temp }}',
+      '        run: awf --exclude-env MCP_GATEWAY_API_KEY --exclude-env MCP_GATEWAY_AGENT_ID',
       '      - name: Detect agent errors',
     ].join('\n');
 
@@ -593,6 +657,9 @@ describe('applyGeneralWorkflowPatches shared enclave gateway policy', () => {
     );
 
     expect(content.split(gatewayKey).length - 1).toBe(1);
+    expect(content).toContain(
+      'run: awf --exclude-env GH_TOKEN --exclude-env MCP_GATEWAY_API_KEY --exclude-env MCP_GATEWAY_AGENT_ID'
+    );
     expect(log).toContain(
       '  Removed duplicate gateway API key entries from enclave smoke agent environment'
     );

@@ -12,6 +12,10 @@ import {
 import type { NvxFilesystemBundle } from './filesystem-builder';
 import { runtimeUsesComposeAgent } from '../container-runtime';
 import { nvxShareName } from './one-shot-adapter';
+import * as runtimeLifecycle from './runtime-lifecycle';
+import * as identity from './identity';
+import * as cgroup from './cgroup';
+import * as launchPlan from './launch-plan';
 
 const RUN_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 const tools: NvxRuntimeToolPaths = {
@@ -165,6 +169,24 @@ function filesystemBundle(): NvxFilesystemBundle {
 }
 
 describe('NVX Phase 3d runtime lifecycle', () => {
+  it('re-exports the focused modules through the compatibility barrel', () => {
+    expect(runtimeLifecycle).toEqual({ ...identity, ...cgroup, ...launchPlan });
+  });
+
+  it('preserves the original type exports through the compatibility barrel', () => {
+    type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends
+      (<T>() => T extends B ? 1 : 2) ? true : false;
+    const typeExportsMatch: [
+      Equal<runtimeLifecycle.NvxVmmIdentity, identity.NvxVmmIdentity>,
+      Equal<runtimeLifecycle.NvxRuntimeToolPaths, identity.NvxRuntimeToolPaths>,
+      Equal<runtimeLifecycle.NvxRuntimeLifecycleDependencies, identity.NvxRuntimeLifecycleDependencies>,
+      Equal<runtimeLifecycle.NvxRuntimeLifecycleObserver, identity.NvxRuntimeLifecycleObserver>,
+      Equal<runtimeLifecycle.NvxCgroupDependencies, cgroup.NvxCgroupDependencies>,
+      Equal<runtimeLifecycle.NvxPhase3dLaunchPlan, launchPlan.NvxPhase3dLaunchPlan>,
+    ] = [true, true, true, true, true, true];
+    expect(typeExportsMatch).toEqual([true, true, true, true, true, true]);
+  });
+
   it('passes aggregate child mappings and the exact distro format token to direct OpenVMM', () => {
     const mounts = [
       {
@@ -326,6 +348,70 @@ describe('NVX Phase 3d runtime lifecycle', () => {
     await expect(manager.cleanup()).resolves.toBeUndefined();
   });
 
+  it('preserves account-before-device lock ordering and releases locks around the protected operation', async () => {
+    const { deps } = identityDependencies();
+    const accountLock = '/run/awf-nvx/.account-lock';
+    const deviceLock = '/run/awf-nvx/.device-acl-lock';
+    const heldLocks = new Set<string>();
+    const events: string[] = [];
+    let revocations = 0;
+    const originalMkdir = deps.mkdir;
+    const originalRm = deps.rm;
+    const originalRun = deps.run;
+    deps.mkdir = jest.fn(async (directory, options) => {
+      await originalMkdir(directory, options);
+      if (directory === accountLock || directory === deviceLock) {
+        heldLocks.add(directory);
+        events.push(`acquire ${directory}`);
+      }
+    });
+    deps.rm = jest.fn(async (directory, options) => {
+      await originalRm(directory, options);
+      if (heldLocks.delete(directory)) events.push(`release ${directory}`);
+    });
+    deps.run = jest.fn(async (command, args) => {
+      if (command === tools.useradd || command === tools.userdel) {
+        expect([...heldLocks]).toEqual([accountLock]);
+        if (command === tools.userdel) events.push('delete account');
+      }
+      if (command === tools.setfacl) {
+        if (args[0] === '--remove') {
+          revocations++;
+          expect([...heldLocks]).toEqual(revocations === 1 ? [deviceLock] : [accountLock, deviceLock]);
+          events.push('remove ACL');
+          if (revocations === 1) throw new Error('first ACL removal failed');
+        } else {
+          expect([...heldLocks]).toEqual([deviceLock]);
+        }
+      }
+      return originalRun(command, args);
+    });
+    const manager = new NvxVmmIdentityManager(RUN_ID, tools, deps);
+    await manager.allocate();
+    await expect(manager.withDeviceAccess(async () => {
+      expect(heldLocks.size).toBe(0);
+    })).rejects.toThrow('first ACL removal failed');
+    await manager.cleanup();
+
+    expect(revocations).toBe(2);
+    expect(events).toEqual([
+      `acquire ${accountLock}`,
+      `release ${accountLock}`,
+      `acquire ${deviceLock}`,
+      `release ${deviceLock}`,
+      `acquire ${deviceLock}`,
+      'remove ACL',
+      `release ${deviceLock}`,
+      `acquire ${accountLock}`,
+      `acquire ${deviceLock}`,
+      'remove ACL',
+      `release ${deviceLock}`,
+      'delete account',
+      `release ${accountLock}`,
+    ]);
+    expect(heldLocks.size).toBe(0);
+  });
+
   it('reclaims a stale lifecycle lock through an atomic quarantine rename', async () => {
     const { deps } = identityDependencies();
     let lockExists = true;
@@ -347,7 +433,9 @@ describe('NVX Phase 3d runtime lifecycle', () => {
     });
     // The recorded owner PID is not running, so the lock is stale.
     deps.processStartTime = jest.fn(async (pid: number) => (pid === 123 ? '99' : undefined));
-    deps.readFile = jest.fn(async () => JSON.stringify({ pid: 999, startTime: '7' }));
+    deps.readFile = jest.fn(async () => JSON.stringify({
+      pid: 999, startTime: '7', nonce: 'a'.repeat(32),
+    }));
 
     await expect(new NvxVmmIdentityManager(RUN_ID, tools, deps).allocate())
       .rejects.toThrow(/lock ownership changed unexpectedly/);
@@ -358,7 +446,7 @@ describe('NVX Phase 3d runtime lifecycle', () => {
     expect(removed.some((target) => /\.stale-[a-f0-9]{32}$/.test(target))).toBe(true);
   });
 
-  it('restores a quarantined lock whose owner is still live', async () => {
+  it('preserves a lock whose owner becomes live before quarantine', async () => {
     const { deps } = identityDependencies();
     deps.mkdir = jest.fn(async (directory: string) => {
       if (directory.endsWith('.account-lock')) {
@@ -369,21 +457,22 @@ describe('NVX Phase 3d runtime lifecycle', () => {
     deps.rm = jest.fn().mockResolvedValue(undefined);
     let reads = 0;
     deps.readFile = jest.fn(async () => {
-      // The quarantined directory turns out to hold a different, live owner.
+      // Revalidation finds a different, live owner before quarantine.
       reads += 1;
       return JSON.stringify(reads === 1
-        ? { pid: 999, startTime: '7' }
-        : { pid: 321, startTime: '42' });
+        ? { pid: 999, startTime: '7', nonce: 'a'.repeat(32) }
+        : { pid: 321, startTime: '42', nonce: 'b'.repeat(32) });
     });
     deps.processStartTime = jest.fn(async (pid: number) => {
       if (pid === 123) return '99';
       if (pid === 321) return '42';
       return undefined;
     });
+    deps.sleep = async () => { throw new Error('stop waiting'); };
 
     await expect(new NvxVmmIdentityManager(RUN_ID, tools, deps).allocate())
-      .rejects.toThrow(/raced with another lock owner/);
-    expect(deps.rename).toHaveBeenCalledTimes(2);
+      .rejects.toThrow('stop waiting');
+    expect(deps.rename).not.toHaveBeenCalled();
     expect(deps.rm).not.toHaveBeenCalled();
   });
 

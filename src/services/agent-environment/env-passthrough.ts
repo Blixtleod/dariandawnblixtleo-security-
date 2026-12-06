@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { MAX_ENV_VALUE_SIZE } from '../../constants';
 import { copyEnvEntries } from '../../env-utils';
-import { getRealUserHome } from '../../host-identity';
+import { resolveAgentHome } from '../../agent-home';
 import { logger } from '../../logger';
 import { WrapperConfig } from '../../types';
 import { mountedChrootRoots } from '../agent-path-policy';
@@ -21,6 +21,7 @@ export function passthroughHostEnvironment(params: EnvPassthroughParams): void {
     const preexistingKeys = new Set(Object.keys(environment));
     copyEnvEntries(process.env, environment, {
       excludedKeys: excludedEnvVars,
+      keyPredicate: (key) => key !== 'TMPDIR',
       noOverwrite: true,
       maxValueSizeBytes: MAX_ENV_VALUE_SIZE,
       onSkippedOversized: (key, sizeBytes) => {
@@ -48,6 +49,7 @@ export function passthroughHostEnvironment(params: EnvPassthroughParams): void {
     'GOCACHE',
     'GOMODCACHE',
     'XDG_CONFIG_HOME',
+    'CHROME_CONFIG_HOME',
     'GITHUB_SERVER_URL',
     'GITHUB_API_URL',
     'AZURE_CONFIG_DIR',
@@ -141,7 +143,7 @@ function dropUnmountedRunnerTempPaths(
     }
     if (!mountedRoots) {
       const workspaceDir = process.env.GITHUB_WORKSPACE || process.cwd();
-      const effectiveHome = getRealUserHome();
+      const effectiveHome = resolveAgentHome(config);
       mountedRoots = [
         ...mountedChrootRoots(config, workspaceDir, effectiveHome),
         ...buildContainerWorkDirMounts({ config, workspaceDir, effectiveHome })

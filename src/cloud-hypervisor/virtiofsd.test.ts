@@ -13,6 +13,9 @@ import {
   captureVirtiofsdProcessIdentity,
   findForbiddenVirtiofsdOption,
 } from './virtiofsd-sandbox';
+import { waitForWorker } from './virtiofsd-sandbox-worker';
+import { buildVirtiofsdArgs as buildLaunchArgs, launchVirtiofsd } from './virtiofsd-launch';
+import { stageVirtiofsdMount } from './virtiofsd-mount-staging';
 
 const workspace = {
   tag: 'workspace',
@@ -503,6 +506,38 @@ describe('VirtiofsdManager', () => {
     await expect(manager(deps).start([workspace])).rejects.toThrow(
       /worker is not in its expected cgroup|parent is not in its expected cgroup/,
     );
+  });
+
+  it('records the first sandbox-policy failure before checking environment or cgroup', async () => {
+    const deps = dependencies();
+    const readFile = deps.readFile;
+    deps.readFile = jest.fn(async (filePath: string, encoding: BufferEncoding) => {
+      const contents = await readFile(filePath, encoding);
+      if (filePath === '/proc/100/status') {
+        return contents.replace('Uid:\t0\t0\t0\t0', 'Uid:\t1000\t1000\t1000\t1000');
+      }
+      if (filePath.endsWith('/environ')) return 'PATH=/unexpected\0';
+      if (filePath.endsWith('/cgroup')) return '0::/unexpected\n';
+      return contents;
+    });
+
+    await expect(manager(deps).start([workspace])).rejects.toThrow(
+      /parent uid\/gid differs/,
+    );
+    const write = jest.mocked(deps.writeFile).mock.calls.find(
+      ([name]) => name.endsWith('-confinement.json'),
+    );
+    expect(JSON.parse(write![1].toString())).toMatchObject({
+      verified: false,
+      phase: 'sandbox-policy',
+      error: 'virtiofsd parent uid/gid differs from the reviewed namespace-sandbox identity',
+      parent: { pid: 100 },
+      worker: { pid: 1100 },
+      workerIdentity: { pid: 1100, startTime: '11000', executable: '/opt/virtiofsd' },
+      namespaces: null,
+      root: null,
+    });
+    expect(deps.chown).not.toHaveBeenCalled();
   });
 
     it('waits for the discovered worker to finish dropping capabilities before exposing its socket', async () => {
@@ -1082,6 +1117,31 @@ describe('VirtiofsdManager', () => {
     expect(unmountAttempts).toBe(2);
   });
 
+  it('retains a running daemon and its mounts until termination succeeds', async () => {
+    const deps = dependencies();
+    const started = manager(deps);
+    await started.start([cache]);
+    const child = (deps.launch as jest.Mock).mock.results[0].value as ExecaChildProcess<string>;
+    (child.kill as jest.Mock).mockImplementationOnce(() => {
+      throw new Error('termination failed');
+    });
+    (deps.runTool as jest.Mock).mockClear();
+    (deps.writeFile as jest.Mock).mockClear();
+
+    await expect(started.stop()).rejects.toThrow('termination failed');
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM', { forceKillAfterTimeout: 2000 });
+    expect(deps.writeFile).not.toHaveBeenCalled();
+    expect(deps.rm).not.toHaveBeenCalled();
+    expect(deps.runTool).not.toHaveBeenCalled();
+    expect(deps.rmdir).not.toHaveBeenCalled();
+
+    await started.stop();
+    expect(child.kill).toHaveBeenCalledTimes(2);
+    expect(deps.rm).toHaveBeenCalledWith('/run/awf/run/virtiofs-0.sock', { force: true });
+    expect(deps.runTool).toHaveBeenCalledWith('/usr/bin/umount', ['/run/awf-shares/run/0-cache']);
+    expect(deps.rmdir).toHaveBeenLastCalledWith('/run/awf-shares/run');
+  });
+
   it('aggregates diagnostic and socket cleanup failures and retries retained state', async () => {
     let failCleanup = true;
     const deps = dependencies({
@@ -1328,5 +1388,108 @@ describe('VirtiofsdManager host mount-tree enforcement', () => {
       }),
     ).rejects.toThrow(/cannot receive writable overlays/);
     expect(deps.launch).not.toHaveBeenCalled();
+  });
+});
+
+describe('virtiofsd mount staging', () => {
+  it.each([
+    { failRemount: false, failRollback: false },
+    { failRemount: false, failRollback: true },
+    { failRemount: true, failRollback: false },
+    { failRemount: true, failRollback: true },
+  ])('preserves the setup error and rolls back a read-only bind ($failRemount, $failRollback)', async ({
+    failRemount, failRollback,
+  }) => {
+    const setupError = new Error('mount setup failed');
+    const rootPath = '/run/awf-shares/run/0-cache';
+    const deps = dependencies({
+      runTool: jest.fn(async (command: string, args: readonly string[]) => {
+        if (command === '/usr/bin/umount') {
+          if (failRollback) throw new Error('unmount failed');
+        } else if (args[0] === (failRemount ? '-o' : '--bind')) {
+          throw setupError;
+        }
+      }),
+      rmdir: failRollback
+        ? jest.fn().mockRejectedValue(new Error('rmdir failed'))
+        : jest.fn().mockResolvedValue(undefined),
+    });
+    const orphanedMountTrees: Parameters<typeof stageVirtiofsdMount>[0]['orphanedMountTrees'] = [];
+
+    await expect(stageVirtiofsdMount({
+      directoryExport: cache,
+      rootPath,
+      tools: { mount: '/usr/bin/mount', umount: '/usr/bin/umount' },
+      dependencies: deps,
+      orphanedMountTrees,
+    })).rejects.toBe(setupError);
+
+    expect(deps.mkdir).toHaveBeenCalledWith(rootPath, { recursive: true, mode: 0o700 });
+    expect(deps.runTool).toHaveBeenCalledTimes(failRemount ? 3 : 1);
+    if (failRemount) {
+      expect(deps.runTool).toHaveBeenLastCalledWith('/usr/bin/umount', [rootPath]);
+    }
+    expect(deps.rmdir).toHaveBeenCalledWith(rootPath);
+    expect(orphanedMountTrees).toEqual([]);
+    expect(deps.launch).not.toHaveBeenCalled();
+  });
+});
+
+describe('virtiofsd worker discovery', () => {
+  it('assigns and records the first ready worker before reading its evidence', async () => {
+    const deps = dependencies();
+    const readFile = deps.readFile;
+    let assigned = false;
+    deps.readFile = jest.fn(async (filePath: string, encoding: BufferEncoding) => {
+      if (filePath.endsWith('/children')) return '1100 1101';
+      if (filePath === '/proc/1100/status') expect(assigned).toBe(true);
+      return readFile(filePath, encoding);
+    });
+    const assign = jest.fn(async () => { assigned = true; });
+    const record = jest.fn();
+
+    const result = await waitForWorker(
+      100, '/opt/virtiofsd', '/sys/fs/cgroup/awf-cloud-hypervisor/test',
+      assign, record, deps,
+    );
+
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(assign).toHaveBeenCalledWith(1100);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(result.identity);
+    expect(result.identity).toMatchObject({ pid: 1100, startTime: '11000' });
+    expect(result.evidence).toMatchObject({ pid: 1100, startTime: '11000' });
+    expect(deps.readFile).not.toHaveBeenCalledWith('/proc/1101/comm', 'utf8');
+    expect(deps.sleep).not.toHaveBeenCalled();
+  });
+});
+
+describe('virtiofsd launch', () => {
+  it('keeps the facade argv builder as the same public function', () => {
+    expect(buildVirtiofsdArgs).toBe(buildLaunchArgs);
+  });
+
+  it('captures only the newest 256 KiB independently for stdout and stderr', () => {
+    const deps = dependencies();
+    const daemon = launchVirtiofsd('/opt/virtiofsd', [], {
+      export: workspace,
+      socketPath: '/run/awf/run/virtiofs-0.sock',
+      logPath: '/run/awf/run/virtiofs-0.log',
+      evidencePath: '/run/awf/run/virtiofs-0-confinement.json',
+    }, { sharedDirectory: workspace.source }, deps);
+    const limit = 256 * 1024;
+    const stdout = Buffer.alloc(limit + 10, 'a');
+    const stderr = 'b'.repeat(limit + 10);
+    daemon.process.stdout?.emit('data', stdout);
+    daemon.process.stdout?.emit('data', 'stdout tail');
+    daemon.process.stderr?.emit('data', stderr);
+    daemon.process.stderr?.emit('data', Buffer.from('stderr tail'));
+
+    expect(daemon.stdout.contents()).toEqual(
+      Buffer.concat([stdout, Buffer.from('stdout tail')]).subarray(-limit),
+    );
+    expect(daemon.stderr.contents()).toEqual(
+      Buffer.from(`${stderr}stderr tail`).subarray(-limit),
+    );
   });
 });

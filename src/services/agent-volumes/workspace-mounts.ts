@@ -5,6 +5,8 @@ import { WrapperConfig } from '../../types';
 import { INIT_SIGNAL_DIR, LEGACY_INIT_SIGNAL_DIR } from '../../constants';
 import { applyHostPathPrefixToVolumes, isSharedDockerHostPathPrefix } from '../host-path-prefix';
 import { hiddenHostRoots, mountedChrootRoots } from '../agent-path-policy';
+import { getRealUserHome } from '../../host-identity';
+import { getAgentHostPath } from '../../host-path';
 import {
   extractCommandBinaryName,
   shouldUseDockerHostStaging,
@@ -21,11 +23,23 @@ interface WorkspaceMountsParams {
   initSignalDir: string;
 }
 
+export function buildTemporaryHandoffMounts(dockerHostPathPrefix?: string): string[] {
+  // These are runner-side paths, even when /tmp/gh-aw is also the daemon's
+  // runner-root prefix. Translate now so the final pass cannot mistake this
+  // narrow handoff for an already-staged daemon path.
+  return applyHostPathPrefixToVolumes([
+    '/tmp/gh-aw:/tmp/gh-aw:rw',
+    '/tmp/gh-aw:/host/tmp/gh-aw:rw',
+  ], dockerHostPathPrefix, {
+    translateAlreadyPrefixedPaths: !isSharedDockerHostPathPrefix(dockerHostPathPrefix),
+  });
+}
+
 export function buildWorkspaceMounts(params: WorkspaceMountsParams): string[] {
   const { config, projectRoot, effectiveHome, workspaceDir, agentLogsPath, sessionStatePath, initSignalDir } = params;
 
   const mounts: string[] = [
-    '/tmp:/tmp:rw',
+    ...buildTemporaryHandoffMounts(config.dockerHostPathPrefix),
     `${workspaceDir}:${workspaceDir}:rw`,
     `${agentLogsPath}:${effectiveHome}/.copilot/logs:rw`,
     `${sessionStatePath}:${effectiveHome}/.copilot/session-state:rw`,
@@ -99,16 +113,31 @@ export function buildContainerWorkDirMounts(params: ContainerWorkDirMountsParams
   }
 
   const workDir = path.posix.normalize(configuredWorkDir).replace(/\/+$/, '') || '/';
-  // The empty chroot home volume and the filesystem root always exist.
-  if (workDir === '/' || workDir === effectiveHome) {
+  // These private container directories already exist; never replace /tmp
+  // with the host's directory just to select it as the working directory.
+  if (workDir === '/' || workDir === '/tmp' || workDir === effectiveHome) {
+    return [];
+  }
+  // `/tmp` itself is provided by the private tmpfs. For a requested child
+  // directory, mount only that existing host path over the tmpfs.
+  if (workDir === '/tmp') {
     return [];
   }
 
   // Credential paths are checked first: a hidden path must never be mounted
   // just because a broader tool-directory mount appears to cover it.
-  if (hiddenHostRoots(effectiveHome).some((root) =>
-    isAtOrBelow(workDir, root) || isAtOrBelow(root, workDir)
-  )) {
+  const hiddenRoots = hiddenHostRoots(effectiveHome, getRealUserHome());
+  const isHidden = (candidate: string) => hiddenRoots.some((root) =>
+    isAtOrBelow(candidate, root) || isAtOrBelow(root, candidate));
+  let hidden = isHidden(workDir);
+  if (!hidden) {
+    try {
+      hidden = isHidden(fs.realpathSync(workDir));
+    } catch {
+      // Missing or inaccessible working directories are handled below.
+    }
+  }
+  if (hidden) {
     logger.warn(
       `Container working directory ${workDir} is inside a host path that AWF deliberately hides from ` +
       'the sandbox; it will not be mounted and the agent will start in / instead'
@@ -116,7 +145,9 @@ export function buildContainerWorkDirMounts(params: ContainerWorkDirMountsParams
     return [];
   }
 
-  if (mountedChrootRoots(config, params.workspaceDir, effectiveHome).some((root) => isAtOrBelow(workDir, root))) {
+  const hostBackedRoots = mountedChrootRoots(config, params.workspaceDir, effectiveHome)
+    .filter((root) => root !== '/tmp');
+  if (hostBackedRoots.some((root) => isAtOrBelow(workDir, root))) {
     return [];
   }
 
@@ -150,7 +181,7 @@ function resolveBinaryPath(binaryName: string, commandExecutable: string): strin
     return isExecutableFile(candidate) ? candidate : undefined;
   }
 
-  const pathEntries = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const pathEntries = (getAgentHostPath() || '').split(path.delimiter).filter(Boolean);
   for (const entry of pathEntries) {
     const candidate = path.join(entry, binaryName);
     if (isExecutableFile(candidate)) {
@@ -189,6 +220,13 @@ export function buildCustomVolumeMounts(
   };
 
   debug(`Adding ${volumeMounts.length} custom volume mount(s)`);
+
+  for (const mount of volumeMounts) {
+    const source = mount.split(':', 1)[0];
+    if (source && path.resolve(source) === '/tmp') {
+      throw new Error('Refusing to expose the host /tmp through a custom volume mount');
+    }
+  }
 
   // Custom mount sources always use the runner's filesystem view. Translate
   // sources already under daemon-only prefixes (such as /tmp/gh-aw), but keep

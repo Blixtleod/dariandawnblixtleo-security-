@@ -107,6 +107,42 @@ function lookupModelEndpoints(model, provider) {
   return null;
 }
 
+function isNativeMaintainedEndpointScope(provider, scope) {
+  const channel = provider === 'copilot' ? 'copilot-api' : 'native-api';
+  return scope?.deployment === undefined && (scope?.channel === undefined || scope.channel === channel);
+}
+
+function lookupExactModelEndpoints(model, provider) {
+  if (!_mapping || !model || !provider) return null;
+  const prov = _mapping.providers?.[provider];
+  if (!prov || !prov.modelProtocols || !Object.hasOwn(prov.modelProtocols, model)) return null;
+  const protocols = prov.modelProtocols[model];
+  if (!Array.isArray(protocols)) return null;
+  const supported = protocols
+    .filter(item => item?.support?.state === 'supported')
+    .map(item => item.protocol);
+  const contextWindowTokens = prov.modelContextWindows?.[model];
+  return {
+    family: model,
+    endpoints: supported,
+    protocols,
+    ...(Number.isInteger(contextWindowTokens) ? { contextWindowTokens } : {}),
+    notes: 'Exact provider-qualified protocol evidence.',
+  };
+}
+
+function lookupExactModelProtocolToolCalls(model, provider, protocol) {
+  const exact = lookupExactModelEndpoints(model, provider);
+  if (!exact || !protocol) return 'unknown';
+  const mappingProtocol = protocol === 'chat-completions'
+    ? 'chat_completions'
+    : (protocol === 'generate-content' ? 'generate_content' : protocol);
+  const fact = exact.protocols.find(
+    item => item?.protocol === mappingProtocol && item?.support?.state === 'supported',
+  );
+  return fact?.features?.tool_calls?.state || 'unknown';
+}
+
 function lookupModelProtocol(model, provider, protocol) {
   const records = _mapping?.providers?.[provider]?.modelProtocols;
   const fact = records && Object.hasOwn(records, model)
@@ -133,10 +169,23 @@ function lookupModelRoutingMetadata(model, provider) {
     family: entry.family,
     endpoints: [...entry.endpoints],
     reasoningEfforts: [...routing.reasoningEfforts],
-    contextWindowTokens: routing.contextWindowTokens,
+    ...(routing.contextWindowTokens === undefined ? {} : { contextWindowTokens: routing.contextWindowTokens }),
     ...(routing.reasoningMode === undefined ? {} : { reasoningMode: routing.reasoningMode }),
     ...(routing.defaultEffort === undefined ? {} : { defaultEffort: routing.defaultEffort }),
   };
+}
+
+const AGENT_MAPPING_ENDPOINTS = new Set(['chat_completions', 'responses', 'messages', 'generate_content']);
+
+function hasExactModelEndpointEvidence(model, provider) {
+  const exact = lookupExactModelEndpoints(model, provider);
+  return Array.isArray(exact?.endpoints) &&
+    exact.endpoints.some(endpoint => AGENT_MAPPING_ENDPOINTS.has(endpoint));
+}
+
+function isFamilyPatternOnlyEndpoint(model, provider) {
+  if (!model || !provider) return false;
+  return lookupModelEndpoints(model, provider) !== null && !hasExactModelEndpointEvidence(model, provider);
 }
 
 /**
@@ -177,6 +226,11 @@ function getModelApiMappingReflect() {
 module.exports = {
   getModelApiMapping,
   getModelApiMappingReflect,
+  hasExactModelEndpointEvidence,
+  isNativeMaintainedEndpointScope,
+  isFamilyPatternOnlyEndpoint,
+  lookupExactModelEndpoints,
+  lookupExactModelProtocolToolCalls,
   lookupModelEndpoints,
   lookupModelProtocol,
   lookupModelRoutingMetadata,

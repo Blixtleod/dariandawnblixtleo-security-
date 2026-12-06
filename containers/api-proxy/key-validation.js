@@ -1,19 +1,26 @@
 'use strict';
 
-const { fetchJson, httpProbe, extractModelIds, extractModelMetadata } = require('./model-discovery');
+const { httpProbe } = require('./model-discovery');
 const {
-  replaceRuntimeModels,
-  clearRuntimeModels,
   getRuntimeModels,
   getRuntimeCatalogSnapshot,
 } = require('./runtime-model-catalog');
+const { fetchPaginatedModels } = require('./model-pagination');
+const {
+  cachedModels,
+  providerDiscoveryStates,
+  inFlightProviderDiscoveries,
+  getModelCacheGeneration,
+  getProviderDiscoveryState,
+  setProviderDiscoveryState,
+  publishProviderSnapshot,
+  waitForProviderDiscovery,
+  resetModelCacheState,
+  setModelFetchComplete,
+  isModelFetchComplete,
+} = require('./provider-discovery-state');
 const { logRequest } = require('./logging');
 const { resolveModel } = require('./model-resolver');
-const { getReasoningScope } = require('./model-reasoning');
-
-/** @type {Record<string, string[]|null>} */
-const cachedModels = {};
-let modelFetchComplete = false;
 
 /** @type {Record<string, { status: 'pending'|'valid'|'auth_rejected'|'network_error'|'inconclusive'|'skipped', message: string, code?: string }>} */
 const keyValidationResults = {};
@@ -21,15 +28,6 @@ let keyValidationComplete = false;
 
 let getRegisteredAdapters = () => [];
 let getModelAliases = () => null;
-
-function getModelMetadataScope(provider, url) {
-  try {
-    const target = new URL(url);
-    return getReasoningScope(provider, target.host, target.protocol.slice(0, -1));
-  } catch {
-    return undefined;
-  }
-}
 
 const brokerFailures = Object.freeze({
   ERR_TOKEN_BROKER_CONFIGURATION: ['inconclusive', 'Token broker configuration is invalid. Check the broker configuration.'],
@@ -57,14 +55,6 @@ function configureKeyValidation(options = {}) {
   if (typeof options.getModelAliases === 'function') getModelAliases = options.getModelAliases;
 }
 
-function resetModelCacheState() {
-  for (const key of Object.keys(cachedModels)) {
-    delete cachedModels[key];
-  }
-  clearRuntimeModels();
-  modelFetchComplete = false;
-}
-
 function resetKeyValidationState() {
   for (const key of Object.keys(keyValidationResults)) {
     delete keyValidationResults[key];
@@ -72,50 +62,93 @@ function resetKeyValidationState() {
   keyValidationComplete = false;
 }
 
-function setModelFetchComplete(value) {
-  modelFetchComplete = Boolean(value);
-}
-
 function setKeyValidationComplete(value) {
   keyValidationComplete = Boolean(value);
-}
-
-function isModelFetchComplete() {
-  return modelFetchComplete;
 }
 
 function isKeyValidationComplete() {
   return keyValidationComplete;
 }
 
-async function refreshProviderModelsForResolution(provider) {
-  const adapter = getRegisteredAdapters().find(a => a.name === provider);
-  try {
-    const config = await adapter?.getModelsFetchConfig?.();
-    if (!config) return;
-    const json = await fetchJson(config.url, config.opts, 10_000);
-    const extracted = extractModelIds(json);
-    const metadata = extractModelMetadata(provider, json, {
-      format: config.modelMetadataFormat,
-      apiVersion: config.apiVersion,
-      scope: getModelMetadataScope(provider, config.url),
-    });
-    if (Array.isArray(extracted) && extracted.length > 0) {
-      cachedModels[config.cacheKey] = extracted;
-      replaceRuntimeModels(provider, metadata);
-      logRequest('debug', 'model_cache_refresh', {
+function runProviderDiscovery(adapter, { mode }) {
+  const provider = adapter.name;
+  const existing = inFlightProviderDiscoveries.get(provider);
+  if (existing) return existing;
+
+  const generation = getModelCacheGeneration();
+  const task = (async () => {
+    let config;
+    try {
+      config = await adapter.getModelsFetchConfig?.();
+    } catch (err) {
+      if (generation !== getModelCacheGeneration()) return;
+      if (mode === 'refresh') {
+        logRequest('warn', 'model_cache_refresh_failed', {
+          provider,
+          error: adapter?.renewableAuth ? 'Copilot token broker model refresh unavailable'
+            : String(err && err.message ? err.message : err),
+        });
+      }
+      if (providerDiscoveryStates[provider] !== 'ready') {
+        if (mode === 'startup') cachedModels[provider] = null;
+        setProviderDiscoveryState(provider, 'failed');
+      }
+      return;
+    }
+    if (generation !== getModelCacheGeneration()) return;
+    if (!config) {
+      if (providerDiscoveryStates[provider] === 'pending' ||
+          (mode === 'startup' && providerDiscoveryStates[provider] !== 'ready')) {
+        setProviderDiscoveryState(provider, 'failed');
+      }
+      return;
+    }
+
+    const result = await fetchPaginatedModels(provider, config, adapter);
+    if (generation !== getModelCacheGeneration()) return;
+
+    if (result.ok) {
+      publishProviderSnapshot(provider, config.cacheKey, result.models, result.metadata);
+      if (mode === 'refresh') {
+        logRequest('debug', 'model_cache_refresh', {
+          provider,
+          cache_key: config.cacheKey,
+          models_count: result.models.length,
+          pages_fetched: result.pagesFetched,
+        });
+      }
+      return;
+    }
+
+    const wasReady = providerDiscoveryStates[provider] === 'ready';
+    if (!wasReady) {
+      if (cachedModels[config.cacheKey] === undefined) {
+        cachedModels[config.cacheKey] = null;
+      }
+      setProviderDiscoveryState(provider, 'failed');
+    }
+    if (mode === 'refresh' || wasReady) {
+      logRequest('warn', 'model_cache_refresh_failed', {
         provider,
-        cache_key: config.cacheKey,
-        models_count: extracted.length,
+        reason: result.reason,
+        pages_fetched: result.pagesFetched,
+        ...(result.error ? { error: result.error } : {}),
       });
     }
-  } catch (err) {
-    logRequest('debug', 'model_cache_refresh_failed', {
-      provider,
-      error: adapter?.renewableAuth ? 'Copilot token broker model refresh unavailable'
-        : String(err && err.message ? err.message : err),
-    });
-  }
+  })().finally(() => {
+    if (inFlightProviderDiscoveries.get(provider) === task) {
+      inFlightProviderDiscoveries.delete(provider);
+    }
+  });
+
+  inFlightProviderDiscoveries.set(provider, task);
+  return task;
+}
+
+async function refreshProviderModelsForResolution(provider) {
+  const adapter = getRegisteredAdapters().find(a => a.name === provider);
+  if (!adapter) return;
+  await runProviderDiscovery(adapter, { mode: 'refresh' });
 }
 
 async function probeProvider(provider, url, opts, timeoutMs, adapter) {
@@ -219,49 +252,23 @@ function _summarizeValidationFailures(mode, adapters) {
 }
 
 async function fetchStartupModels(adapters = []) {
-  const TIMEOUT_MS = 10_000;
-  const fetches = [];
-
   for (const adapter of adapters) {
-    let config;
-    try {
-      config = await adapter.getModelsFetchConfig?.();
-    } catch {
-      cachedModels[adapter.name] = null;
-      continue;
+    if (providerDiscoveryStates[adapter.name] !== 'ready') {
+      providerDiscoveryStates[adapter.name] = 'pending';
     }
-    if (!config) continue;
-
-    fetches.push(
-      fetchJson(config.url, config.opts, TIMEOUT_MS).then((json) => {
-        // A null model response carries no status, so it cannot revoke accepted auth.
-        if (adapter.renewableAuth && json !== null && json !== undefined) adapter.recordAuthReadiness?.(true);
-        const extracted = extractModelIds(json);
-        const metadata = extractModelMetadata(adapter.name, json, {
-          format: config.modelMetadataFormat,
-          apiVersion: config.apiVersion,
-          scope: getModelMetadataScope(adapter.name, config.url),
-        });
-        if (Array.isArray(extracted) && extracted.length > 0) {
-          cachedModels[config.cacheKey] = extracted;
-          replaceRuntimeModels(adapter.name, metadata);
-        } else if (cachedModels[config.cacheKey] === undefined) {
-          cachedModels[config.cacheKey] = null;
-        }
-      }).catch(() => {})
-    );
   }
 
+  const fetches = adapters.map(adapter => runProviderDiscovery(adapter, { mode: 'startup' }));
+
   await Promise.allSettled(fetches);
-  modelFetchComplete = true;
+  setModelFetchComplete(true);
 }
 
 /**
  * Resolve a model ID for startup validation across all providers.
  *
  * Uses resolveModel for proper alias resolution — recursive, cycle-protected,
- * case-insensitive. Middle-power fallback is intentionally disabled so only
- * genuine alias→model and direct matches are counted.
+ * case-insensitive — so only genuine alias→model and direct matches are counted.
  *
  * @param {string} requestedModel
  * @param {{ models: Record<string, string[]|{patterns: string[], fallback?: boolean}> }|null} modelAliases
@@ -331,6 +338,8 @@ const testHelpers = { _resolveModelForValidation };
 module.exports = {
   keyValidationResults,
   cachedModels,
+  getProviderDiscoveryState,
+  waitForProviderDiscovery,
   getRuntimeModels,
   getRuntimeCatalogSnapshot,
   configureKeyValidation,

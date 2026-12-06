@@ -2,6 +2,7 @@
 
 const { normalizeApiTarget, getTargetHostname, getTargetScheme } = require('../proxy-utils');
 const { COPILOT_PLACEHOLDER_TOKEN } = require('./copilot-byok');
+const { COPILOT_ENV } = require('../provider-env-constants');
 const { URL } = require('url');
 
 const COPILOT_DUMMY_BYOK_OFFLINE_TOKEN = 'dummy-byok-key-for-offline-mode';
@@ -73,6 +74,55 @@ function resolveApiKey(env) {
  */
 function resolveCopilotAuthToken(env = process.env) {
   return resolveApiKey(env) || stripBearerPrefix(env.COPILOT_GITHUB_TOKEN);
+}
+
+function resolveCopilotCredentials(env, rawTarget) {
+  const githubToken = stripBearerPrefix(env[COPILOT_ENV.GITHUB_TOKEN]);
+  // resolveApiKey filters out the AWF placeholder so it is never used as a real BYOK credential.
+  const apiKey = resolveApiKey(env);
+  const staticAuthToken = resolveCopilotAuthToken(env);
+  const integrationId = (env.COPILOT_INTEGRATION_ID || '').trim()
+    || (env.GITHUB_COPILOT_INTEGRATION_ID || '').trim()
+    || 'agentic-workflows';
+  const integrationIdSource = (env.COPILOT_INTEGRATION_ID || '').trim()
+    ? 'copilot_integration_id'
+    : (env.GITHUB_COPILOT_INTEGRATION_ID || '').trim()
+      ? 'github_copilot_integration_id'
+      : 'default';
+  const databricksSelected = (env.AWF_AUTH_TYPE || '').trim().toLowerCase() === 'github-oidc'
+    && (env.AWF_AUTH_PROVIDER || '').trim().toLowerCase() === 'databricks'
+    && !!(env.COPILOT_API_TARGET || '').trim();
+  const githubTokenAuthPrefix = getGitHubTokenAuthPrefix(githubToken, rawTarget, env);
+  const authPrefix = apiKey ? 'Bearer' : githubTokenAuthPrefix;
+  const inferenceCredentialSource = apiKey ? 'provider_api_key' : githubToken ? 'github_token' : 'none';
+
+  return {
+    githubToken,
+    apiKey,
+    staticAuthToken,
+    integrationId,
+    integrationIdSource,
+    databricksSelected,
+    githubTokenAuthPrefix,
+    authPrefix,
+    inferenceCredentialSource,
+    oidcAuthOptions: {
+      staticAuthToken,
+      skipWhen: !!staticAuthToken && !databricksSelected,
+      // Cloud OIDC tokens are only bound to an explicit COPILOT_API_TARGET
+      // (set from the BYOK provider URL), never a derived GitHub Copilot host.
+      allowCloudOidc: !!normalizeApiTarget(env.COPILOT_API_TARGET),
+      targetHost: rawTarget,
+      adapterName: 'copilot',
+    },
+    reflectionExtra: {
+      credential_kind: apiKey ? 'byok' : githubToken && githubToken.startsWith('github_pat_') ? 'fine_grained_pat' : githubToken ? 'github_token' : 'none',
+      selected_scheme: authPrefix,
+      inference_credential_source: inferenceCredentialSource,
+      inference_selected_scheme: authPrefix,
+      integration_id_source: integrationIdSource,
+    },
+  };
 }
 
 /**
@@ -177,46 +227,6 @@ function isGithubCopilotCatalogTarget(rawTarget) {
     || isGhecCopilotApiTarget(target);
 }
 
-function getCopilotModelFallbackPolicy(modelFallback, env = process.env) {
-  if (!modelFallback.enabled) {
-    return { effective: modelFallback, suppressed: false };
-  }
-
-  const hasByokHints = Boolean(
-    (env.COPILOT_PROVIDER_TYPE || '').trim()
-    || (env.COPILOT_PROVIDER_BASE_URL || '').trim()
-    || (env.COPILOT_PROVIDER_API_KEY || '').trim()
-  );
-
-  // Suppress unconstrained middle-power alias fallback on authoritative
-  // Copilot catalogues. Request-level model recovery separately checks
-  // endpoint/features, policy and budgets against the discovered catalogue.
-  if (!hasByokHints) {
-    return {
-      effective: { ...modelFallback, enabled: false },
-      suppressed: true,
-      suppression_reason: 'copilot_standard_authoritative',
-    };
-  }
-
-  // BYOK pointing at a GitHub Copilot catalog target — still suppress because
-  // the catalog is authoritative.
-  if (isGithubCopilotCatalogTarget(env.COPILOT_API_TARGET)) {
-    return {
-      effective: { ...modelFallback, enabled: false },
-      suppressed: true,
-      suppression_reason: 'copilot_catalog_target_authoritative',
-    };
-  }
-
-  // BYOK pointing at a non-GitHub target (Azure, custom OpenAI, etc.)
-  return {
-    effective: { ...modelFallback, enabled: false },
-    suppressed: true,
-    suppression_reason: 'copilot_byok_non_githubcopilot_target',
-  };
-}
-
 /**
  * Detect whether the current environment is a GHES (GitHub Enterprise Server) instance.
  *
@@ -240,9 +250,8 @@ function isGhesInstance(resolvedTarget, env = process.env) {
 }
 
 /**
- * GitHub-hosted Copilot endpoints that authenticate a GitHub OAuth/PAT token
- * directly and therefore require the `token <value>` Authorization prefix
- * (rather than `Bearer <value>`) for GitHub credentials.
+ * GitHub-hosted Copilot endpoints where AWF uses the `token <value>`
+ * Authorization prefix for OAuth tokens and classic PATs.
  *
  * Enterprise and Business endpoints behave this way; the standard
  * `api.githubcopilot.com` endpoint and GHEC data-residency targets instead
@@ -257,18 +266,17 @@ function isGhecCopilotApiTarget(target) {
   return /^copilot-api\.[^.]+\.ghe\.com$/.test(target);
 }
 
-function isFineGrainedPat(token) {
-  return typeof token === 'string' && token.startsWith('github_pat_');
-}
-
 function getGitHubTokenAuthPrefix(token, resolvedTarget, env = process.env) {
-  if (isFineGrainedPat(token)) return 'Bearer';
+  // Business and Enterprise reject the legacy scheme for these token types.
+  if (typeof token === 'string' && (token.startsWith('github_pat_') || token.startsWith('ghs_'))) {
+    return 'Bearer';
+  }
   return copilotTargetRequiresGitHubTokenPrefix(resolvedTarget, env) ? 'token' : 'Bearer';
 }
 
 /**
- * Decide whether a GitHub OAuth/PAT token sent to the Copilot API must use the
- * `token <value>` Authorization prefix instead of `Bearer <value>`.
+ * Decide whether to use the legacy `token <value>` Authorization prefix based
+ * on the Copilot target and platform, after any credential-specific override.
  *
  * This is true when either:
  *   1. The resolved target is a known GitHub-hosted Copilot endpoint that
@@ -281,16 +289,13 @@ function getGitHubTokenAuthPrefix(token, resolvedTarget, env = process.env) {
  * An explicit non-GHES AWF_PLATFORM_TYPE overrides the GHES heuristics (case 2)
  * but never overrides known catalog endpoints (case 1).
  *
- * BYOK API keys always use `Bearer`; this predicate only governs the GitHub
- * token case (callers gate on the absence of a real BYOK key).
- *
  * @param {string} resolvedTarget - The resolved Copilot API target hostname
  * @param {Record<string, string|undefined>} env - Environment variables
  * @returns {boolean}
  */
 function copilotTargetRequiresGitHubTokenPrefix(resolvedTarget, env = process.env) {
   // Known GitHub-hosted Copilot endpoints always require the 'token' prefix for
-  // GitHub OAuth/PAT credentials, regardless of platform type. This check must
+  // GitHub OAuth tokens and classic PATs, regardless of platform type. This check must
   // come before the AWF_PLATFORM_TYPE guard so that an explicit platform type
   // does not suppress the required 'token' prefix.
   const target = getCopilotTargetIdentity(resolvedTarget);
@@ -310,6 +315,7 @@ module.exports = {
   stripBearerPrefix,
   resolveApiKey,
   resolveCopilotAuthToken,
+  resolveCopilotCredentials,
   deriveCopilotApiTarget,
   deriveGitHubApiTarget,
   deriveGitHubApiBasePath,
@@ -318,7 +324,6 @@ module.exports = {
   classifyGithubServerHost,
   getGitHubTokenAuthPrefix,
   copilotTargetRequiresGitHubTokenPrefix,
-  getCopilotModelFallbackPolicy,
   // Exported for unit-test access only; not part of the public API.
   _testing: {
     stripBearerPrefix,
@@ -332,6 +337,5 @@ module.exports = {
     classifyGithubServerHost,
     getGitHubTokenAuthPrefix,
     copilotTargetRequiresGitHubTokenPrefix,
-    getCopilotModelFallbackPolicy,
   },
 };

@@ -16,6 +16,36 @@ Runner topology is independent of GitHub deployment: use [Enterprise configurati
 
 See the [version-specific prerequisites](compatibility.md#version-specific-prerequisites-and-optional-runtimes) before reusing older examples. Validate the actual pod, chart, daemon, and upstream component versions rather than treating hosted DinD checks as certification of your cluster.
 
+### Runner egress for Copilot workflows
+
+Self-hosted and ARC/DinD environments need outbound HTTPS access for setup
+and execution. Runner setup steps run **before the agent starts**, separately
+from the agent's AWF allowlist:
+
+| Destination | Purpose |
+|-------------|---------|
+| `github.com` | Copilot CLI release downloads |
+| `api.github.com` | Release-age metadata for Copilot CLI installs (default 3-day cooldown) |
+| `api.githubcopilot.com` | Copilot API access (use the [enterprise endpoints](enterprise-configuration.md) where applicable) |
+| `ghcr.io` | Container image pulls |
+| Hosts selected by `network.allowed` | Workflow-specific agent traffic |
+| `raw.githubusercontent.com` (optional for the Copilot CLI installer) | Compatibility metadata; a bundled fallback is available |
+
+The Copilot CLI installer checks release age on both cached and fresh installs.
+Compiler-default releases that have already cleared cooldown review can skip
+the metadata request; caching alone does not bypass the check.
+When the check needs metadata, blocking `api.github.com` causes
+`Cannot verify Copilot release age: GitHub release metadata is unavailable`
+before agent execution; changing `network.allowed` alone does not grant the
+runner access through an external firewall or Kubernetes network policy.
+See [engine cooldown](https://github.github.com/gh-aw/reference/engines/#engine-release-age-cooldown):
+`engine.cooldown: 0` skips this metadata call but requires `strict: false`,
+disabling the release-age protection.
+
+**GHES caveat:** the installer hardcodes `api.github.com` for release metadata
+and does not honor `GH_HOST` for that request. Do not assume a GHES API endpoint
+replaces it; end-to-end GHES behavior remains unverified.
+
 ## Runner topology selector
 
 The simplest way to configure AWF for ARC/DinD is through the `runner.topology` config key:
@@ -41,8 +71,10 @@ Other ARC/DinD settings (for example `network.isolation` and `dind.preStageDirs`
 threat-detect installation, not AWF runtime privileges. ARC/DinD uses rootless
 installation even when sudo is available; `privileged` is rejected for this
 topology. Rootless installers put binaries in the job-scoped
-`$RUNNER_TEMP/gh-aw/bin` directory, which AWF mounts read-only, rather than
-`~/.local/bin`.
+`$RUNNER_TEMP/gh-aw/bin` directory rather than `~/.local/bin`. The invoking
+workflow must expose that directory to the sandbox with an explicit read-only
+`--mount` of `$RUNNER_TEMP/gh-aw`; AWF's Compose volume builder does not add it
+automatically.
 
 On other topologies, omitting `runner.installation` selects privileged
 installation when running as root or when passwordless `sudo -n true` succeeds;
@@ -109,6 +141,27 @@ Language SDKs (Go, Node, Java, .NET) are NOT baked into the sysroot image. They 
 # Early in workflow, before setup-* actions:
 - run: echo "RUNNER_TOOL_CACHE=/tmp/gh-aw/tool-cache" >> "$GITHUB_ENV"
 ```
+
+## Runner-provided extra CA certificates
+
+An inherited `NODE_EXTRA_CA_CERTS` path is resolved under `/host` before the
+agent chroots. A bundle present only in the runner container (for example,
+`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`) may be invisible there.
+AWF warns and skips an unresolved optional extra CA rather than aborting
+startup; it never falls back to the raw container path. The agent's TLS
+environment variables, including `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE`,
+then point to the filtered private store. A missing mandatory AWF CA or an
+unusable remaining CA store still aborts startup.
+
+If corporate endpoints require that CA, copy the bundle into a daemon-visible
+shared directory, such as `${RUNNER_TEMP}/gh-aw/ca/extra-ca-certs.pem`, and set
+`NODE_EXTRA_CA_CERTS` to that staged path before invoking AWF, and explicitly
+forward it to the agent with `--env "NODE_EXTRA_CA_CERTS=$NODE_EXTRA_CA_CERTS"`.
+Ensure the directory is mounted read-only into the agent chroot (for example, an explicit
+`--mount` of `${RUNNER_TEMP}/gh-aw`); staging alone does not expose the file.
+Apply this setup to both the agent and threat-detection jobs when applicable.
+Visible extra CAs still pass through AWF's trust filter.
+When SSL bump is enabled, AWF replaces this variable with its own staged CA.
 
 ## Staging additional CLI tools (not just the invoking engine binary)
 
@@ -499,6 +552,69 @@ timings alongside the test revision. Label ARC observations versus injected
 errors separately. Do not mark finding 6 resolved without repeated ARC scans,
 or finding 7 resolved without controlled fallback/threshold and subsequent-scan
 evidence; the two findings can be closed independently.
+
+### Rootless threat detector deleted during staging
+
+On older gh-aw pins using the external `threat-detect` binary, a successful
+`--rootless` install can be followed by `cp: cannot stat .../gh-aw/bin/threat-detect:
+No such file or directory` in `stage_threat_detection_arc_dind.sh stage`.
+The installer and staging destination both use
+`${RUNNER_TEMP}/gh-aw/bin/threat-detect`; the staging helper unlinks that file
+before copying it onto itself. This is a runner-side setup failure, before
+AWF launches detection, not an AWF mount or network failure.
+
+The fix belongs to **github/gh-aw**, which owns
+`actions/setup/sh/stage_threat_detection_arc_dind.sh`, the installer, and the
+detection conclusion policy. See [gh-aw#79301](https://github.com/github/gh-aw/issues/79301)
+([AWF tracking](https://github.com/github/gh-aw-firewall/issues/12442)).
+Reports cover gh-aw v1.2.2 and v1.3.1 with rootless threat-detect v0.5.3;
+the latter used AWF v0.29.14. Changing only AWF cannot repair that setup script.
+
+For a maintained legacy setup action, guard **both** the unlink and copy by
+file identity, retaining the existing verified-source checks and the final
+executable permission:
+
+```bash
+if [ ! "$detector" -ef "${BIN_DIR}/threat-detect" ]; then
+  rm -f "${BIN_DIR}/threat-detect"
+  cp "$detector" "${BIN_DIR}/threat-detect"
+fi
+chmod +x "${BIN_DIR}/threat-detect"
+```
+
+Path-string equality is insufficient: alternate paths and hard links can name
+the same file. For a different source, keep the unlink so a stale destination
+symlink is replaced rather than followed. Upstream regression coverage should
+verify that staging preserves an already-installed rootless binary (including
+on a second invocation), handles hard-link aliases, still copies a separate
+binary, replaces an unrelated destination symlink without modifying its
+target, and still rejects missing, non-executable, or symlink sources.
+
+Upstream [gh-aw#80815](https://github.com/github/gh-aw/pull/80815), commit
+`b4bed512ae3ec45ec0090227d876bc7dc2f0e0cb`, switched compiled detection to
+bundled JavaScript and removed this binary-copy operation. When upgrading,
+use a compatible compiler and setup action containing that change, then
+recompile and deploy the workflow; do not assume an AWF upgrade or an unchanged
+compiled setup pin picks it up. This source change alone is not evidence of
+successful detection on an ARC runner.
+
+To make engine errors fail the detection job and block safe outputs rather
+than leaving a green run with an engine-error banner, opt into gh-aw's existing
+[strict mode](https://github.github.com/gh-aw/reference/threat-detection/#error-handling)
+in workflow frontmatter and recompile:
+
+```yaml
+safe-outputs:
+  threat-detection:
+    enabled: true
+    continue-on-error: false
+```
+
+Strict mode also blocks detected threats; it exposes the staging failure but
+does not fix it. For verification, record the executed compiler/setup pins and
+inspect staging, execution, and the structured detection verdict, not just the
+job color. Treat the independent rootless Copilot copy failure in
+[gh-aw#76973](https://github.com/github/gh-aw/issues/76973) separately.
 
 ### Verify skipped threat detection on ARC/DinD
 

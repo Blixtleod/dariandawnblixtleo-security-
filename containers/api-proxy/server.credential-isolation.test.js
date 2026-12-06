@@ -13,6 +13,7 @@ describe('upstream credential isolation (real provider server and CONNECT proxy)
   let respond;
   let respondUpgrade;
   let createProviderServer;
+  let proxyWebSocket;
   let adapters;
   let proxyAgent;
   let logLines;
@@ -60,7 +61,7 @@ describe('upstream credential isolation (real provider server and CONNECT proxy)
     });
     process.env.HTTPS_PROXY = `http://127.0.0.1:${await listen(forwardProxy)}`;
     jest.resetModules();
-    ({ createProviderServer } = require('./server'));
+    ({ createProviderServer, proxyWebSocket } = require('./server'));
     adapters = {
       openai: require('./providers/openai').createOpenAIAdapter,
       anthropic: require('./providers/anthropic').createAnthropicAdapter,
@@ -161,7 +162,12 @@ describe('upstream credential isolation (real provider server and CONNECT proxy)
       });
       res.end(body);
     };
-    const response = await request(adapters[provider]({ ...env, [key]: secret, [apiTarget]: target() }), path);
+    const response = await request(adapters[provider]({
+      ...env,
+      ...(provider === 'openai' && key === 'COPILOT_PROVIDER_API_KEY' ? { COPILOT_PROVIDER_BASE_URL: target() } : {}),
+      [key]: secret,
+      [apiTarget]: target(),
+    }), path, provider === 'copilot' ? { body: { model: 'gpt-4o', messages: [] } } : {});
     expect(seen).toHaveLength(1);
     expect(seen[0][header]).toBe(`${prefix}${secret}`);
     expect(response.status).toBe(400);
@@ -483,7 +489,13 @@ describe('upstream credential isolation (real provider server and CONNECT proxy)
   }
 
   async function upgrade(adapter) {
-    const port = await listen(createProviderServer(adapter));
+    // Provider routes reject opaque upgrades; test credential scrubbing at the transport layer.
+    const server = http.createServer();
+    server.on('upgrade', (req, socket, head) => proxyWebSocket(
+      req, socket, head, adapter.getTargetHost(req), adapter.getAuthHeaders(req),
+      adapter.name, adapter.getBasePath(req), { targetScheme: adapter.getTargetScheme(req) },
+    ));
+    const port = await listen(server);
     return new Promise((resolve, reject) => {
       const socket = net.connect(port, '127.0.0.1', () => socket.write(
         'GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +

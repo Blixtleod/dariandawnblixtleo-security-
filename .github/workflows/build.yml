@@ -17,23 +17,18 @@ env:
 
 jobs:
   build:
-    name: Build and Lint (Node ${{ matrix.node-version }})
+    name: Build and Lint (Node 22)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: ['20', '22']
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
-      - name: Setup Node.js ${{ matrix.node-version }}
+      - name: Setup Node.js 22
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
@@ -49,7 +44,6 @@ jobs:
         run: npm run models:check
 
       - name: Test privileged audit publication
-        if: matrix.node-version == '20'
         run: sudo "$(command -v node)" node_modules/jest/bin/jest.js --runInBand src/resolved-config-artifact-linux.test.ts
 
       - name: Verify build output
@@ -76,8 +70,20 @@ jobs:
           npm test
 
       - name: Check reflect smoke fixture and grader without providers
-        if: matrix.node-version == '22'
         run: npm run test:reflect-smoke
+
+      - name: Check Codex OIDC startup against real API proxy reflection
+        run: |
+          set -euo pipefail
+          test_dir="$(mktemp -d "$RUNNER_TEMP/codex-oidc-XXXXXX")"
+          trap 'rm -rf "$test_dir"' EXIT
+          curl -fsSL https://codeload.github.com/github/gh-aw-actions/tar.gz/53d0749e19424a918acd82b4d140264ce48f2f14 -o "$test_dir/actions.tar.gz"
+          echo "4eca40d6cc9c6ea7e1651cc8f0bc06dae27a7a55f5790f366e4e7c20904b546d  $test_dir/actions.tar.gz" | sha256sum --check
+          tar -xzf "$test_dir/actions.tar.gz" -C "$test_dir" --strip-components=1 --wildcards '*/setup/js/*'
+          npm install --prefix "$test_dir/codex" --no-save --no-package-lock --no-audit --no-fund @openai/codex@0.159.3
+          AWF_TEST_GH_AW_ACTIONS_DIR="$test_dir/setup/js" \
+          AWF_TEST_CODEX_BINARY="$test_dir/codex/node_modules/.bin/codex" \
+            node --test scripts/ci/codex-oidc-reflect.test.cjs
 
       - name: Run CLI proxy unit tests
         env:
@@ -96,8 +102,8 @@ jobs:
           npm test
 
       - name: Run shell unit tests
-        if: matrix.node-version == '20'
         run: |
           bash tests/setup-iptables-port-spec.test.sh
           bash tests/cli-proxy-probe-classify.test.sh
           bash tests/usr-local-bin-shim.test.sh
+          bash tests/entrypoint-phase-functions.test.sh

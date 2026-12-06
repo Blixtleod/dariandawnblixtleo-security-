@@ -1,7 +1,9 @@
 #!/bin/bash
 set -e
 
-ENTRYPOINT="$(dirname "$0")/../containers/agent/entrypoint.sh"
+AGENT_DIR="$(cd -- "$(dirname -- "$0")/../containers/agent" && pwd)"
+ENTRYPOINT="${AGENT_DIR}/entrypoint.sh"
+ENTRYPOINT_SOURCES=("${ENTRYPOINT}" "${AGENT_DIR}"/lib/*.sh)
 
 if [ ! -f "${ENTRYPOINT}" ]; then
   echo "❌ Cannot find entrypoint.sh at ${ENTRYPOINT}"
@@ -16,14 +18,16 @@ fail() { echo "❌ FAIL: $1"; FAIL=$((FAIL + 1)); }
 
 write_entrypoint_fixture() {
   local fixture_entrypoint="$1"
-  awk '
-    $0 == "if [[ \"${BASH_SOURCE[0]}\" == \"$0\" ]]; then" { skip=1; next }
-    skip && $0 == "fi" { skip=0; next }
-    !skip { print }
-  ' "${ENTRYPOINT}" | sed 's#/host#${AWF_TEST_HOST_ROOT}#g; s#/opt/awf/trust#${AWF_TEST_TRUST_POLICY}#g' > "${fixture_entrypoint}"
+  # Concatenate definitions only: translated fixtures need neither imports nor main.
+  {
+    printf 'set -e\n'
+    cat "${AGENT_DIR}"/lib/*.sh
+  } | sed 's#/host#${AWF_TEST_HOST_ROOT}#g; s#/opt/awf/trust#${AWF_TEST_TRUST_POLICY}#g' > "${fixture_entrypoint}"
 }
 
 required_functions=(
+  configure_output_routing
+  run_command_with_stdout
   print_banner
   setup_user_identity
   configure_dns
@@ -35,6 +39,8 @@ required_functions=(
   warn_codex_auto_model
   log_environment_details
   determine_capabilities_to_drop
+  unset_sensitive_tokens
+  run_agent_with_token_protection
   log_execution_context
   mount_host_procfs
   mount_host_cgroupfs
@@ -52,6 +58,8 @@ required_functions=(
   check_chroot_prereqs
   setup_chroot_etc
   build_path_script
+  check_runtime_ipc_paths
+  check_host_runtime_ipc
   run_chroot_command
   run_non_chroot_command
   relax_gh_aw_shared_permissions
@@ -60,18 +68,20 @@ required_functions=(
 )
 
 for fn in "${required_functions[@]}"; do
-  if grep -Eq "^${fn}\(\) \{" "${ENTRYPOINT}"; then
+  if bash -c 'source "$1"; declare -F "$2" >/dev/null' _ "${ENTRYPOINT}" "${fn}"; then
     pass "${fn}() is defined"
   else
     fail "${fn}() is not defined"
   fi
 done
 
-if bash -n "${ENTRYPOINT}"; then
-  pass "entrypoint.sh passes bash syntax check"
-else
-  fail "entrypoint.sh failed bash syntax check"
-fi
+for source_file in "${ENTRYPOINT_SOURCES[@]}"; do
+  if bash -n "${source_file}"; then
+    pass "${source_file##*/} passes bash syntax check"
+  else
+    fail "${source_file##*/} failed bash syntax check"
+  fi
+done
 
 MAIN_BLOCK="$(awk '
   /^main\(\) \{/ { in_main=1; next }
@@ -80,6 +90,7 @@ MAIN_BLOCK="$(awk '
 ' "${ENTRYPOINT}")"
 
 required_calls=(
+  'configure_output_routing'
   'print_banner'
   'setup_user_identity'
   'configure_dns'
@@ -121,13 +132,13 @@ CHROOT_BLOCK="$(awk '
   /^[[:space:]]*run_chroot_command\(\)[[:space:]]*\{[[:space:]]*$/ { in_fn=1; next }
   in_fn && /^[[:space:]]*}[[:space:]]*$/ { in_fn=0; exit }
   in_fn { print }
-' "${ENTRYPOINT}")"
+' "${AGENT_DIR}/lib/execution.sh")"
 
 COPY_SYSTEM_CA_BUNDLE_BLOCK="$(awk '
   /^[[:space:]]*copy_system_ca_bundle\(\)[[:space:]]*\{[[:space:]]*$/ { in_fn=1; next }
   in_fn && /^}[[:space:]]*$/ { in_fn=0; exit }
   in_fn { print }
-' "${ENTRYPOINT}")"
+' "${AGENT_DIR}/lib/chroot-staging.sh")"
 
 chroot_helpers=(
   'mount_host_procfs'
@@ -159,8 +170,8 @@ for helper in "${chroot_helpers[@]}"; do
   pass "run_chroot_command() calls ${helper} in order"
 done
 
-if grep -Fq 'umount /host/sys/fs/cgroup' "${ENTRYPOINT}" && \
-   grep -Fq 'Could not remove writable cgroup mount; refusing to start sandbox command' "${ENTRYPOINT}"; then
+if grep -Fq 'umount /host/sys/fs/cgroup' "${ENTRYPOINT_SOURCES[@]}" && \
+   grep -Fq 'Could not remove writable cgroup mount; refusing to start sandbox command' "${ENTRYPOINT_SOURCES[@]}"; then
   pass "mount_host_cgroupfs() removes a mount that cannot be made read-only"
 else
   fail "mount_host_cgroupfs() may leave a writable cgroup mount behind"
@@ -191,16 +202,20 @@ run_copy_system_ca_bundle_fixture() {
   tmp_dir="$(mktemp -d)"
   local host_root="${tmp_dir}/host-root"
   local fixture_entrypoint="${tmp_dir}/entrypoint-fixture.sh"
-  local java_store="${host_root}/etc/ssl/certs/java/cacerts"
-  local java_link="${host_root}/usr/lib/jvm/fixture/lib/security/cacerts"
-  mkdir -p "${host_root}/etc/pki/tls/certs" "${host_root}/etc/ssl/certs/java" \
-    "${host_root}/etc/pki/ca-trust/extracted/pem" "$(dirname "${java_link}")"
+  local vendor java_store java_link
+  mkdir -p "${host_root}/etc/pki/tls/certs" "${host_root}/etc/ssl/certs" \
+    "${host_root}/etc/pki/ca-trust/extracted/pem"
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=private-fixture \
     -keyout "${tmp_dir}/fixture.key" -out "${host_root}/etc/pki/tls/certs/ca-bundle.crt" >/dev/null 2>&1
   cp "${host_root}/etc/pki/tls/certs/ca-bundle.crt" "${tmp_dir}/original.crt"
   ln -s ../../pki/tls/certs/ca-bundle.crt "${host_root}/etc/ssl/certs/ca-certificates.crt"
-  printf 'fixture-java-keystore' > "${java_store}"
-  ln -s /etc/ssl/certs/java/cacerts "${java_link}"
+  for vendor in "$@"; do
+    java_store="${host_root}/etc/ssl/certs/${vendor}/cacerts"
+    java_link="${host_root}/usr/lib/jvm/${vendor}/lib/security/cacerts"
+    mkdir -p "$(dirname "${java_store}")" "$(dirname "${java_link}")"
+    printf 'fixture-%s-keystore' "${vendor}" > "${java_store}"
+    ln -s "/etc/ssl/certs/${vendor}/cacerts" "${java_link}"
+  done
   cp "${host_root}/etc/pki/tls/certs/ca-bundle.crt" \
     "${host_root}/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
   printf 'email-only-anchor\n' > "${host_root}/etc/pki/ca-trust/extracted/pem/email-ca-bundle.pem"
@@ -227,8 +242,13 @@ run_copy_system_ca_bundle_fixture() {
     [ "${SSL_CERT_FILE}" = "/run/awf-lib/trust/ca-certificates.crt" ] || exit 1
     [ -r "${AWF_TEST_HOST_ROOT}${SSL_CERT_FILE}" ] || exit 1
     [ "${NODE_EXTRA_CA_CERTS}" = "${SSL_CERT_FILE}" ] || exit 1
-    [ "$(readlink "${java_link}")" = "/etc/ssl/certs/java/cacerts" ] || exit 1
-    cmp "${java_store}" "${host_root}/run/awf-lib/trust/certs/java/cacerts" || exit 1
+    for vendor in "$@"; do
+      java_store="${host_root}/etc/ssl/certs/${vendor}/cacerts"
+      java_link="${host_root}/usr/lib/jvm/${vendor}/lib/security/cacerts"
+      [ "$(readlink "${java_link}")" = "/etc/ssl/certs/${vendor}/cacerts" ] || exit 1
+      cmp "${java_store}" "${host_root}/run/awf-lib/trust/certs/${vendor}/cacerts" || exit 1
+      [ "$(cat "${java_store}")" = "fixture-${vendor}-keystore" ] || exit 1
+    done
     ! grep -q 'email-only-anchor\|code-signing-only-anchor' \
       "${host_root}/run/awf-lib/trust/ca-certificates.crt" || exit 1
 
@@ -251,7 +271,104 @@ else
   fail "copy_system_ca_bundle() does not safely stage RHEL bundle fixtures"
 fi
 
-if grep -Eq '\[ -n "\$\{SYSTEM_CA_CHROOT\}" \]' "${ENTRYPOINT}"; then
+for vendors in java adoptium "java adoptium"; do
+  read -r -a java_vendors <<< "${vendors}"
+  if run_copy_system_ca_bundle_fixture "${java_vendors[@]}"; then
+    pass "copy_system_ca_bundle() preserves Java stores (${vendors}) without changing host inputs"
+  else
+    fail "copy_system_ca_bundle() does not preserve Java stores (${vendors})"
+  fi
+done
+
+run_extra_ca_fixture() {
+  local mode="$1" tmp_dir result=0 status=0 extra extra_file="" workdir="/" awf_ca="" ssl_bump="false"
+  tmp_dir="$(mktemp -d)"
+  local host_root="${tmp_dir}/host-root"
+  local trust_policy
+  trust_policy="$(cd "$(dirname "${ENTRYPOINT}")/../trust" && pwd)"
+  mkdir -p "${host_root}/etc/ssl/certs"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=system-fixture \
+    -keyout "${tmp_dir}/system.key" -out "${tmp_dir}/system.pem" >/dev/null 2>&1
+  cp "${tmp_dir}/system.pem" "${host_root}/etc/ssl/certs/ca-certificates.crt"
+  extra="${tmp_dir}/runner-only.pem"
+  case "${mode}" in
+    raw-only) printf '%s\n' '-----BEGIN CERTIFICATE-----' > "${extra}" ;;
+    visible|awf-visible)
+      extra="/extra.pem"
+      extra_file="${host_root}${extra}"
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=extra-fixture \
+        -keyout "${tmp_dir}/extra.key" -out "${extra_file}" >/dev/null 2>&1
+      if [ "${mode}" = awf-visible ]; then
+        awf_ca="${extra}"
+        ssl_bump="true"
+      fi
+      ;;
+    relative|relative-parent|relative-fallback)
+      workdir="/workspace/project with spaces"
+      mkdir -p "${host_root}${workdir}"
+      case "${mode}" in
+        relative) extra="./extra.pem"; extra_file="${host_root}${workdir}/extra.pem" ;;
+        relative-parent) extra="../extra.pem"; extra_file="${host_root}/workspace/extra.pem" ;;
+        relative-fallback) extra="./extra.pem"; extra_file="${host_root}/extra.pem"; workdir="/missing" ;;
+      esac
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=extra-fixture \
+        -keyout "${tmp_dir}/extra.key" -out "${extra_file}" >/dev/null 2>&1
+      ;;
+    relative-escape)
+      extra="../runner-only.pem"
+      printf '%s\n' '-----BEGIN CERTIFICATE-----' > "${tmp_dir}/runner-only.pem"
+      ;;
+    awf-missing) awf_ca="/missing-awf-ca.pem" ;;
+    awf-unstaged) ssl_bump="true" ;;
+    no-store) rm -rf "${host_root}/etc/ssl/certs" ;;
+  esac
+  write_entrypoint_fixture "${tmp_dir}/entrypoint.sh"
+  # A fresh shell preserves the production fail-fast behavior even inside an if.
+  AWF_TEST_HOST_ROOT="${host_root}" AWF_TEST_TRUST_POLICY="${trust_policy}" \
+    NODE_EXTRA_CA_CERTS="${extra}" SSL_CERT_FILE="${extra}" AWF_CA_CHROOT="${awf_ca}" CHROOT_WORKDIR="${workdir}" \
+    AWF_SSL_BUMP_ENABLED="${ssl_bump}" \
+    bash -ec '
+      . "$1"
+      mount() { :; }
+      copy_system_ca_bundle
+      [ "$NODE_EXTRA_CA_CERTS" = "/run/awf-lib/trust/ca-certificates.crt" ]
+      [ "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS" ]
+    ' sh "${tmp_dir}/entrypoint.sh" > "${tmp_dir}/stdout" 2> "${tmp_dir}/stderr" || status=$?
+  case "${mode}" in
+    awf-missing)
+      [ "${status}" -eq 1 ] && grep -Fq "missing CA input: ${host_root}${awf_ca}" "${tmp_dir}/stderr" || result=1 ;;
+    awf-unstaged)
+      [ "${status}" -eq 1 ] && grep -Fq 'refusing to start ssl-bump without AWF trust' "${tmp_dir}/stderr" || result=1 ;;
+    no-store)
+      [ "${status}" -eq 1 ] && grep -Fq 'No CA store available' "${tmp_dir}/stderr" || result=1 ;;
+    *)
+      [ "${status}" -eq 0 ] || result=1
+      openssl verify -CAfile "${host_root}/run/awf-lib/trust/ca-certificates.crt" \
+        "${tmp_dir}/system.pem" >/dev/null 2>&1 || result=1
+      if [ -n "${extra_file}" ]; then
+        openssl verify -CAfile "${host_root}/run/awf-lib/trust/ca-certificates.crt" \
+          "${extra_file}" >/dev/null 2>&1 || result=1
+        ! grep -Fq '[entrypoint][WARN]' "${tmp_dir}/stderr" || result=1
+      else
+        grep -Fq "[entrypoint][WARN] NODE_EXTRA_CA_CERTS=${extra}" "${tmp_dir}/stderr" || result=1
+      fi
+      ;;
+  esac
+  [ "${result}" -eq 0 ] || cat "${tmp_dir}/stderr" >&2
+  chmod -R u+w "${tmp_dir}"
+  rm -rf "${tmp_dir}"
+  return "${result}"
+}
+
+for mode in missing raw-only visible relative relative-parent relative-fallback relative-escape awf-visible awf-missing awf-unstaged no-store; do
+  if run_extra_ca_fixture "${mode}"; then
+    pass "copy_system_ca_bundle() resolves optional and mandatory extra CA inputs (${mode})"
+  else
+    fail "copy_system_ca_bundle() mishandles extra CA inputs (${mode})"
+  fi
+done
+
+if grep -Eq '\[ -n "\$\{SYSTEM_CA_CHROOT\}" \]' "${ENTRYPOINT_SOURCES[@]}"; then
   pass "run_chroot_command() cleans up copied system CA bundles"
 else
   fail "run_chroot_command() does not clean up copied system CA bundles"
@@ -355,18 +472,141 @@ else
   fail "copy_browser_libs() does not stage Chromium/Playwright runtime libraries correctly"
 fi
 
-if grep -Eq '\[ -n "\$\{BROWSER_LD_LIBRARY_PATH\}" \]' "${ENTRYPOINT}"; then
+if grep -Eq '\[ -n "\$\{BROWSER_LD_LIBRARY_PATH\}" \]' "${ENTRYPOINT_SOURCES[@]}"; then
   pass "run_chroot_command() cleans up staged browser runtime libraries"
 else
   fail "run_chroot_command() does not clean up staged browser runtime libraries"
 fi
 
-if grep -Fq 'LD_LIBRARY_PATH_CMD' "${ENTRYPOINT}" && \
-   grep -Fq 'export LD_LIBRARY_PATH=${BROWSER_LD_LIBRARY_PATH}' "${ENTRYPOINT}"; then
+if grep -Fq 'LD_LIBRARY_PATH_CMD' "${ENTRYPOINT_SOURCES[@]}" && \
+   grep -Fq 'export LD_LIBRARY_PATH=${BROWSER_LD_LIBRARY_PATH}' "${ENTRYPOINT_SOURCES[@]}"; then
   pass "run_chroot_command() exports LD_LIBRARY_PATH from BROWSER_LD_LIBRARY_PATH before exec"
 else
   fail "run_chroot_command() does not export LD_LIBRARY_PATH from BROWSER_LD_LIBRARY_PATH"
 fi
+
+run_claude_config_fixture() {
+  local mode="$1" chroot_enabled="$2" tmp_dir result=0
+  tmp_dir="$(mktemp -d)"
+  local home="${tmp_dir}/agent home" host_root="${tmp_dir}/host-root"
+  if [ "${chroot_enabled}" = "true" ]; then
+    home="/home/agent home"
+  fi
+  local fake_home="${home}"
+  if [ "${chroot_enabled}" = "true" ]; then
+    fake_home="${host_root}${home}"
+  fi
+  mkdir -p "${fake_home}"
+  if [ "${mode}" != "fresh" ]; then
+    mkdir "${fake_home}/.claude"
+    chmod 777 "${fake_home}/.claude"
+    case "${mode}" in
+      match) printf '%s\n' '{"apiKeyHelper":"helper","other":true}' ;;
+      stale|fallback) printf '%s\n' '{"apiKeyHelper":"old","other":true}' ;;
+      missing) printf '%s\n' '{"other":true}' ;;
+    esac > "${fake_home}/.claude.json"
+    cp "${fake_home}/.claude.json" "${fake_home}/.claude/settings.json"
+    chmod 666 "${fake_home}/.claude.json" "${fake_home}/.claude/settings.json"
+  fi
+  write_entrypoint_fixture "${tmp_dir}/entrypoint.sh"
+  : > "${tmp_dir}/chown-calls"
+  HOME="${home}" AWF_CHROOT_ENABLED="${chroot_enabled}" AWF_TEST_HOST_ROOT="${host_root}" \
+    AWF_USER_UID=1111 AWF_USER_GID=2222 AWF_CHROOT_IDENTITY_UID=3333 AWF_CHROOT_IDENTITY_GID=4444 \
+    AWF_TEST_CHOWN_CALLS="${tmp_dir}/chown-calls" CLAUDE_CODE_API_KEY_HELPER=helper \
+    bash -ec '
+      . "$1"
+      id() { case "$1" in -u) echo 5555 ;; -g) echo 6666 ;; esac; }
+      chown() { printf "%s\n" "$*" >> "${AWF_TEST_CHOWN_CALLS}"; }
+      if [ "$3" = fallback ]; then node() { return 1; }; fi
+      umask 000
+      configure_claude_api_key > /dev/null
+      expected_owner=5555:6666
+      [ "$4" != true ] || expected_owner=3333:4444
+      [ "$(stat -c %a "$2/.claude")" = 700 ]
+      grep -Fxq "$expected_owner $2/.claude" "${AWF_TEST_CHOWN_CALLS}"
+      for file in "$2/.claude.json" "$2/.claude/settings.json"; do
+        [ "$(stat -c %a "$file")" = 600 ]
+        grep -Fxq "$expected_owner $file" "${AWF_TEST_CHOWN_CALLS}"
+        grep -q "\"apiKeyHelper\":\"helper\"" "$file"
+        if [ "$3" != fresh ] && [ "$3" != fallback ]; then
+          grep -q "\"other\":true" "$file"
+        fi
+      done
+    ' _ "${tmp_dir}/entrypoint.sh" "${fake_home}" "${mode}" "${chroot_enabled}" || result=$?
+  rm -rf "${tmp_dir}"
+  return "${result}"
+}
+
+for chroot_enabled in false true; do
+  for claude_mode in fresh match stale missing fallback; do
+    if run_claude_config_fixture "${claude_mode}" "${chroot_enabled}"; then
+      pass "configure_claude_api_key() secures ${claude_mode} config (chroot=${chroot_enabled})"
+    else
+      fail "configure_claude_api_key() failed to secure ${claude_mode} config (chroot=${chroot_enabled})"
+    fi
+  done
+done
+
+run_configure_jvm_proxy_gradle_fixture() {
+  local mode="$1" chroot_enabled="$2" tmp_dir result=0
+  tmp_dir="$(mktemp -d)"
+  local home="${tmp_dir}/agent home" host_root="${tmp_dir}/host-root"
+  if [ "${chroot_enabled}" = "true" ]; then
+    home="/home/agent home"
+  fi
+  local fake_home="${home}"
+  if [ "${chroot_enabled}" = "true" ]; then
+    fake_home="${host_root}${home}"
+  fi
+  mkdir -p "${fake_home}"
+  if [ "${mode}" != "fresh" ]; then
+    mkdir "${fake_home}/.gradle"
+    chmod 750 "${fake_home}/.gradle"
+  fi
+  if [ "${mode}" = "existing-config" ]; then
+    printf 'org.gradle.jvmargs=-Xmx2g\n' > "${fake_home}/.gradle/gradle.properties"
+    chmod 640 "${fake_home}/.gradle/gradle.properties"
+  fi
+  write_entrypoint_fixture "${tmp_dir}/entrypoint.sh"
+  : > "${tmp_dir}/chown-calls"
+  HOME="${home}" AWF_CHROOT_ENABLED="${chroot_enabled}" \
+    AWF_TEST_HOST_ROOT="${host_root}" AWF_TEST_CHOWN_CALLS="${tmp_dir}/chown-calls" \
+    HTTP_PROXY="http://172.30.0.10:3128" SQUID_PROXY_HOST="172.30.0.10" SQUID_PROXY_PORT="3128" \
+    bash -ec '
+      . "$1"
+      chown() { printf "%s\n" "$*" >> "${AWF_TEST_CHOWN_CALLS}"; }
+      configure_jvm_proxy > /dev/null
+      gradle_dir="$2/.gradle"
+      if [ "$3" = "fresh" ]; then
+        grep -Fxq "awfuser:awfuser ${gradle_dir}" "${AWF_TEST_CHOWN_CALLS}"
+      else
+        ! grep -Fxq "awfuser:awfuser ${gradle_dir}" "${AWF_TEST_CHOWN_CALLS}" || exit 1
+        [ "$(LC_ALL=C ls -ld "${gradle_dir}" | cut -c1-10)" = "drwxr-x---" ]
+      fi
+      if [ "$3" = "existing-config" ]; then
+        [ "$(cat "${gradle_dir}/gradle.properties")" = "org.gradle.jvmargs=-Xmx2g" ]
+        [ "$(LC_ALL=C ls -l "${gradle_dir}/gradle.properties" | cut -c1-10)" = "-rw-r-----" ]
+        ! grep -Fq "${gradle_dir}/gradle.properties" "${AWF_TEST_CHOWN_CALLS}" || exit 1
+      else
+        grep -Fxq "awfuser:awfuser ${gradle_dir}/gradle.properties" "${AWF_TEST_CHOWN_CALLS}"
+        [ "$(wc -l < "${gradle_dir}/gradle.properties")" -eq 4 ]
+        grep -Fxq "systemProp.http.proxyHost=172.30.0.10" "${gradle_dir}/gradle.properties"
+        grep -Fxq "systemProp.https.proxyPort=3128" "${gradle_dir}/gradle.properties"
+      fi
+    ' _ "${tmp_dir}/entrypoint.sh" "${fake_home}" "${mode}" || result=$?
+  rm -rf "${tmp_dir}"
+  return "${result}"
+}
+
+for chroot_enabled in false true; do
+  for gradle_mode in fresh existing-dir existing-config; do
+    if run_configure_jvm_proxy_gradle_fixture "${gradle_mode}" "${chroot_enabled}"; then
+      pass "configure_jvm_proxy() owns only new Gradle paths (${gradle_mode}, chroot=${chroot_enabled})"
+    else
+      fail "configure_jvm_proxy() changes the wrong Gradle paths (${gradle_mode}, chroot=${chroot_enabled})"
+    fi
+  done
+done
 
 # configure_jvm_proxy must not abort the entrypoint (set -e) when $HOME is
 # read-only, including when .m2/.gradle already exist but cannot be written.

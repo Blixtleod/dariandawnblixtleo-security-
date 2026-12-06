@@ -585,6 +585,58 @@ describe('upstream-http', () => {
     expect(httpsRequest.mock.calls[1][0].headers.authorization).toBe('signed-{"ok":true}');
   });
 
+  test('retains budget body rewrites and signs the final body on connection-error fallback', () => {
+    const requests = [];
+    const httpsRequest = jest.fn(() => {
+      const request = Object.assign(new EventEmitter(), { write: jest.fn(), end: jest.fn() });
+      requests.push(request);
+      return request;
+    });
+    const injected = { max_tokens: 321, stream_options: { include_usage: true } };
+    const settleMissing = jest.fn();
+    const modelBudget = {
+      beginAttempt: jest.fn(({ body }) => ({
+        allowed: true,
+        body: Buffer.from(JSON.stringify({ ...JSON.parse(body), ...injected })),
+        settleMissing,
+      })),
+    };
+    const requestSigner = jest.fn(({ headers }) => ({ ...headers, authorization: 'signed-final-body' }));
+    const handleRequestError = jest.fn();
+    const originalBody = Buffer.from('{"model":"first","messages":[]}');
+    const send = createSendUpstreamRequest({
+      https: { request: httpsRequest }, proxyAgent: {},
+      handleUpstreamResponse: jest.fn(), sleep: jest.fn(),
+      otel: { endSpanError: jest.fn() }, handleRequestError,
+      metrics: { increment: jest.fn(), observe: jest.fn() },
+      getFallbackModels: () => ['second-model'], modelBudget,
+    });
+
+    send({ 'Content-Length': String(originalBody.length), 'Transfer-Encoding': 'chunked' }, createContext({
+      body: originalBody, requestBytes: originalBody.length, requestSigner,
+      req: { method: 'POST', url: '/v1/chat/completions' },
+    }));
+    requests[0].emit('error', new Error('ECONNRESET'));
+
+    expect(httpsRequest).toHaveBeenCalledTimes(2);
+    expect(modelBudget.beginAttempt).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(modelBudget.beginAttempt.mock.calls[1][0].body)).toEqual({
+      model: 'second-model', messages: [], ...injected,
+    });
+    for (const [index, model] of ['first', 'second-model'].entries()) {
+      const written = requests[index].write.mock.calls[0][0];
+      expect(JSON.parse(written)).toEqual({ model, messages: [], ...injected });
+      expect(requestSigner.mock.calls[index][0]).toMatchObject({
+        body: written, headers: { 'content-length': String(written.length) },
+      });
+      expect(httpsRequest.mock.calls[index][0].headers).toEqual({
+        'content-length': String(written.length), authorization: 'signed-final-body',
+      });
+    }
+    expect(settleMissing).toHaveBeenCalledTimes(1);
+    expect(handleRequestError).not.toHaveBeenCalled();
+  });
+
   test('fails closed without opening an upstream request when signing fails', () => {
     const httpsRequest = jest.fn();
     const handleRequestError = jest.fn();
@@ -652,6 +704,72 @@ describe('upstream-http', () => {
       expect(JSON.parse(proxyReq.write.mock.calls[1][0]).model).toBe('claude-haiku-4.5');
     }
   });
+
+  test.each(['claude-haiku-4.5', 'CLAUDE-HAIKU-4.5'])(
+    'carries full (model, effort) retry tuples and strips effort cleanly when retrying to a no-effort model (%s)',
+    haikuWireModel => {
+      const haikuRecord = {
+        id: haikuWireModel,
+        supportedEndpoints: ['/v1/messages'],
+        capabilities: { supports: { reasoningEffort: false } },
+      };
+      replaceRuntimeModels('copilot', [
+        { id: 'claude-sonnet-4.6', supportedEndpoints: ['/v1/messages'], supportedReasoningEfforts: ['low', 'medium', 'high'] },
+        haikuRecord,
+      ]);
+      const proxyReq = { on: jest.fn(), write: jest.fn(), end: jest.fn() };
+      const responseCallbacks = [];
+      const httpsRequest = jest.fn((_options, callback) => {
+        responseCallbacks.push(callback);
+        return proxyReq;
+      });
+      const handleUpstreamResponse = jest.fn();
+      const sendUpstreamRequest = createSendUpstreamRequest({
+        https: { request: httpsRequest },
+        proxyAgent: {},
+        handleUpstreamResponse,
+        sleep: jest.fn(),
+        otel: { endSpanError: jest.fn() },
+        handleRequestError: jest.fn(),
+        metrics: { increment: jest.fn(), observe: jest.fn() },
+      });
+      const req = {
+        method: 'POST',
+        url: '/v1/messages',
+        awfScopedAuto: true,
+        awfCatalogue: Object.freeze({ revision: 'request-pinned' }),
+        awfRuntimePricing: Object.freeze({
+          copilot: [
+            { id: 'claude-sonnet-4.6', supportedEndpoints: ['/v1/messages'], supportedReasoningEfforts: ['low', 'medium', 'high'] },
+            haikuRecord,
+          ],
+        }),
+        awfModelCandidates: ['claude-sonnet-4.6', haikuWireModel],
+        awfModelCandidateEntries: [
+          { model: 'claude-sonnet-4.6', wireModel: 'claude-sonnet-4.6', effort: 'medium' },
+          { model: haikuWireModel, wireModel: haikuWireModel, effort: null },
+        ],
+      };
+      sendUpstreamRequest({}, createContext({
+        body: Buffer.from(JSON.stringify({
+          model: 'claude-sonnet-4.6',
+          output_config: { effort: 'medium' },
+          messages: [],
+        })),
+        upstreamPath: '/v1/messages',
+        req,
+      }));
+      responseCallbacks[0]({ statusCode: 400, headers: {} });
+      expect(handleUpstreamResponse.mock.calls[0][2].onModelEndpointBlockedRetry()).toBe(true);
+      expect(httpsRequest).toHaveBeenCalledTimes(2);
+      const retryBody = JSON.parse(proxyReq.write.mock.calls[1][0].toString('utf8'));
+      expect(retryBody).toEqual({
+        model: haikuWireModel,
+        messages: [],
+      });
+      expect(retryBody).not.toHaveProperty('output_config');
+    },
+  );
 
   test('reframes and re-signs endpoint-blocked fallback bodies', () => {
     const proxyReq = { on: jest.fn(), write: jest.fn(), end: jest.fn() };
@@ -877,7 +995,7 @@ describe('upstream-http', () => {
         otel: { endSpanError: jest.fn(), endSpan: jest.fn() },
         handleRequestError: jest.fn(),
         metrics: { gaugeDec: jest.fn(), increment: jest.fn(), observe: jest.fn() },
-        getFallbackModels: () => ['fallback-model'],
+        getFallbackModels: () => (fallbackType === 'ordered fallback' ? ['fallback-model'] : []),
       });
       const req = {
         method: 'POST',

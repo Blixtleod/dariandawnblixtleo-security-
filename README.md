@@ -19,7 +19,7 @@ A network firewall for agentic workflows that restricts outbound HTTP/HTTPS to a
 ## Requirements
 
 - **Docker**: 20.10+ with Docker Compose v2
-- **Node.js**: 20.19.0+ (for building from source)
+- **Node.js**: 22.0.0+ (for building from source)
 - **OS**: Ubuntu 22.04+ or compatible Linux distribution (x86_64 and arm64)
 
 See the [AWF environment/runner applicability summary](docs/compatibility.md#environment-and-runner-applicability) for GitHub deployment (github.com, GHEC, GHES), hosted/self-hosted/ARC runners, version prerequisites, and CI coverage. AWF endpoint routing and ARC/DinD execution do not establish official upstream Agentic Workflows support on GHES.
@@ -32,9 +32,22 @@ sudo awf --allow-domains github.com -- curl https://api.github.com
 
 For CI, prefer the [setup action](docs/github_actions.md) pinned to a reviewed
 commit. For local installation, first obtain and review `install.sh` through an
-independently authenticated channel. The installer requires a trusted `gh` CLI
-with GitHub authentication; because `sudo` normally changes `HOME` and drops
-tokens, pass the token explicitly:
+independently authenticated channel. For repeatable CLI installs, supply an exact
+release version and its independently reviewed `checksums.txt` SHA256:
+
+```bash
+bash ./install.sh vX.Y.Z --checksums-sha256 <reviewed-manifest-sha256> --rootless
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Replace the placeholders with a reviewed version/digest pair, not a digest
+downloaded alongside the executable. This path requires no `gh`, GitHub token,
+or runtime attestation API calls. Omit `--rootless` and run with sudo to install
+into `/usr/local/bin` instead.
+
+Without a manifest pin, the installer requires a trusted `gh` CLI with GitHub
+authentication. Because `sudo` normally changes `HOME` and drops tokens, pass
+the token explicitly:
 
 ```bash
 gh auth status
@@ -42,6 +55,12 @@ export GH_TOKEN="$(gh auth token)"
 sudo --preserve-env=GH_TOKEN bash ./install.sh
 unset GH_TOKEN
 ```
+
+Ordinary CLI installation does not provision privileged enclave support.
+Add `--install-enclave-storage-helper` under sudo when that support is needed;
+this explicitly retains online attestations even with a manifest pin.
+See the [installation trust contract](docs/releasing.md#bootstrap-authentication-and-compatibility)
+for release-pin review and downstream adoption.
 
 Do not pipe an unauthenticated download into `sudo bash`. See
 [release security](docs/releasing.md#initial-trust-is-a-prerequisite-not-something-the-installer-can-create)
@@ -54,7 +73,7 @@ use `awf --reflect`. It prints the `/reflect` JSON response to stdout.
 
 ## Feature highlights
 
-- **Declarative config support**: `--config <path>` with JSON/YAML + published JSON Schema
+- **Declarative config support**: `--config <path>` with JSON/YAML or [JSON via `AWF_CONFIG`](docs/environment.md#host-configuration-awf_config) + published JSON Schema
 - **Domain and URL controls**: allow/deny domain rules, SSL Bump (`--ssl-bump`), and URL patterns (`--allow-urls`, requires `--ssl-bump`)
 - **Data protection controls**: DLP scanning (`--enable-dlp`), DNS-over-HTTPS, and agent runtime limits (`--agent-timeout`)
 - **API proxy capabilities**: OpenAI, Anthropic, Copilot, Gemini, and Google Vertex AI targets with rate limits, token steering, Anthropic auto-cache, and `apiProxy.hostedWeb.{claude,codex}` domain policies

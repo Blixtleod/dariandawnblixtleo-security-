@@ -54,6 +54,29 @@ const fixture = () => ({
 const time = '2026-10-22T23:00:00Z';
 
 describe('versioned publication producer', () => {
+  it('publishes the Copilot Decisions pricing blocker without borrowing native or ordinary tariffs', () => {
+    const snapshot = readSnapshot(buildSnapshotV2(catalogue, 'a'.repeat(40), time));
+    const copilot = snapshot.models.find((model: { identity: { key: string } }) =>
+      model.identity.key === 'copilot/gpt-6-luna-decisions');
+    expect(copilot.protocols).toEqual(catalogue.models.find((model: { identity: { key: string } }) =>
+      model.identity.key === copilot.identity.key).protocols);
+    expect(copilot.protocols[0].features.endpoint_pricing).toMatchObject({
+      state: 'unknown',
+      provenance: {
+        authority: 'maintained',
+        source: 'https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing',
+        revision: 'copilot-decisions-pricing-gap-2026-11-29',
+      },
+    });
+    expect(copilot).not.toHaveProperty('tariffs');
+    const native = snapshot.models.find((model: { identity: { key: string } }) =>
+      model.identity.key === 'openai/gpt-6-luna');
+    expect(native.protocols.find((entry: { protocol: string }) =>
+      entry.protocol === 'decisions').features.endpoint_pricing.state).toBe('conditional');
+    expect(getPricingSnapshot().maintained.some((model: { identity: { key: string } }) =>
+      model.identity.key === copilot.identity.key)).toBe(false);
+  });
+
   it('publishes only maintained pricing/harness/protocol facts, not assembled or staged authority', () => {
     const bytes = buildSnapshotV2(catalogue, 'a'.repeat(40), time);
     const snapshot = readSnapshot(bytes);
@@ -728,6 +751,7 @@ exec '${realGit}' "$@"
       'containers/api-proxy/model-information.retired.generated.json',
       'containers/api-proxy/model-information.naming.generated.json',
       'containers/api-proxy/model-information.eligibility.generated.json',
+      'containers/api-proxy/model-information.coding-tiers.generated.json',
       'containers/api-proxy/ai-credits-pricing-reference.json',
       'containers/api-proxy/ai-credits-pricing.js',
       'containers/api-proxy/model-api-mapping.json',
@@ -821,7 +845,7 @@ describe('trusted publication workflow graph', () => {
     expect(build.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'))?.with?.path)
       .toContain('${{ runner.temp }}/pricing-v1.json');
     expect(build.steps.some(step => step.run ===
-      'npm test --prefix containers/api-proxy -- --runInBand catalogue-loader.test.js catalogue-proxy.test.js guards/ai-credits-guard.test.js runtime-model-catalog.test.js token-budget-log.test.js upstream-token.test.js upstream-http.test.js model-api-mapping.test.js routing-catalogue.test.js wire-api-compat.test.js server.decisions.test.js')).toBe(true);
+      'npm test --prefix containers/api-proxy -- --runInBand catalogue-loader.test.js catalogue-proxy.test.js guards/ai-credits-tariff.test.js guards/ai-credits-notices.test.js guards/ai-credits-promotions.test.js guards/ai-credits-pricing-fallback.test.js runtime-model-catalog.test.js token-budget-log.test.js upstream-token.test.js upstream-http.test.js model-api-mapping.test.js routing-catalogue.test.js wire-api-compat.test.js server.decisions.test.js')).toBe(true);
     expect(writer.steps.filter(step => step.run).map(step => step.run)).toEqual([
       'node scripts/model-information/publish.cjs "$RUNNER_TEMP/model-catalogue/snapshot.json" "$RUNNER_TEMP/model-catalogue/snapshot-v2.json" "$RUNNER_TEMP/model-catalogue/pricing-v1.json"',
     ]);

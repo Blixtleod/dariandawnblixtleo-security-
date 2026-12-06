@@ -1,98 +1,27 @@
 'use strict';
 
-const { createHash } = require('crypto');
-const { buildRoutingCandidates } = require('./routing-candidates');
+const { selectAdaptive, validSummary } = require('./adaptive-select');
+const { routingPairName, shortlistPrimaryOptions } = require('./routing-candidates');
 const { pinRequestEligibility, proxyEligibilityStore } = require('./model-eligibility');
-const { getModelReasoning } = require('./model-reasoning');
-const { extractClassifierOutput, preflightClassifierRequest } = require('./routing-classifier');
+const { classifyRouting } = require('./routing-classify');
 const {
-  assertPlanningRequestSize,
-  toRouteCandidates,
-  validateCapabilities,
-  validateClassifierOutput,
-  validateClassifyResponse,
-  validateConversation,
-  validateRouteResponse,
-} = require('./routing-contract');
+  CLASSIFIER_ATTEMPT_TIMEOUT_MS, CLASSIFIER_MAX_ATTEMPTS, PURPOSE,
+  ROUTER_PHASE_RESERVE_MS, computeRouterDeadline,
+} = require('./routing-classifier-attempts');
 const { createRoutingError, RoutingError, toRoutingFailure } = require('./routing-errors');
-const { callPlannerWithRetry, createSystemClock, runBoundedOperation } = require('./routing-planner');
+const { DEFAULT_CODING_TIERS } = require('./routing-fallback-order');
+const {
+  ROUTER_METADATA, createFallbackCandidates, createGuardedSelection, resolveRouterFallback, withinModelCap,
+} = require('./routing-fallback-policy');
+const { recordSelection, recordFailure } = require('./routing-observation-records');
+const { writeAdaptiveSelection } = require('./routing-persistence');
+const { PLANNER_ATTEMPT_TIMEOUT_MS, createSystemClock } = require('./routing-planner');
+const { finalizeAdaptiveReceipt, modelEffortPair, resolveAdaptiveLevel } = require('./routing-selection-receipts');
+const {
+  countCatalogueOverlap, createRoutingStages, deepFreezeJson, validateRoutingDependencies,
+} = require('./routing-stages');
 
 const ROUTING_BOOTSTRAP_TIMEOUT_MS = 90_000;
-const CLASSIFIER_ATTEMPT_TIMEOUT_MS = 30_000;
-const CLASSIFIER_MAX_ATTEMPTS = 2;
-const PURPOSE = 'routing_classification';
-
-function deepFreezeJson(value) {
-  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
-  for (const child of Object.values(value)) deepFreezeJson(child);
-  return Object.freeze(value);
-}
-
-function safeRecord(observer, record) {
-  try {
-    observer?.record?.(Object.freeze(record));
-  } catch {
-    // Observability must not change the routing decision.
-  }
-}
-
-function mapPlannerFailure(error, phase) {
-  if (error instanceof RoutingError) throw error;
-  // Both planning phases report an unservable model pool this way.
-  if (error?.statusCode === 422 && error.body?.code === 'no_route') {
-    throw createRoutingError('no_route', 'The router found no eligible model choice');
-  }
-  if (Number.isInteger(error?.statusCode) && error.statusCode >= 400) {
-    throw createRoutingError('routing_contract_error', `The router rejected the ${phase} request`);
-  }
-  // The planner does not retry these, for example ENOTFOUND for the fixed router alias.
-  if (typeof error?.code === 'string') {
-    throw createRoutingError('routing_configuration_error', `The router could not be reached for the ${phase} request`);
-  }
-  throw createRoutingError('routing_contract_error', `The router returned an invalid ${phase} result`);
-}
-
-function isClassifierAvailabilityFailure(result) {
-  return result?.availabilityFailure === true ||
-    (Number.isInteger(result?.statusCode) && result.statusCode >= 500);
-}
-
-function classifierTimeoutError() {
-  const error = new Error('Classifier request timed out');
-  error.code = 'ETIMEDOUT';
-  return error;
-}
-
-function createSelection(choice, mapping) {
-  return deepFreezeJson({
-    schema: 'awf-routing-selection/v1',
-    engine: 'copilot',
-    provider: mapping.provider,
-    choice: {
-      id: choice.id,
-      model: choice.model,
-      ...(Object.hasOwn(choice, 'effort') ? { effort: choice.effort } : {}),
-    },
-    wire_model: mapping.wireModel,
-    endpoint: {
-      responses: '/responses',
-      'chat-completions': '/chat/completions',
-      messages: '/v1/messages',
-    }[mapping.protocol],
-  });
-}
-
-function requireDependency(dependencies, name, method) {
-  if (!dependencies[name] || typeof dependencies[name][method] !== 'function') {
-    throw createRoutingError('routing_configuration_error', `Routing dependency ${name}.${method} is unavailable`);
-  }
-}
-
-// Reported for drift diagnosis only. Narrowing the pool by the catalogue is what the router must decide.
-function countCatalogueOverlap(capabilities, choices) {
-  const known = new Set((capabilities?.execution_catalogue?.models ?? []).map(entry => entry?.model));
-  return choices.filter(choice => known.has(choice.model)).length;
-}
 
 function createRoutingController(dependencies) {
   const {
@@ -108,6 +37,10 @@ function createRoutingController(dependencies) {
     random = Math.random,
     eligibilityStore = proxyEligibilityStore,
     eligibilityScope,
+    codingTiers = DEFAULT_CODING_TIERS,
+    adaptive,
+    priceRoute = () => null,
+    writeAdaptiveReceipt = writeAdaptiveSelection,
   } = dependencies;
 
   let runPromise;
@@ -120,216 +53,159 @@ function createRoutingController(dependencies) {
     const deadline = Math.min(startedAt + ROUTING_BOOTSTRAP_TIMEOUT_MS, jobDeadline);
     const signal = options.signal;
 
-    const runPhase = operation => runBoundedOperation(operation, {
-      signal,
-      deadline,
-      clock,
-      timeoutMs: Math.max(1, deadline - clock.now()),
-      timeoutError: () => createRoutingError('routing_timeout', 'Model routing exceeded its deadline'),
-    });
-    const callPlanner = operation => callPlannerWithRetry(operation, {
-      signal,
-      deadline,
-      clock,
-      random,
-    });
+    const stages = createRoutingStages({ signal, deadline, clock, random });
+    const { runPhase } = stages;
     let catalogueOverlap = null;
 
     try {
-      requireDependency(dependencies, 'planner', 'health');
-      requireDependency(dependencies, 'planner', 'capabilities');
-      requireDependency(dependencies, 'planner', 'classify');
-      requireDependency(dependencies, 'planner', 'route');
-      requireDependency(dependencies, 'catalogue', 'getSnapshot');
-      requireDependency(dependencies, 'executor', 'execute');
-      requireDependency(dependencies, 'executor', 'checkBeforePrimary');
-      if (typeof loadConversation !== 'function') {
-        throw createRoutingError('routing_configuration_error', 'Routing conversation loader is unavailable');
-      }
+      validateRoutingDependencies(dependencies);
+      const pool = await stages.getCandidates(catalogue, config, policy, eligibilityRequest);
+      const conversation = await stages.getConversation(loadConversation, config.task.conversationFile);
 
-      const health = await callPlanner(({ signal: phaseSignal, timeoutMs }) =>
-        planner.health({ signal: phaseSignal, timeoutMs }));
-      if (health !== 204) {
-        throw createRoutingError('routing_contract_error', 'The router health response is invalid');
-      }
-
-      const rawCapabilities = await callPlanner(({ signal: phaseSignal, timeoutMs }) =>
-        planner.capabilities({ signal: phaseSignal, timeoutMs }));
-      // Checks router identity and objective support. The execution catalogue does not narrow the pool.
-      validateCapabilities(rawCapabilities, config.objective, routerIdentity);
-
-      const snapshot = await runPhase(({ signal: phaseSignal }) =>
-        catalogue.getSnapshot({ signal: phaseSignal, provider: config.provider || 'copilot', scope: eligibilityRequest.awfEligibilityScope }));
-      const pool = buildRoutingCandidates({ catalogue: snapshot, policy, candidateModels: config.candidateModels, eligibilityRequest });
-      catalogueOverlap = countCatalogueOverlap(rawCapabilities, pool.choices);
-
-      const loadedConversation = await runPhase(({ signal: phaseSignal }) =>
-        loadConversation(config.task.conversationFile, { signal: phaseSignal }));
-      validateConversation(loadedConversation);
-      const conversation = deepFreezeJson(JSON.parse(JSON.stringify(loadedConversation)));
-
-      const classifyRequest = deepFreezeJson({ conversation, models: pool.choices });
-      assertPlanningRequestSize(classifyRequest);
-
+      let rawCapabilities = null;
       let classification = null;
       let successfulClassifier = null;
       let degradedReason = null;
-      let classifierPlan;
-      try {
-        const rawPlan = await callPlanner(({ signal: phaseSignal, timeoutMs }) =>
-          planner.classify(classifyRequest, { signal: phaseSignal, timeoutMs }));
-        classifierPlan = validateClassifyResponse(rawPlan, pool.choices);
-      } catch (error) {
-        mapPlannerFailure(error, 'classify');
-      }
-
       let actualAttempts = 0;
-      let capacityExclusions = 0;
-      for (const choice of classifierPlan.ranked_choices) {
-        if (actualAttempts >= CLASSIFIER_MAX_ATTEMPTS) break;
-        const mapping = pool.byId[choice.id];
-        if (!Number.isInteger(mapping.contextWindow) || mapping.contextWindow <= 0) {
-          capacityExclusions++;
-          continue;
-        }
-        const preflight = preflightClassifierRequest(mapping, classifierPlan);
-        if (!preflight.eligible) {
-          capacityExclusions++;
-          continue;
-        }
+      let route = null;
+      let resolvedTopKRank = null;
+      let fallbackReason = null;
 
-        actualAttempts++;
-        safeRecord(observer, {
-          stage: 'classification',
-          purpose: PURPOSE,
-          attempt: actualAttempts,
-          classifier_model: mapping.choice.model,
-          classifier_effort: mapping.effort ?? null,
-        });
-        let result;
-        try {
-          result = await runBoundedOperation(
-            ({ signal: phaseSignal, timeoutMs }) => executor.execute({
-              path: preflight.request.path,
-              body: preflight.request.body,
-              purpose: PURPOSE,
-              provider: mapping.provider,
-              awfEligibility: eligibilityRequest.awfEligibility,
-              awfEligibilityScope: eligibilityRequest.awfEligibilityScope,
-              awfReasoning: getModelReasoning(mapping, mapping.provider),
-            }, { signal: phaseSignal, timeoutMs }),
-            {
-              signal,
-              deadline,
-              clock,
-              timeoutMs: CLASSIFIER_ATTEMPT_TIMEOUT_MS,
-              timeoutError: classifierTimeoutError,
-            },
-          );
-        } catch (error) {
-          if (error instanceof RoutingError) throw error;
-          if (error?.code === 'ETIMEDOUT') continue;
-          throw createRoutingError('provider_unavailable', 'Classifier execution was rejected by the provider path');
-        }
-
-        if (result?.terminal) {
-          throw createRoutingError(
-            result.terminal.code,
-            result.terminal.detail || 'Classifier execution was rejected by a native guard',
-          );
-        }
-        if (isClassifierAvailabilityFailure(result)) continue;
-        if (!Number.isInteger(result?.statusCode) || result.statusCode < 200 || result.statusCode >= 300) {
-          throw createRoutingError('provider_unavailable', 'Classifier execution failed in the provider path');
-        }
-
-        const rawOutput = extractClassifierOutput(mapping.protocol, result.body);
-        classification = rawOutput === null ? null : validateClassifierOutput(rawOutput);
-        if (classification !== null) {
-          successfulClassifier = { model: mapping.choice.model, effort: mapping.effort ?? null };
-        }
-        if (classification === null) degradedReason = 'invalid_classifier_output';
-        break;
-      }
-
-      if (classification === null && degradedReason === null) {
-        degradedReason = actualAttempts === 0 && capacityExclusions > 0
-          ? 'classifier_capacity_exhausted'
-          : 'classifier_attempts_exhausted';
-      }
-
-      const routeRequest = {
-        objective: config.objective,
-        conversation,
-        models: toRouteCandidates(pool),
-        ...(classification === null ? {} : { classification }),
-      };
-      assertPlanningRequestSize(routeRequest);
-      deepFreezeJson(routeRequest);
-
-      let rawRoute;
-      const routeTrace = Object.freeze({
-        attributes: Object.freeze({
-          'gh_aw_router.goal': config.objective.goal,
-          'gh_aw_router.mode': config.objective.mode,
-          'gh_aw_router.classification.present': classification !== null,
-        }),
-        // Only a response that passes validation contributes a selection.
-        describeResult: response => {
-          const choice = validateRouteResponse(response, pool.choices).ranked_choices[0];
-          return {
-            'gh_aw_router.selected.model': choice.model,
-            ...(typeof choice.effort === 'string' ? { 'gh_aw_router.selected.effort': choice.effort } : {}),
-          };
-        },
-      });
+      const routerDeadline = computeRouterDeadline(clock.now(), deadline);
+      const routerStages = createRoutingStages({ signal, deadline: routerDeadline, clock, random });
       try {
-        rawRoute = await callPlanner(({ signal: phaseSignal, timeoutMs }) =>
-          planner.route(routeRequest, { signal: phaseSignal, timeoutMs, trace: routeTrace }));
+        rawCapabilities = await routerStages.getCapabilities(planner, config, routerIdentity);
+        catalogueOverlap = countCatalogueOverlap(rawCapabilities, pool.choices);
+        // The final selection reserve is already outside routerDeadline.
+        const classificationDeadline = routerDeadline - PLANNER_ATTEMPT_TIMEOUT_MS;
+        const classificationStages = createRoutingStages({ signal, deadline: classificationDeadline, clock, random });
+        try {
+          const classified = await classifyRouting({
+            conversation, pool, planner, executor, observer, eligibilityRequest, policy,
+            callPlanner: classificationStages.callPlanner,
+            signal, deadline: classificationDeadline, clock,
+            attemptTimeoutMs: CLASSIFIER_ATTEMPT_TIMEOUT_MS, maxAttempts: CLASSIFIER_MAX_ATTEMPTS, purpose: PURPOSE,
+            onAttempt: count => { actualAttempts = count; },
+          });
+          ({ classification, successfulClassifier, degradedReason, actualAttempts } = classified);
+        } catch (error) {
+          if (!(error instanceof RoutingError) ||
+              !(error.code === 'routing_timeout' ||
+                (error.code === 'router_unavailable' && error.cause?.code === 'ETIMEDOUT'))) throw error;
+          degradedReason = 'routing_timeout';
+        }
+
+        ({ route, resolvedTopKRank } = await routerStages.getRoute(planner, config, pool, conversation, classification));
       } catch (error) {
-        mapPlannerFailure(error, 'route');
+        fallbackReason = resolveRouterFallback(error, { signal, clock, deadline });
+        if (actualAttempts > 0 && degradedReason === null) degradedReason = error.code;
+        route = null;
+        resolvedTopKRank = null;
       }
-      const route = validateRouteResponse(rawRoute, pool.choices);
-      const selectedChoice = route.ranked_choices[0];
-      const selection = createSelection(selectedChoice, pool.byId[selectedChoice.id]);
+      const assertActive = () => {
+        if (signal?.aborted) throw createRoutingError('routing_cancelled', 'Model routing was cancelled');
+        if (clock.now() >= deadline) throw createRoutingError('routing_timeout', 'Model routing exceeded its deadline');
+      };
 
-      await runPhase(({ signal: phaseSignal }) =>
-        executor.checkBeforePrimary({
-          selection, signal: phaseSignal, awfEligibility: eligibilityRequest.awfEligibility,
-          awfEligibilityScope: eligibilityRequest.awfEligibilityScope,
+      const {
+        checkedChoices, checkChoice, selectFirstPassing, getPinnedPricingCatalogue, getFirstChoiceError,
+      } = createGuardedSelection({ pool, executor, runPhase, eligibilityRequest, assertActive });
+
+      const adaptiveLevel = adaptive
+        ? resolveAdaptiveLevel(adaptive.summary, config.objective.mode, classification)
+        : undefined;
+      const hasValidSummary = Boolean(adaptive) && validSummary(adaptive.summary, adaptive.job, adaptiveLevel);
+      let winner = null;
+      let adaptiveReceipt = null;
+      let adaptiveOrdinaryChoice = null;
+      if (route && hasValidSummary) {
+        // The workflow's evidence chooses among guard-passing pairs; the ordinary pick is the first
+        // router choice that passes the same per-model guards used without a summary.
+        // A pair the router ranks twice is one candidate, which its first passing choice stands for.
+        const byPair = new Map();
+        for (const { id } of route.ranked_choices) {
+          const entry = pool.byId[id];
+          const pair = routingPairName(entry);
+          if (byPair.has(pair)) continue;
+          const result = await checkChoice(entry.choice, ROUTER_METADATA);
+          if (result.ok) byPair.set(pair, result);
+        }
+        if (byPair.size > 0) {
+          assertActive();
+          const [ordinaryPair, ordinaryWinner] = byPair.entries().next().value;
+          adaptiveOrdinaryChoice = ordinaryWinner.choice;
+          const candidateReceipt = selectAdaptive({
+            summary: adaptive.summary,
+            rank: [...byPair.keys()],
+            ordinary: ordinaryPair,
+            job: adaptive.job,
+            price: (pair, tokens) => (byPair.has(pair)
+              ? priceRoute(pool.byId[byPair.get(pair).choice.id], tokens, { catalogue: getPinnedPricingCatalogue() })
+              : null),
+            level: adaptiveLevel,
+          });
+          const adaptiveWinner = byPair.get(candidateReceipt.selected);
+          if (adaptiveWinner) {
+            winner = { choice: adaptiveWinner.choice, selection: adaptiveWinner.selection };
+            adaptiveReceipt = candidateReceipt;
+          }
+        }
+      }
+
+      if (!winner && route) {
+        winner = await selectFirstPassing(route.ranked_choices.map(choice => ({
+          choice,
+          metadata: ROUTER_METADATA,
+        })));
+      }
+
+      if (!winner) {
+        if (!fallbackReason) fallbackReason = getFirstChoiceError()?.code || 'no_route';
+        winner = await selectFirstPassing(createFallbackCandidates(pool, {
+          objective: config.objective, classification, codingTiers, fallbackReason,
         }));
+      }
 
-      safeRecord(observer, {
-        stage: 'selection',
-        objective: config.objective,
-        provider: config.provider || 'copilot',
-        selected_provider: selection.provider,
-        wire_model: selection.wire_model,
-        endpoint: selection.endpoint,
-        labels: classification?.labels ?? null,
-        mode: classification?.mode ?? null,
-        classifier_model: successfulClassifier?.model ?? null,
-        classifier_effort: successfulClassifier?.effort ?? null,
-        router: { name: rawCapabilities.name, version: rawCapabilities.version },
-        ranked_choices: route.ranked_choices.map(choice => ({
-          model: choice.model,
-          effort: choice.effort ?? null,
-        })),
-        conversation_sha256: createHash('sha256').update(JSON.stringify(conversation)).digest('hex'),
-        selected_id: selection.choice.id,
-        selected_model: selection.choice.model,
-        selected_effort: selection.choice.effort ?? null,
-        degraded_classification: classification === null,
-        degraded_reason: degradedReason,
-        classifier_attempts: actualAttempts,
-        eligible_choices: pool.choices.length,
-        catalogue_overlap: catalogueOverlap,
-        latency_ms: Math.max(0, clock.now() - startedAt),
+      if (!winner) {
+        throw getFirstChoiceError() || createRoutingError('no_route', 'No eligible model passed selection guards');
+      }
+
+      assertActive();
+      const { choice: selectedChoice, selection } = winner;
+      if (adaptive) {
+        adaptiveReceipt = finalizeAdaptiveReceipt({
+          adaptive, receipt: adaptiveReceipt, hasValidSummary,
+          winningPair: adaptiveReceipt ? undefined : routingPairName(pool.byId[selectedChoice.id]), route,
+        });
+        // Recorded before the primary starts, once the final guard has accepted the selection.
+        writeAdaptiveReceipt(adaptiveReceipt);
+      }
+
+      const useAdaptiveRouteOptions = Boolean(adaptiveReceipt && adaptiveReceipt.role !== 'ordinary');
+      let routeOptions;
+      if (selection.selection_source === 'router' && config.topK !== undefined && resolvedTopKRank) {
+        const startIndex = useAdaptiveRouteOptions
+          ? 0
+          : resolvedTopKRank.findIndex(choice => choice.id === selectedChoice.id);
+        const remainingRank = startIndex >= 0 ? resolvedTopKRank.slice(startIndex) : resolvedTopKRank;
+        const permitted = useAdaptiveRouteOptions
+          ? remainingRank.filter(choice => checkedChoices.get(choice.id)?.ok === true)
+          : remainingRank.filter(choice => checkedChoices.get(choice.id)?.ok !== false && withinModelCap(choice, pool));
+        routeOptions = deepFreezeJson({
+          ordinaryPick: modelEffortPair(useAdaptiveRouteOptions ? adaptiveOrdinaryChoice : selectedChoice),
+          options: shortlistPrimaryOptions(permitted, config.topK).map(modelEffortPair),
+        });
+      }
+      recordSelection(observer, {
+        config, selection, classification, successfulClassifier, rawCapabilities, route,
+        conversation, degradedReason, actualAttempts, pool, catalogueOverlap, clock, startedAt,
       });
 
       return Object.freeze({
         ok: true,
         selection,
+        ...(routeOptions ? { routeOptions } : {}),
+        ...(adaptiveReceipt ? { adaptiveReceipt } : {}),
         degradedClassification: classification === null,
         ...(degradedReason ? { degradedReason } : {}),
       });
@@ -338,15 +214,7 @@ function createRoutingController(dependencies) {
         ? error
         : createRoutingError('routing_configuration_error', 'Model routing failed before selection');
       const failure = toRoutingFailure(normalized);
-      safeRecord(observer, {
-        stage: 'failure',
-        objective: config?.objective ?? null,
-        code: failure.code,
-        // Routing failure details are authored literals, already sanitized by toRoutingFailure.
-        detail: failure.detail,
-        catalogue_overlap: catalogueOverlap,
-        latency_ms: Math.max(0, clock.now() - startedAt),
-      });
+      recordFailure(observer, { config, failure, catalogueOverlap, clock, startedAt });
       return Object.freeze({ ok: false, failure });
     }
   }
@@ -363,6 +231,7 @@ module.exports = {
   CLASSIFIER_ATTEMPT_TIMEOUT_MS,
   CLASSIFIER_MAX_ATTEMPTS,
   PURPOSE,
+  ROUTER_PHASE_RESERVE_MS,
   ROUTING_BOOTSTRAP_TIMEOUT_MS,
   createRoutingController,
 };

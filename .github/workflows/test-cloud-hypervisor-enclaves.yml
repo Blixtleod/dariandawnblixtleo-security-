@@ -43,8 +43,11 @@ on:
       - 'src/types/enclave-options.ts'
       - 'src/parsers/enclave-parser.ts'
       - 'src/commands/main-action*'
+      - 'src/commands/main-action/**'
+      - 'src/commands/cleanup/**'
       - 'src/cli-workflow*'
-      - 'src/services/enclave-mcp-service*'
+      - 'src/workflow-stages/**'
+      - 'src/services/enclave-mcp-*'
       - 'containers/enclave/**'
       - 'containers/build-tools/**'
       - 'containers/cloud-hypervisor/**'
@@ -52,6 +55,8 @@ on:
       - 'guest/microvm-supervisor/**'
       - 'scripts/ci/*cloud-hypervisor*.test.ts'
       - 'scripts/ci/cloud-hypervisor-enclave-live-smoke.js'
+      - 'scripts/ci/cloud-hypervisor-enclave-live-smoke/**'
+      - 'scripts/ci/enclave-smoke/**'
       - 'scripts/ci/cloud-hypervisor-enclave-release-gate.js'
       - 'scripts/ci/cloud-hypervisor-enclave-candidate.js'
       - 'scripts/ci/cloud-hypervisor-enclave-startup-faults.js'
@@ -59,6 +64,7 @@ on:
       - 'scripts/ci/cloud-hypervisor-enclave-environment-probe.js'
       - 'scripts/ci/cloud-hypervisor-enclave-diagnostics.js'
       - 'scripts/ci/collect-enclave-smoke-debug.cjs'
+      - 'scripts/ci/collect-enclave-smoke-debug/**'
       - 'scripts/ci/cloud-hypervisor-enclave-host-preflight.js'
       - 'examples/enclave-environment-probe/**'
       - 'docs/cloud-hypervisor-foundation.md'
@@ -97,7 +103,7 @@ jobs:
           node-version: '22'
           cache: npm
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.25.0'
           cache-dependency-path: guest/microvm-supervisor/go.mod
@@ -119,10 +125,21 @@ jobs:
             scripts/ci/cloud-hypervisor-conformance-admission.test.ts \
             src/enclave/runtime-preflight.test.ts \
             src/services/enclave-mcp-service.test.ts \
-            src/commands/main-action.test.ts \
+            src/services/enclave-mcp-executor-topology.test.ts \
+            src/services/enclave-mcp-script-service.test.ts \
+            src/commands/main-action-argument-parsing.test.ts \
+            src/commands/main-action-workflow.test.ts \
+            src/commands/main-action-cleanup.test.ts \
+            src/commands/main-action-config-artifacts.test.ts \
             src/commands/main-action-startup-diagnostics.test.ts \
+            src/commands/main-action/external-runtime-wiring.test.ts \
+            src/commands/main-action/exit-handling.test.ts \
             src/cli-workflow.test.ts \
             src/cloud-hypervisor/host-enclave-executor.test.ts \
+            src/cloud-hypervisor/host-enclave-executor.bounded-result.test.ts \
+            src/cloud-hypervisor/host-enclave-executor.staging.test.ts \
+            src/cloud-hypervisor/host-enclave-executor.preflight.test.ts \
+            src/cloud-hypervisor/host-enclave-executor.result-validation.test.ts \
             src/cloud-hypervisor/enclave-storage.test.ts \
             src/cloud-hypervisor/trusted-enclave-storage.test.ts \
             src/cloud-hypervisor/trusted-enclave-preflight.test.ts \
@@ -143,7 +160,12 @@ jobs:
             src/cloud-hypervisor/cleanup-process.test.ts \
             src/cloud-hypervisor/host-eligibility.test.ts \
             scripts/ci/cloud-hypervisor-enclave-artifacts.test.ts \
-            scripts/ci/cloud-hypervisor-enclave-live-smoke.test.ts \
+            scripts/ci/cloud-hypervisor-enclave-live-smoke/startup-diagnostics.test.ts \
+            scripts/ci/cloud-hypervisor-enclave-live-smoke/acceptance-harness.test.ts \
+            scripts/ci/cloud-hypervisor-enclave-live-smoke/mcp-acceptance.test.ts \
+            scripts/ci/cloud-hypervisor-enclave-live-smoke/crash-recovery.test.ts \
+            scripts/ci/cloud-hypervisor-enclave-live-smoke/failure-reporting.test.ts \
+            scripts/ci/cloud-hypervisor-enclave-modules.test.ts \
             scripts/ci/cloud-hypervisor-enclave-gateway.test.ts \
             scripts/ci/cloud-hypervisor-enclave-release-gate.test.ts \
             scripts/ci/cloud-hypervisor-enclave-candidate.test.ts \
@@ -151,6 +173,11 @@ jobs:
             scripts/ci/cloud-hypervisor-enclave-environment-probe.test.ts \
             scripts/ci/cloud-hypervisor-enclave-diagnostics.test.ts \
             scripts/ci/collect-enclave-smoke-debug.test.ts \
+            scripts/ci/collect-enclave-smoke-debug/projections.test.ts \
+            scripts/ci/collect-enclave-smoke-debug/safe-fs.test.ts \
+            scripts/ci/collect-enclave-smoke-debug/redaction.test.ts \
+            scripts/ci/collect-enclave-smoke-debug/publication.test.ts \
+            scripts/ci/collect-enclave-smoke-debug/cli.test.ts \
             scripts/ci/cloud-hypervisor-enclave-host-preflight.test.ts \
             scripts/ci/cloud-hypervisor-environment-probe.test.ts \
             scripts/ci/test-cloud-hypervisor-enclave-workflow.test.ts \
@@ -192,7 +219,7 @@ jobs:
           node-version: '22'
           cache: npm
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.25.0'
           cache-dependency-path: guest/microvm-supervisor/go.mod

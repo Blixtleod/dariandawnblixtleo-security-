@@ -4,6 +4,114 @@ const { buildRoutingModelMetadata, createManagementHandlers } = require('./manag
 const { normalizeModel } = require('./routing-catalogue');
 const { buildRoutingCandidates } = require('./routing-candidates');
 const { createCopilotAdapter } = require('./providers/copilot');
+const { createOpenAIAdapter } = require('./providers/openai');
+const { createAnthropicAdapter } = require('./providers/anthropic');
+
+function reflectEndpoints(adapters) {
+  const handlers = createManagementHandlers({
+    getAdapters: () => adapters,
+    getCachedModels: () => ({}),
+    isModelFetchComplete: () => true,
+    getModelAliases: () => null,
+    getModelFallback: () => null,
+    getEffectiveModelFallback: () => ({}),
+    getAiCreditsUsage: () => ({}),
+    getMaxRunsUsage: () => ({}),
+    getMaxCacheMissesUsage: () => ({}),
+    getPermissionDeniedUsage: () => ({}),
+  });
+  const res = { writeHead: jest.fn(), end: jest.fn() };
+  expect(handlers.handleManagementEndpoint({ method: 'GET', url: '/reflect' }, res)).toBe(true);
+  return res.end.mock.calls[0][0];
+}
+
+describe('authentication metadata in /reflect', () => {
+  it.each([
+    ['github-oidc/openai', {
+      AWF_AUTH_TYPE: 'github-oidc',
+      AWF_AUTH_PROVIDER: 'openai',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://actions.example/oidc',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'test-request-token',
+      AWF_AUTH_OPENAI_IDENTITY_PROVIDER_ID: 'idp_test',
+      AWF_AUTH_OPENAI_SERVICE_ACCOUNT_ID: 'sa_test',
+    }],
+    ['github-oidc/azure', {
+      AWF_AUTH_TYPE: 'github-oidc',
+      AWF_AUTH_PROVIDER: 'azure',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://actions.example/oidc',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'test-request-token',
+      AWF_AUTH_AZURE_TENANT_ID: 'test-tenant',
+      AWF_AUTH_AZURE_CLIENT_ID: 'test-client',
+      OPENAI_API_TARGET: 'test-resource.openai.azure.com',
+    }],
+    ['static-key', { OPENAI_API_KEY: 'test-api-key' }],
+  ])('preserves %s without exposing credentials', (authType, env) => {
+    const adapter = createOpenAIAdapter(env);
+    const provider = adapter.getOidcProvider();
+    if (provider) {
+      provider._cachedToken = 'test-access-token';
+      provider._expiresAt = Math.floor(Date.now() / 1000) + 300;
+    }
+    try {
+      const handlers = createManagementHandlers({
+        getAdapters: () => [adapter, createCopilotAdapter({})],
+        getCachedModels: () => ({}),
+        isModelFetchComplete: () => true,
+        getModelAliases: () => null,
+        getModelFallback: () => null,
+        getEffectiveModelFallback: () => ({}),
+        getAiCreditsUsage: () => ({}),
+        getMaxRunsUsage: () => ({}),
+        getMaxCacheMissesUsage: () => ({}),
+        getPermissionDeniedUsage: () => ({}),
+      });
+      const res = { writeHead: jest.fn(), end: jest.fn() };
+
+      expect(handlers.handleManagementEndpoint({ method: 'GET', url: '/reflect' }, res)).toBe(true);
+
+      expect(res.writeHead).toHaveBeenCalledWith(200, { 'Content-Type': 'application/json' });
+      const body = res.end.mock.calls[0][0];
+      const reflection = JSON.parse(body);
+      expect(reflection.endpoints[0]).toMatchObject({
+        provider: 'openai', configured: true, auth_type: authType,
+      });
+      expect(reflection.endpoints[1]).not.toHaveProperty('auth_type');
+      expect(body).not.toContain('test-request-token');
+      expect(body).not.toContain('test-access-token');
+      expect(body).not.toContain('test-api-key');
+    } finally {
+      provider?.shutdown();
+    }
+  });
+});
+
+describe('Anthropic authentication metadata in /reflect', () => {
+  it('reports static-key when OIDC is requested without Actions OIDC env but a static key is present', () => {
+    const adapter = createAnthropicAdapter({
+      AWF_AUTH_TYPE: 'github-oidc',
+      AWF_AUTH_PROVIDER: 'anthropic',
+      ANTHROPIC_API_KEY: 'test-api-key',
+    });
+    expect(adapter.getOidcProvider()).toBeNull();
+
+    const body = reflectEndpoints([adapter]);
+    expect(JSON.parse(body).endpoints[0]).toMatchObject({
+      provider: 'anthropic', configured: true, auth_type: 'static-key',
+    });
+    expect(body).not.toContain('test-api-key');
+  });
+
+  it('reports the requested OIDC mode when no credential is configured', () => {
+    const adapter = createAnthropicAdapter({
+      AWF_AUTH_TYPE: 'github-oidc',
+      AWF_AUTH_PROVIDER: 'anthropic',
+    });
+
+    expect(JSON.parse(reflectEndpoints([adapter])).endpoints[0]).toMatchObject({
+      provider: 'anthropic', configured: false, auth_type: 'github-oidc/anthropic',
+    });
+  });
+});
 
 describe('Copilot native Auto launch capability', () => {
   it.each([
@@ -98,16 +206,22 @@ describe('routing metadata in /reflect', () => {
     expect(buildRoutingModelMetadata('openai', ['gpt-5.4', 'o3'], [])).toEqual([
       {
         model_id: 'gpt-5.4',
+        automatic_selection_eligible: true,
         source: 'maintained',
         supported_endpoints: ['chat_completions', 'responses'],
+        maintained_protocols: expect.arrayContaining([
+          expect.objectContaining({ protocol: 'chat_completions', support: expect.objectContaining({ state: 'supported' }) }),
+          expect.objectContaining({ protocol: 'responses', support: expect.objectContaining({ state: 'supported' }) }),
+        ]),
         supported_reasoning_efforts: ['none', 'low', 'medium', 'high', 'xhigh'],
         context_window_tokens: 1_050_000,
         candidate_metadata_complete: true,
       },
       {
         model_id: 'o3',
+        automatic_selection_eligible: true,
         source: 'incomplete',
-        supported_endpoints: ['chat_completions', 'responses'],
+        supported_endpoints: [],
         supported_reasoning_efforts: null,
         context_window_tokens: null,
         candidate_metadata_complete: false,
@@ -115,7 +229,7 @@ describe('routing metadata in /reflect', () => {
     ]);
   });
 
-  it('does not expose maintained reasoning or context metadata for a custom target', () => {
+  it('does not expose maintained reasoning, context, or native endpoint metadata for a custom target', () => {
     const adapter = {
       name: 'openai',
       getTargetHost: () => 'router.example.com',
@@ -142,9 +256,12 @@ describe('routing metadata in /reflect', () => {
     expect(result.endpoints[0].routing_models[0]).toMatchObject({
       model_id: 'gpt-5.4-mini',
       source: 'incomplete',
+      supported_endpoints: [],
       supported_reasoning_efforts: null,
       context_window_tokens: null,
+      candidate_metadata_complete: false,
     });
+    expect(result.endpoints[0].routing_models[0]).not.toHaveProperty('maintained_protocols');
   });
 });
 
@@ -270,12 +387,34 @@ describe('routing metadata in /reflect', () => {
       capabilities: { limits: { max_context_window_tokens: 900_000 } },
     }])).toEqual([{
       model_id: 'claude-opus-5-5',
+      automatic_selection_eligible: true,
       source: 'provider+maintained',
       supported_endpoints: ['/v1/messages'],
+      maintained_protocols: [
+        expect.objectContaining({ protocol: 'messages', support: expect.objectContaining({ state: 'supported' }) }),
+      ],
       supported_reasoning_efforts: ['low', 'medium', 'high', 'max'],
       context_window_tokens: 900_000,
       candidate_metadata_complete: true,
     }]);
+  });
+
+  it('publishes whether each model can be selected automatically', () => {
+    const routingModels = buildRoutingModelMetadata('copilot',
+      ['gpt-5.3-codex', 'gpt-5.6-luna-utility', 'gpt-6-luna-decisions', 'no-endpoints', 'undiscovered-model'], [
+        { id: 'gpt-5.3-codex', supportedEndpoints: ['/responses', 'ws:/responses'] },
+        { id: 'gpt-5.6-luna-utility', supportedEndpoints: ['/responses'], modelPickerEnabled: false },
+        { id: 'gpt-6-luna-decisions', supportedEndpoints: ['/v1/decisions'] },
+        { id: 'no-endpoints', supportedEndpoints: [] },
+      ]);
+    expect(routingModels.map(({ model_id, automatic_selection_eligible, automatic_selection_reason }) =>
+      ({ model_id, automatic_selection_eligible, automatic_selection_reason }))).toEqual([
+      { model_id: 'gpt-5.3-codex', automatic_selection_eligible: true, automatic_selection_reason: undefined },
+      { model_id: 'gpt-5.6-luna-utility', automatic_selection_eligible: false, automatic_selection_reason: 'model_picker_disabled' },
+      { model_id: 'gpt-6-luna-decisions', automatic_selection_eligible: false, automatic_selection_reason: 'no_agent_endpoint' },
+      { model_id: 'no-endpoints', automatic_selection_eligible: false, automatic_selection_reason: 'no_agent_endpoint' },
+      { model_id: 'undiscovered-model', automatic_selection_eligible: true, automatic_selection_reason: undefined },
+    ]);
   });
 
   it('returns null until model discovery provides IDs', () => {
@@ -344,5 +483,77 @@ describe('routing metadata in /reflect', () => {
       .map(model => model.model_id))).toEqual(new Set(
       choices.map(choice => choice.model.replace('github-copilot/', '')),
     ));
+  });
+
+  it('marks newly admitted single-endpoint effortless models complete and normalizes raw endpoint aliases when scoped endpoints are active', () => {
+    const copilotRecords = [
+      { id: 'effortless-v1-responses', supportedReasoningEfforts: [], supportedEndpoints: ['/v1/responses'] },
+      { id: 'effortless-bare-responses', supportedReasoningEfforts: [], supportedEndpoints: ['responses'] },
+      { id: 'effortless-messages-only', supportedReasoningEfforts: [], supportedEndpoints: ['/v1/messages'] },
+      { id: 'effortless-chat-only', supportedReasoningEfforts: [], supportedEndpoints: ['/chat/completions'] },
+      { id: 'ws-plus-alias', supportedReasoningEfforts: ['medium'], supportedEndpoints: ['/v1/responses', 'ws:/responses'] },
+    ];
+    const ids = copilotRecords.map(record => record.id);
+
+    // Without scoped endpoints, legacy metadata completeness and raw spellings remain unchanged.
+    const unscoped = buildRoutingModelMetadata('copilot', ids, copilotRecords);
+    expect(unscoped.find(m => m.model_id === 'effortless-v1-responses')).toMatchObject({
+      candidate_metadata_complete: false,
+      supported_endpoints: ['/v1/responses'],
+    });
+    expect(unscoped.find(m => m.model_id === 'effortless-bare-responses')).toMatchObject({
+      candidate_metadata_complete: false,
+      supported_endpoints: ['responses'],
+    });
+
+    // With Copilot Responses endpoint active, newly admitted effortless Responses models report
+    // complete metadata and canonical /responses matching selection.endpoint, while unrelated
+    // Chat-only models remain complete.
+    const scopedResponses = buildRoutingModelMetadata('copilot', ids, copilotRecords, undefined, ['/responses']);
+    expect(scopedResponses.find(m => m.model_id === 'effortless-v1-responses')).toMatchObject({
+      candidate_metadata_complete: true,
+      supported_endpoints: ['/responses'],
+    });
+    expect(scopedResponses.find(m => m.model_id === 'effortless-bare-responses')).toMatchObject({
+      candidate_metadata_complete: true,
+      supported_endpoints: ['/responses'],
+    });
+    expect(scopedResponses.find(m => m.model_id === 'effortless-chat-only')).toMatchObject({
+      candidate_metadata_complete: true,
+      supported_endpoints: ['/chat/completions'],
+    });
+    expect(scopedResponses.find(m => m.model_id === 'ws-plus-alias')).toMatchObject({
+      candidate_metadata_complete: true,
+      supported_endpoints: ['/responses', 'ws:/responses'],
+    });
+
+    // With Messages endpoint active on Copilot, effortless Messages-only becomes complete.
+    const scopedMessages = buildRoutingModelMetadata('copilot', ids, copilotRecords, undefined, ['/v1/messages']);
+    expect(scopedMessages.find(m => m.model_id === 'effortless-messages-only')).toMatchObject({
+      candidate_metadata_complete: true,
+      supported_endpoints: ['/v1/messages'],
+    });
+
+    // Native OpenAI single-endpoint effortless Responses model reports complete under ['/responses'].
+    const openaiRecords = [
+      { id: 'effortless-openai-responses', supportedReasoningEfforts: [], supportedEndpoints: ['/responses'] },
+    ];
+    expect(buildRoutingModelMetadata('openai', ['effortless-openai-responses'], openaiRecords)[0].candidate_metadata_complete)
+      .toBe(false);
+    expect(buildRoutingModelMetadata('openai', ['effortless-openai-responses'], openaiRecords, undefined, ['/responses'])[0])
+      .toMatchObject({
+        candidate_metadata_complete: true,
+        supported_endpoints: ['/responses'],
+      });
+
+    // Maintained-only OpenAI metadata (without runtime supportedEndpoints) also canonicalizes under scoped endpoints,
+    // while unscoped reflection keeps the legacy maintained spellings.
+    expect(buildRoutingModelMetadata('openai', ['gpt-5.4'], [])[0].supported_endpoints)
+      .toEqual(['chat_completions', 'responses']);
+    expect(buildRoutingModelMetadata('openai', ['gpt-5.4'], [], undefined, ['/responses'])[0])
+      .toMatchObject({
+        candidate_metadata_complete: true,
+        supported_endpoints: ['/chat/completions', '/responses'],
+      });
   });
 });

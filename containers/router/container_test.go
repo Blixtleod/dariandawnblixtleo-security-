@@ -148,9 +148,8 @@ func TestContainerServesBundledTables(t *testing.T) {
 	if err := json.Unmarshal(body, &caps); err != nil {
 		t.Fatal(err)
 	}
-	bundled, _ := filepath.Glob(filepath.Join("routing", "cost-*.json"))
-	if caps.Version != version || len(caps.Profiles) != len(bundled) {
-		t.Errorf("capabilities report version %q and %d profiles, want %q and %d", caps.Version, len(caps.Profiles), version, len(bundled))
+	if caps.Version != version || len(caps.Profiles) != len(Profiles) {
+		t.Errorf("capabilities report version %q and %d profiles, want %q and %d", caps.Version, len(caps.Profiles), version, len(Profiles))
 	}
 	if exec.Command("docker", "exec", c.id, "sh", "-c", "true").Run() == nil {
 		t.Error("the image has a shell")
@@ -171,6 +170,41 @@ func TestContainerServesBundledTables(t *testing.T) {
 	}
 	if !strings.Contains(logs, `"msg":"stopped"`) {
 		t.Errorf("no stopped record in logs:\n%s", logs)
+	}
+}
+
+func TestContainerRejectsCostSpeedTable(t *testing.T) {
+	image := containerImage(t)
+	docs := contractDocuments()
+	dir := t.TempDir()
+	for name, doc := range docs {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, marshal(t, doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retired := syntheticDocument(contractChoices...)
+	retired["profile"] = map[string]any{"goal": "cost-speed", "mode": "balanced"}
+	retiredPath := filepath.Join(dir, "cost-speed-balanced.json")
+	if err := os.WriteFile(retiredPath, marshal(t, retired), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(retiredPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("docker", "run", "--rm", "--read-only", "--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges", "-v", dir+":/routing:ro", image, "validate-data").CombinedOutput()
+	if err == nil {
+		t.Fatalf("validate-data accepted a retired cost-speed table:\n%s", out)
+	}
+	if !strings.Contains(string(out), "cost-speed-balanced.json") || !strings.Contains(string(out), "fixed cost profile") {
+		t.Errorf("unexpected error output:\n%s", out)
 	}
 }
 

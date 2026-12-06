@@ -1,104 +1,23 @@
 import { SQUID_PORT } from '../constants';
 import { isIP } from 'net';
-import { normalizeApiTargetScheme } from '../host-env';
 import { WrapperConfig } from '../types';
 import { getConfigEnvValue, getLowerCaseProcessEnvValue, pickEnvVars } from '../env-utils';
 import { OPENAI_ENV, ANTHROPIC_ENV, GEMINI_ENV, COPILOT_ENV, VERTEX_ENV, FOUNDRY_ENV, OIDC_AUTH_ENV_VARS, OIDC_AUTH_ENV_MAPPING } from '../api-proxy-env-constants';
 import { NetworkConfig } from './squid-service';
 import { buildNoProxyEnv } from './no-proxy-utils';
-import { resolveOpenAiBaseUrlFromEnv } from '../openai-base-url-env';
 import { normalizeClaudeHostedWebPolicy } from '../claude-hosted-web-policy';
 import { normalizeCodexHostedWebPolicy } from '../codex-hosted-web-policy';
-import { resolveCopilotApiRouting } from '../copilot-api-resolver';
-import { resolveCopilotBrokerRuntime, validateCopilotBrokerTarget } from '../copilot-token-broker';
-import { trustedServiceTargets } from '../trusted-service';
+import { normalizeGeminiHostedWebPolicy } from '../gemini-hosted-web-policy';
+import { resolveCopilotBrokerRuntime } from '../copilot-token-broker';
+import { resolveDatabricksOidcHost, validateApiAuthScheme } from '../api-proxy-config-validation';
+import { readEnvFile } from '../github-env';
+import { buildProviderTargetEnv, resolveOpenAiEndpointOverride } from './api-proxy-target-env';
+
+export { buildProviderTargetEnv } from './api-proxy-target-env';
 
 const DEFAULT_API_PROXY_SHUTDOWN_TIMEOUT_MS = 8000;
 export const API_PROXY_UPSTREAM_CA_CERT_CONTAINER_PATH = '/usr/local/share/ca-certificates/awf-upstream-ca.crt';
 export const MODEL_ROUTING_NOT_STAGED_MESSAGE = 'Model routing was configured but the routing conversation was not staged';
-
-/**
- * Builds provider API target/basePath environment variables for the api-proxy container.
- * Centralizes the repetitive per-provider target/basePath conditional env generation.
- * @internal Exported for testing
- */
-export function buildProviderTargetEnv(config: WrapperConfig): Record<string, string> {
-  const routingValue = (key: string): string | undefined =>
-    getConfigEnvValue(config, key) ?? (process.env[key]?.trim() || undefined);
-  const openAiEndpointOverride = resolveOpenAiEndpointOverride(config);
-  const secretOpenAiBaseUrl = resolveOpenAiBaseUrlFromEnv(config.openaiBaseUrlEnv);
-  let resolvedOpenAiTarget = secretOpenAiBaseUrl?.url ?? config.openaiApiTarget
-    ?? routingValue(OPENAI_ENV.TARGET) ?? openAiEndpointOverride;
-  let resolvedOpenAiBasePath = secretOpenAiBaseUrl
-    ? (secretOpenAiBaseUrl.basePath || undefined)
-    : config.openaiApiBasePath ?? routingValue(OPENAI_ENV.BASE_PATH);
-  const copilotProviderType = config.copilotProviderType || getConfigEnvValue(config, COPILOT_ENV.PROVIDER_TYPE);
-  const copilotProviderBaseUrl = config.copilotProviderBaseUrl || routingValue(COPILOT_ENV.PROVIDER_BASE_URL);
-  if (copilotProviderType?.trim().toLowerCase() === 'azure') {
-    const azureRouting = resolveCopilotApiRouting({}, { COPILOT_PROVIDER_BASE_URL: copilotProviderBaseUrl });
-    resolvedOpenAiTarget ??= azureRouting.copilotApiTarget;
-    if (!secretOpenAiBaseUrl) resolvedOpenAiBasePath ||= azureRouting.copilotApiBasePath;
-  }
-  const copilotRouting = resolveCopilotApiRouting(
-    { copilotApiTarget: config.copilotApiTarget },
-    {
-      COPILOT_API_TARGET: routingValue(COPILOT_ENV.API_TARGET),
-      COPILOT_API_BASE_PATH: config.copilotApiBasePath ?? routingValue(COPILOT_ENV.API_BASE_PATH),
-      COPILOT_PROVIDER_BASE_URL: copilotProviderBaseUrl,
-    }
-  );
-  const copilotProviderApiKey = config.copilotProviderApiKey;
-
-  const env: Record<string, string> = {};
-
-  const providers: Array<{ target?: string; basePath?: string; envTarget: string; envBasePath: string; stripTarget?: boolean }> = [
-    { target: copilotRouting.copilotApiTarget, basePath: copilotRouting.copilotApiBasePath, envTarget: COPILOT_ENV.API_TARGET, envBasePath: COPILOT_ENV.API_BASE_PATH, stripTarget: true },
-    { target: resolvedOpenAiTarget, basePath: resolvedOpenAiBasePath, envTarget: OPENAI_ENV.TARGET, envBasePath: OPENAI_ENV.BASE_PATH, stripTarget: true },
-    { target: config.anthropicApiTarget, basePath: config.anthropicApiBasePath, envTarget: ANTHROPIC_ENV.TARGET, envBasePath: ANTHROPIC_ENV.BASE_PATH, stripTarget: true },
-    { target: config.geminiApiTarget, basePath: config.geminiApiBasePath, envTarget: GEMINI_ENV.TARGET, envBasePath: GEMINI_ENV.BASE_PATH, stripTarget: true },
-    { target: config.vertexApiTarget, basePath: config.vertexApiBasePath, envTarget: VERTEX_ENV.TARGET, envBasePath: VERTEX_ENV.BASE_PATH, stripTarget: true },
-    { envTarget: FOUNDRY_ENV.TARGET, envBasePath: FOUNDRY_ENV.BASE_PATH, stripTarget: true },
-  ];
-
-  for (const { target, basePath, envTarget, envBasePath, stripTarget } of providers) {
-    const effectiveTarget = target ?? routingValue(envTarget);
-    const effectiveBasePath = basePath ?? (secretOpenAiBaseUrl && envTarget === OPENAI_ENV.TARGET ? undefined : routingValue(envBasePath));
-    if (effectiveTarget) env[envTarget] = stripTarget ? normalizeApiTargetScheme(effectiveTarget) : effectiveTarget;
-    if (effectiveBasePath) env[envBasePath] = effectiveBasePath;
-  }
-  if (secretOpenAiBaseUrl) {
-    env.AWF_SENSITIVE_OPENAI_TARGET = secretOpenAiBaseUrl.host;
-  }
-
-  // Copilot-specific provider passthrough
-  if (copilotProviderType) env[COPILOT_ENV.PROVIDER_TYPE] = copilotProviderType;
-  if (copilotProviderBaseUrl) env[COPILOT_ENV.PROVIDER_BASE_URL] = copilotProviderBaseUrl;
-  if (copilotProviderApiKey) env[COPILOT_ENV.PROVIDER_API_KEY] = copilotProviderApiKey;
-
-  // Pre-startup model validation (non-sensitive config value).
-  // Prefer explicit requestedModel, but fall back to COPILOT_MODEL when present so
-  // api-proxy can validate user-facing model aliases (apiProxy.models) at startup.
-  const requestedModel = (config.requestedModel || getConfigEnvValue(config, 'COPILOT_MODEL') || '').trim();
-  if (requestedModel) env.AWF_REQUESTED_MODEL = requestedModel;
-  if (config.copilotByokExtraHeaders !== undefined) {
-    env.AWF_BYOK_EXTRA_HEADERS = JSON.stringify(config.copilotByokExtraHeaders);
-  }
-  if (config.copilotByokExtraBodyFields !== undefined) {
-    env.AWF_BYOK_EXTRA_BODY_FIELDS = JSON.stringify(config.copilotByokExtraBodyFields);
-  }
-  const providerSessionId = resolveProviderSessionId(config);
-  if (providerSessionId) {
-    env.AWF_PROVIDER_SESSION_ID = providerSessionId;
-  }
-
-  if (config.copilotTokenBroker) {
-    resolveCopilotBrokerRuntime(config);
-    validateCopilotBrokerTarget(env[COPILOT_ENV.API_TARGET], env[COPILOT_ENV.API_BASE_PATH]);
-    env[COPILOT_ENV.API_TARGET] ??= 'api.githubcopilot.com';
-  }
-
-  return { ...env, ...trustedServiceTargets(config) };
-}
 
 /** Uses the same effective routing values passed to the trusted sidecar. */
 export function resolveApiProxyUpstreams(config: WrapperConfig): Array<{ hostname: string; port: number; proxyOnly?: boolean }> {
@@ -129,25 +48,6 @@ export function resolveApiProxyUpstreams(config: WrapperConfig): Array<{ hostnam
     }
   }
   return upstreams;
-}
-
-function resolveProviderSessionId(config: WrapperConfig): string | undefined {
-  // Auto-derivation from GITHUB_RUN_ID was removed because the Copilot
-  // `session_id`/`x-session-id` convention causes strict OpenAI-compatible
-  // BYOK targets (e.g. Azure OpenAI) to reject every request with HTTP 400.
-  // Callers must opt in explicitly via the awf config (`apiProxy.targets.
-  // copilot.sessionId`) or by setting AWF_PROVIDER_SESSION_ID in env.
-  const value = config.copilotByokSessionId
-    ?? getConfigEnvValue(config, 'AWF_PROVIDER_SESSION_ID')
-    ?? process.env.AWF_PROVIDER_SESSION_ID;
-  const normalizedValue = value?.trim();
-  return normalizedValue || undefined;
-}
-
-function resolveOpenAiEndpointOverride(config: WrapperConfig): string | undefined {
-  return getConfigEnvValue(config, 'OPENAI_ENDPOINT_OVERRIDE')
-    ?? process.env.OPENAI_ENDPOINT_OVERRIDE?.trim()
-    ?? undefined;
 }
 
 export function resolveApiProxyShutdownTimeoutMs(config: WrapperConfig): number {
@@ -335,6 +235,7 @@ function buildModelPolicyEnv(config: WrapperConfig): Record<string, string> {
   // container starts rather than surfacing on the first Anthropic request.
   const claudeHostedWebPolicy = normalizeClaudeHostedWebPolicy(config.claudeHostedWeb);
   const codexHostedWebPolicy = normalizeCodexHostedWebPolicy(config.codexHostedWeb);
+  const geminiHostedWebPolicy = normalizeGeminiHostedWebPolicy(config.geminiHostedWeb);
 
   return {
     // Model alias configuration
@@ -356,12 +257,9 @@ function buildModelPolicyEnv(config: WrapperConfig): Record<string, string> {
     }),
     // Claude hosted web search/fetch policy (validated on the host; the sidecar
     // re-parses it at startup and fails closed if it is not a valid policy).
-    ...(claudeHostedWebPolicy && {
-      AWF_CLAUDE_HOSTED_WEB_POLICY: JSON.stringify(claudeHostedWebPolicy),
-    }),
-    ...(codexHostedWebPolicy && {
-      AWF_CODEX_HOSTED_WEB_POLICY: JSON.stringify(codexHostedWebPolicy),
-    }),
+    AWF_CLAUDE_HOSTED_WEB_POLICY: JSON.stringify(claudeHostedWebPolicy),
+    AWF_CODEX_HOSTED_WEB_POLICY: JSON.stringify(codexHostedWebPolicy),
+    AWF_GEMINI_HOSTED_WEB_POLICY: JSON.stringify(geminiHostedWebPolicy),
     // Anthropic prompt-cache optimizations
     ...(config.anthropicAutoCache && {
       AWF_ANTHROPIC_AUTO_CACHE: '1',
@@ -388,12 +286,19 @@ function buildModelRoutingEnv(config: WrapperConfig): Record<string, string> {
   if (!config.modelRoutingBootstrap) {
     throw new Error(MODEL_ROUTING_NOT_STAGED_MESSAGE);
   }
+  // The proxy reads private staged copies, never the host paths the configuration names.
+  const { adaptiveSummaryFile, ...routing } = config.modelRouting;
+  const stagedSummary = config.modelRoutingBootstrap.containerAdaptiveInputFile;
+  if (adaptiveSummaryFile !== undefined && stagedSummary === undefined) {
+    throw new Error(MODEL_ROUTING_NOT_STAGED_MESSAGE);
+  }
   return {
     AWF_ROUTING_CONFIG: JSON.stringify({
-      ...config.modelRouting,
+      ...routing,
       task: {
         conversationFile: config.modelRoutingBootstrap.containerInputFile,
       },
+      ...(adaptiveSummaryFile === undefined ? {} : { adaptiveSummaryFile: stagedSummary }),
     }),
   };
 }
@@ -407,6 +312,18 @@ function buildOidcEnv(config: WrapperConfig): Record<string, string> {
     || (getConfigEnvValue(config, 'AWF_AUTH_TYPE')?.toLowerCase())
     || getLowerCaseProcessEnvValue('AWF_AUTH_TYPE')
     || '';
+  resolveDatabricksOidcHost(config);
+  const authSettings: Record<string, string> = {};
+  for (const [provider, constants] of [['openai', OPENAI_ENV], ['anthropic', ANTHROPIC_ENV]] as const) {
+    for (const [suffix, envVar] of [['AuthHeader', constants.AUTH_HEADER], ['AuthScheme', constants.AUTH_SCHEME]] as const) {
+      const value = config[`${provider}Api${suffix}`]
+        ?? config.additionalEnv?.[envVar]
+        ?? (config.envFile ? readEnvFile(config.envFile)[envVar] : undefined)
+        ?? process.env[envVar];
+      if (suffix === 'AuthScheme') validateApiAuthScheme(value);
+      if (value !== undefined) authSettings[envVar] = value;
+    }
+  }
 
   return {
     // OIDC authentication (Azure, AWS, GCP, Anthropic)
@@ -432,13 +349,17 @@ function buildOidcEnv(config: WrapperConfig): Record<string, string> {
         .filter(([, value]) => !!value)
     ),
     // Custom auth header names for internal AI gateways
-    ...(config.openaiApiAuthHeader && { [OPENAI_ENV.AUTH_HEADER]: config.openaiApiAuthHeader }),
-    ...(config.anthropicApiAuthHeader && { [ANTHROPIC_ENV.AUTH_HEADER]: config.anthropicApiAuthHeader }),
+    ...authSettings,
     ...(config.anthropicTokenUrl && { AWF_AUTH_ANTHROPIC_TOKEN_URL: config.anthropicTokenUrl }),
     // OIDC auth config-file values override host env vars (config-file > env fallback precedence)
     ...Object.fromEntries(
       OIDC_AUTH_ENV_MAPPING
-        .filter(({ configKey }) => (config as unknown as Record<string, unknown>)[configKey])
+        .filter(({ configKey }) => {
+          const value = (config as unknown as Record<string, unknown>)[configKey];
+          return configKey === 'authDatabricksHost' || configKey === 'authDatabricksClientId'
+            ? value !== undefined
+            : !!value;
+        })
         .map(({ configKey, envVar }) => [envVar, (config as unknown as Record<string, unknown>)[configKey] as string])
     ),
     // NOTE: AWF_ANTHROPIC_TRANSFORM_FILE is intentionally NOT forwarded from the host.

@@ -28,9 +28,6 @@ func contractDocuments() map[string]map[string]any {
 			for _, scope := range TaskScopes {
 				for _, complexity := range TaskComplexities {
 					first := p.Mode == ModeRobust || p.Mode == ModeBalanced && task == TaskFix
-					if p.Goal == GoalCostSpeed {
-						first = !first
-					}
 					key := Labels{TaskType: task, Scope: scope, TaskComplexity: complexity}.Key()
 					if first {
 						reasoning = append(reasoning, key)
@@ -159,11 +156,13 @@ func checkCorpusResponse(t testing.TB, c corpusCase, status int, body []byte) {
 }
 
 // TestRoutingContractCorpusCoverage checks that case IDs are unique, that every
-// served path has a case, and that the explicit-* route cases cover every profile.
+// served path has a case, and that the explicit-* route cases cover every served
+// cost profile and retired cost-speed rejection.
 func TestRoutingContractCorpusCoverage(t *testing.T) {
 	ids := map[string]bool{}
 	paths := map[string]bool{}
 	explicit := map[Profile]bool{}
+	retiredModes := []Mode{ModeEconomy, ModeBalanced, ModeRobust}
 	for _, c := range loadCorpus(t) {
 		if ids[c.ID] {
 			t.Errorf("duplicate case ID %s", c.ID)
@@ -177,8 +176,9 @@ func TestRoutingContractCorpusCoverage(t *testing.T) {
 			if err := json.Unmarshal(c.Request, &req); err != nil {
 				t.Fatalf("%s: %v", c.ID, err)
 			}
-			if !slices.Contains(Profiles, req.Objective) {
-				t.Errorf("%s routes with %s, which isn't a profile", c.ID, req.Objective.Key())
+			retired := c.Status == 422 && req.Objective.Goal == GoalCostSpeed && slices.Contains(retiredModes, req.Objective.Mode)
+			if !slices.Contains(Profiles, req.Objective) && !retired {
+				t.Errorf("%s routes with %s, which isn't a served or retired profile", c.ID, req.Objective.Key())
 			}
 			explicit[req.Objective] = true
 		}
@@ -191,6 +191,12 @@ func TestRoutingContractCorpusCoverage(t *testing.T) {
 	for _, p := range Profiles {
 		if !explicit[p] {
 			t.Errorf("no explicit-* case routes with the %s profile", p.Key())
+		}
+	}
+	for _, mode := range retiredModes {
+		p := Profile{GoalCostSpeed, mode}
+		if !explicit[p] {
+			t.Errorf("no explicit-* case rejects the retired %s profile", p.Key())
 		}
 	}
 }

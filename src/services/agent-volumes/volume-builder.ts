@@ -1,11 +1,13 @@
 import { SslConfig } from '../../host-env';
 import { getSafeHostGid, getSafeHostUid } from '../../host-env';
+import { getRealUserHome } from '../../host-identity';
 import { logger } from '../../logger';
 import { WrapperConfig } from '../../types';
 import { FOUNDRY_ENV } from '../../api-proxy-env-constants';
 import { readEnvFile } from '../../github-env';
-import { applyHostPathPrefixToVolumes } from '../host-path-prefix';
+import { applyHostPathPrefixToVolumes, isSharedDockerHostPathPrefix } from '../host-path-prefix';
 import { buildCredentialHidingOverlays, pruneUnmountableCredentialOverlays } from './credential-hiding';
+import { buildExposedHomeSecretOverlays } from './exposed-home-secrets';
 import { createLocalSourceResolver, parseMount } from './mount-topology';
 import { ensureNestedMountpoints } from './nested-mountpoints';
 import { buildDockerSocketMount } from './docker-socket';
@@ -14,10 +16,11 @@ import { buildHomeMounts } from './home-strategy';
 import { generateHostsFileMount } from './hosts-file';
 import { buildSslMounts } from './ssl-mounts';
 import { buildSystemMounts } from './system-mounts';
-import { buildCustomVolumeMounts, buildWorkspaceMounts } from './workspace-mounts';
+import { buildCustomVolumeMounts, buildTemporaryHandoffMounts, buildWorkspaceMounts } from './workspace-mounts';
 import { applyFilesystemWritePolicy, resolveComposeFilesystemAllowWrite } from './filesystem-write-policy';
 import type { LocalSourceResolver } from './mount-topology';
 import type { NestedMountpointOptions } from './nested-mountpoints';
+import { hostExecutableRoots, protectHostExecutables } from './host-executables';
 
 interface AgentVolumesParams {
   config: WrapperConfig;
@@ -55,7 +58,7 @@ export function buildAgentVolumes(params: AgentVolumesParams): string[] {
     initSignalDir,
   } = params;
 
-  const agentVolumes: string[] = [];
+  let agentVolumes: string[] = [];
   agentVolumes.push(...(params.additionalMounts ?? []));
   agentVolumes.push(...buildWorkspaceMounts({
     config,
@@ -91,23 +94,38 @@ export function buildAgentVolumes(params: AgentVolumesParams): string[] {
     spec === '/dev/null:/host/dev/null:rw'
   ));
   const customMounts = buildCustomVolumeMounts(config.volumeMounts, config.dockerHostPathPrefix);
+  // Explicit handoffs may replace an automatic mount (notably /tmp/gh-aw on
+  // ARC/DinD). Docker rejects duplicate destinations, so retain the override.
+  const customTargets = new Set(customMounts.map((spec) => parseMount(spec)?.target).filter(Boolean));
+  agentVolumes = agentVolumes.filter((spec) => !customTargets.has(parseMount(spec)?.target));
   agentVolumes.push(...customMounts);
 
   logger.debug('Using selective mounting for security (credential files hidden)');
 
   const localCustomMounts = buildCustomVolumeMounts(config.volumeMounts, undefined, { quiet: true });
-  const localSourceRoots = new Map(
-    customMounts.map((spec, index) => [spec, localCustomMounts[index]?.split(':')[0] ?? '']),
-  );
-  // Same pairing, keyed by source root, so topology passes can map a daemon-side
-  // custom-mount source back to the runner path (or refuse to, and fail closed).
-  const customSourceRoots = new Map(
-    customMounts.map((spec, index) => [
-      spec.split(':')[0] ?? '',
-      localCustomMounts[index]?.split(':')[0] ?? '',
+  const sharedPrefix = isSharedDockerHostPathPrefix(config.dockerHostPathPrefix);
+  const localSourceRoots = new Map([
+    ...buildTemporaryHandoffMounts(config.dockerHostPathPrefix)
+      .map((spec): [string, string] => [spec, '/tmp/gh-aw']),
+    ...customMounts.map((spec, index): [string, string] =>
+      [spec, (sharedPrefix ? spec : localCustomMounts[index])?.split(':')[0] ?? '']),
+  ]);
+  if (sharedPrefix) {
+    // Shared /tmp sources name the same bytes on both sides. A translated
+    // /runner/path is therefore visible locally at /tmp/runner/path, not /runner/path.
+    for (const spec of agentVolumes) {
+      const translated = parseMount(applyHostPathPrefixToVolumes([spec], config.dockerHostPathPrefix)[0]);
+      if (translated) localSourceRoots.set(spec, translated.source);
+    }
+  }
+  // The same provenance is needed by credential masking and topology passes,
+  // not just write policy: automatic handoffs are already daemon-translated too.
+  const runnerSourceRoots = new Map(
+    [...localSourceRoots].map(([spec, localRoot]) => [
+      spec.split(':')[0] ?? '', localRoot,
     ]),
   );
-  const localSourceResolver = createLocalSourceResolver(customSourceRoots, config.dockerHostPathPrefix);
+  const localSourceResolver = createLocalSourceResolver(runnerSourceRoots, config.dockerHostPathPrefix);
   const envFileValues = config.enableApiProxy && config.envFile ? readEnvFile(config.envFile) : {};
   const foundryEnvFile = [FOUNDRY_ENV.KEY, FOUNDRY_ENV.ENTRA_TOKEN]
     .some((key) => Object.prototype.hasOwnProperty.call(envFileValues, key))
@@ -116,9 +134,14 @@ export function buildAgentVolumes(params: AgentVolumesParams): string[] {
   const credentialOverlays = buildCredentialHidingOverlays(
     effectiveHome, agentVolumes, localSourceResolver, process.env, foundryEnvFile,
   );
+  const runnerHome = getRealUserHome();
+  credentialOverlays.push(...buildExposedHomeSecretOverlays(
+    [effectiveHome, runnerHome], agentVolumes, localSourceResolver, sessionStatePath,
+    config.homeDir !== undefined && runnerHome !== effectiveHome ? runnerHome : undefined,
+  ));
   const credentialTargets = new Set(credentialOverlays.map((spec) => parseMount(spec)?.target));
   const maskedVolumes = agentVolumes.filter((spec) => !credentialTargets.has(parseMount(spec)?.target));
-  maskedVolumes.push(...credentialOverlays);
+  maskedVolumes.push(...new Set(credentialOverlays));
 
   const policyVolumes = applyFilesystemWritePolicy(
     maskedVolumes,
@@ -131,7 +154,26 @@ export function buildAgentVolumes(params: AgentVolumesParams): string[] {
   const topologyVolumes = filterBeforePruning
     ? volumeFilter(applyHostPathPrefixToVolumes(policyVolumes, config.dockerHostPathPrefix))
     : policyVolumes;
-  const prunedVolumes = pruneUnmountableCredentialOverlays(topologyVolumes, localSourceResolver);
+  const topologySourceRoots = new Map(
+    policyVolumes.flatMap(spec => {
+      const mount = parseMount(spec);
+      const translated = parseMount(applyHostPathPrefixToVolumes([spec], config.dockerHostPathPrefix)[0]);
+      return mount && translated
+        ? [[translated.source, localSourceResolver(mount.source)] as const]
+        : [];
+    }),
+  );
+  const topologySourceResolver: LocalSourceResolver = filterBeforePruning
+    ? createLocalSourceResolver(new Map(
+      [...topologySourceRoots].map(([source, local]) => [source, local ?? '']),
+    ), config.dockerHostPathPrefix)
+    : localSourceResolver;
+  const protectedVolumes = protectHostExecutables(
+    topologyVolumes,
+    hostExecutableRoots([effectiveHome, runnerHome], projectRoot),
+    topologySourceResolver,
+  );
+  const prunedVolumes = pruneUnmountableCredentialOverlays(protectedVolumes, topologySourceResolver);
 
   // A read-only bind cannot host a mountpoint runc still has to create, so any
   // internal mount nested inside one must exist up front. Derived from the final
@@ -140,7 +182,7 @@ export function buildAgentVolumes(params: AgentVolumesParams): string[] {
     prunedVolumes,
     parseInt(getSafeHostUid(), 10),
     parseInt(getSafeHostGid(), 10),
-    localSourceResolver,
+    topologySourceResolver,
     params.nestedMountpointOptions,
   );
 

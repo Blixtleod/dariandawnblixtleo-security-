@@ -2,10 +2,8 @@
 // pipeline. Each function takes an indentation string and returns a YAML step
 // block ready for splicing into a compiled lock file.
 
-import {
-  SAFE_XPIA_CONTENT,
-  copilotCliDaemonCopyStepSentinel,
-} from './workflow-patch-patterns';
+import { SAFE_XPIA_CONTENT } from './workflow-patch-patterns';
+import { copilotCliDaemonCopyStepSentinel } from './workflow-patches/engine-lifecycle-patterns';
 
 // Builds the local-install step sequence that replaces the compiled
 // "Install awf binary" step so smoke tests build and run from source.
@@ -105,7 +103,9 @@ export function buildCopilotCliDaemonCopyStep(indent: string, engineId: string):
     `${ri}  echo "GitHub Copilot CLI executable not found on PATH after installation" >&2\n` +
     `${ri}  exit 127\n` +
     `${ri}fi\n` +
-    `${ri}cp "$COPILOT_SRC" "\${RUNNER_TEMP}/gh-aw/bin/copilot"\n` +
+    `${ri}if [[ ! "$COPILOT_SRC" -ef "\${RUNNER_TEMP}/gh-aw/bin/copilot" ]]; then\n` +
+    `${ri}  cp "$COPILOT_SRC" "\${RUNNER_TEMP}/gh-aw/bin/copilot"\n` +
+    `${ri}fi\n` +
     `${ri}chmod +x "\${RUNNER_TEMP}/gh-aw/bin/copilot"\n`
   );
 }

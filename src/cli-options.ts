@@ -80,7 +80,7 @@ program
 
   .option(
     '--config <path>',
-    'Path to AWF JSON/YAML config file (use "-" to read from stdin)'
+    'Path to AWF JSON/YAML config file (use "-" for stdin; overrides AWF_CONFIG JSON environment variable)'
   )
 
   // -- Domain Filtering --
@@ -276,9 +276,19 @@ program
     []
   )
   .option(
+    '--private-host-socket-dir <path>',
+    'Trusted host socket directory that must be isolated from the agent (repeatable; local Linux Docker/runc only)',
+    collectStringArray,
+    []
+  )
+  .option(
     '--input-dir <path>',
     'Require a non-empty, readable sandbox-visible input directory before running the command (repeatable; does not grant engine scope)',
     collectStringArray
+  )
+  .option(
+    '--home <path>',
+    'Use an existing local job-scoped home instead of the runner home (Compose agents only)'
   )
   .option(
     '--container-workdir <dir>',
@@ -445,6 +455,14 @@ program
     'Custom auth header name for Anthropic requests (default: x-api-key)',
   )
   .option(
+    '--openai-api-auth-scheme <scheme>',
+    'HTTP auth scheme for OpenAI credentials (e.g. Bearer); omit to preserve default behavior',
+  )
+  .option(
+    '--anthropic-api-auth-scheme <scheme>',
+    'HTTP auth scheme for Anthropic credentials (e.g. Bearer); omit to preserve default behavior',
+  )
+  .option(
     '--gemini-api-target <host>',
     'Target hostname for Gemini API requests (default: generativelanguage.googleapis.com)',
   )
@@ -494,7 +512,7 @@ program
   )
   .option(
     '--max-ai-credits <number>',
-    'Maximum cumulative AI credits per run; -1 or 0 disables the configured budget.\n' +
+    'Maximum cumulative AI credits per run; K/M suffixes are supported. -1 or 0 disables the configured budget.\n' +
     '                                       The non-overridable 10,000-credit hard cap still applies.',
   )
   .option(

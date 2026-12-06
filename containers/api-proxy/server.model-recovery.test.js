@@ -75,24 +75,25 @@ async function reject(index, status = 400, code = 'model_not_supported') {
   await flushPromises();
 }
 
-test('prefers the available retirement suggestion and warns without request contents', async () => {
+test('recovers retired model using shared coding-tier order and warns without request contents', async () => {
   catalog.replaceRuntimeModels('copilot', [record('gpt-6-sol'), record('gpt-5.3-codex')]);
   const body = {
     model: 'copilot/gpt-5-codex', messages: [{ role: 'user', content: 'private prompt' }],
     tools: [{ type: 'function', function: { name: 'check' } }], reasoning_effort: 'high',
   };
   const { req } = await start(body);
-  expect(JSON.parse(sent())).toEqual({ ...body, model: 'gpt-5.3-codex' });
+  expect(JSON.parse(sent())).toEqual({ ...body, model: 'gpt-6-sol' });
   expect(requests[0].options.path).toBe('/v1/chat/completions');
   expect(requests[0].options.headers['content-length']).toBe(String(sent().length));
-  expect(req.awfModelFallback).toMatchObject({ requested_model: body.model, model: 'gpt-5.3-codex', reason: 'retired_model' });
+  expect(req.awfModelFallback).toMatchObject({ requested_model: body.model, model: 'gpt-6-sol', reason: 'retired_model' });
   const warnings = getStructuredLogs(logs, 'model_fallback');
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toMatchObject({
     level: 'warn', provider: 'copilot', requested_model: body.model,
-    from_model: 'gpt-5-codex', to_model: 'gpt-5.3-codex', reason: 'retired_model',
+    from_model: 'gpt-5-codex', to_model: 'gpt-6-sol', reason: 'retired_model',
   });
   expect(JSON.stringify(warnings)).not.toContain('private prompt');
+  expect(getStructuredLogs(logs, 'model_substitution_deprecated')).toHaveLength(0);
 });
 
 test('translates Codex tool-call history before testing recovery compatibility', async () => {
@@ -113,10 +114,47 @@ test('translates Codex tool-call history before testing recovery compatibility',
   });
 });
 
-test('uses deterministic compatible catalog alternatives when the suggestion is absent', async () => {
+test('uses deterministic coding-tier and wire-id order for catalog alternatives', async () => {
   catalog.replaceRuntimeModels('copilot', [record('model-2'), record('model-3'), record('model-1')]);
   await start();
-  expect(JSON.parse(sent()).model).toBe('model-3');
+  expect(JSON.parse(sent()).model).toBe('model-1');
+});
+
+test('ranks automatic recovery candidates by coding tier (standard > premium > unclassified > lightweight)', async () => {
+  catalog.replaceRuntimeModels('copilot', [
+    record('claude-haiku-4.5'),
+    record('claude-opus-5.5'),
+    record('unlisted-unclassified'),
+    record('claude-sonnet-4.6'),
+  ]);
+  await start({ model: 'gpt-5-codex', messages: [] });
+  expect(JSON.parse(sent()).model).toBe('claude-sonnet-4.6');
+});
+
+test('ranks Copilot automatic recovery candidates by recorded vendor priority within a coding tier', async () => {
+  catalog.replaceRuntimeModels('copilot', [
+    record('gemini-4-neon'),
+    record('mai-code-2'),
+    record('claude-sonnet-5.5'),
+  ]);
+  await start({ model: 'missing', messages: [] });
+  expect(JSON.parse(sent(0)).model).toBe('claude-sonnet-5.5');
+
+  catalog.replaceRuntimeModels('copilot', [
+    record('mai-code-2'),
+    record('gemini-4-neon'),
+  ]);
+  await start({ model: 'missing', messages: [] });
+  expect(JSON.parse(sent(1)).model).toBe('gemini-4-neon');
+
+  // Bundled gemini-4-hydrogen (2026-11-12) is older than mai-code-2-flash (2026-11-17),
+  // so Google only wins via vendor bucket priority.
+  catalog.replaceRuntimeModels('copilot', [
+    record('mai-code-2-flash'),
+    record('gemini-4-hydrogen'),
+  ]);
+  await start({ model: 'missing', messages: [] });
+  expect(JSON.parse(sent(2)).model).toBe('gemini-4-hydrogen');
 });
 
 test('skips an incompatible suggestion rather than stripping the requested effort', async () => {
@@ -139,6 +177,8 @@ test('recovers a concrete unavailable model but leaves valid requests byte-for-b
 
 test.each([
   ['wrong endpoint', { supportedEndpoints: ['/messages'] }, {}],
+  ['utility-only endpoint', { supportedEndpoints: ['/v1/decisions'] }, {}],
+  ['empty endpoint list', { supportedEndpoints: [] }, {}],
   ['effort', { supportedReasoningEfforts: ['low'] }, { reasoning_effort: 'high' }],
   ['tools', { capabilities: { supports: { tool_calls: false } } }, { tools: [{ type: 'function', function: { name: 'check' } }] }],
   ['native custom tools', {}, { tools: [{ type: 'custom', custom: { name: 'check' } }] }],
@@ -218,26 +258,369 @@ test.each([
 
 test.each([[400, 'model_not_supported'], [404, 'model_not_found']])(
   'recovers from upstream %s %s without an explicit chain', async (status, code) => {
-    catalog.replaceRuntimeModels('copilot', [record('primary'), record('next')]);
+    catalog.replaceRuntimeModels('copilot', [
+      record('primary'), record('claude-haiku-4.5'), record('claude-sonnet-4.6'),
+    ]);
     const { req } = await start({ model: 'primary', messages: [] });
     await reject(0, status, code);
     expect(requests).toHaveLength(2);
-    expect(JSON.parse(sent(1)).model).toBe('next');
-    expect(req.awfModelFallback).toMatchObject({ requested_model: 'primary', model: 'next', reason: 'model_not_supported' });
+    expect(JSON.parse(sent(1)).model).toBe('claude-sonnet-4.6');
+    expect(req.awfModelFallback).toMatchObject({
+      requested_model: 'primary', model: 'claude-sonnet-4.6', provider: 'copilot', reason: 'model_not_supported',
+    });
     expect(getStructuredLogs(logs, 'model_fallback')).toHaveLength(1);
   },
 );
 
-test('retains explicit configured ordering before automatic alternatives', async () => {
-  process.env.AWF_FALLBACK_MODELS = 'chosen-1,chosen-2';
-  catalog.replaceRuntimeModels('copilot', [record('primary'), record('next')]);
+test('uses the fallback source selected for the failed attempt instead of rereading the chain', async () => {
+  catalog.replaceRuntimeModels('copilot', [record('primary'), record('automatic-next')]);
   await start({ model: 'primary', messages: [] });
+  process.env.AWF_FALLBACK_MODELS = 'explicit-next';
+  await reject(0);
+  expect(requests).toHaveLength(2);
+  expect(JSON.parse(sent(1)).model).toBe('automatic-next');
+});
+
+test('treats explicit fallbackModels as exclusive without appending automatic alternatives', async () => {
+  process.env.AWF_FALLBACK_MODELS = 'chosen-1,chosen-2';
+  catalog.replaceRuntimeModels('copilot', [record('primary'), record('claude-sonnet-4.6')]);
+  const { res } = await start({ model: 'primary', messages: [] });
   await reject(0);
   expect(JSON.parse(sent(1)).model).toBe('chosen-1');
   await reject(1);
   expect(JSON.parse(sent(2)).model).toBe('chosen-2');
   await reject(2);
-  expect(JSON.parse(sent(3)).model).toBe('next');
+  expect(requests).toHaveLength(3);
+  expect(res.writeHead).toHaveBeenCalledWith(400, expect.any(Object));
+});
+
+test('returns the upstream model rejection without substitution when no fallback source is enabled', async () => {
+  load({ AWF_MODEL_FALLBACK: '{"enabled":false}' });
+  catalog.replaceRuntimeModels('copilot', [record('primary'), record('claude-sonnet-4.6')]);
+  const { req, res } = await start({ model: 'primary', messages: [] });
+  await reject(0);
+  expect(requests).toHaveLength(1);
+  expect(req.awfModelFallback).toBeUndefined();
+  expect(res.writeHead).toHaveBeenCalledWith(400, expect.any(Object));
+});
+
+test.each([
+  ['automatic recovery enabled', {}],
+  ['automatic recovery disabled (gh-aw default with fallback-models)', { AWF_MODEL_FALLBACK: '{"enabled":false}' }],
+])('uses explicit fallbackModels exclusively for pre-dispatch retired primary (%s)', async (_label, env) => {
+  load({ AWF_FALLBACK_MODELS: 'chosen-1', ...env });
+  catalog.replaceRuntimeModels('copilot', [record('gpt-6-sol'), record('chosen-1')]);
+  const { req } = await start({ model: 'gpt-5-codex', messages: [] });
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(sent(0)).model).toBe('chosen-1');
+  expect(req.awfModelFallback).toMatchObject({
+    requested_model: 'gpt-5-codex', from_model: 'gpt-5-codex', model: 'chosen-1', reason: 'retired_model',
+  });
+});
+
+test('returns retired_model with suggestion when explicit fallbackModels are exhausted pre-dispatch', async () => {
+  load({ AWF_FALLBACK_MODELS: 'disallowed-fallback', AWF_DISALLOWED_MODELS: JSON.stringify(['disallowed-fallback']) });
+  catalog.replaceRuntimeModels('copilot', [record('gpt-6-sol')]);
+  const { res } = await start({ model: 'gpt-5-codex', messages: [] });
+  expect(requests).toHaveLength(0);
+  expect(res.writeHead).toHaveBeenCalledWith(400, expect.any(Object));
+  expect(JSON.parse(res.end.mock.calls[0][0])).toEqual({
+    error: expect.objectContaining({ type: 'retired_model', suggestion: 'gpt-5.3-codex' }),
+  });
+});
+
+test('uses explicit fallbackModels exclusively for authoritative Copilot pre-dispatch unavailability', async () => {
+  load({ AWF_FALLBACK_MODELS: 'chosen-1', AWF_MODEL_FALLBACK: '{"enabled":false}' });
+  catalog.replaceRuntimeModels('copilot', [record('gpt-6-sol'), record('chosen-1')]);
+  await start({ model: 'missing-model', messages: [] });
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(sent(0)).model).toBe('chosen-1');
+});
+
+test.each([{}, { store: false }])('recovers native OpenAI streaming tool requests with ID-only records and no injected effort (%j)', async (fields) => {
+  catalog.replaceRuntimeModels('openai', [
+    { id: 'unclassified-native' },
+    { id: 'gpt-5.3-codex' },
+    { id: 'gpt-6.2-sol' },
+  ]);
+  const body = {
+    model: 'gpt-5.99',
+    input: [{ role: 'user', content: 'Fix the bug' }],
+    max_output_tokens: 4096,
+    stream: true,
+    tools: [{ type: 'function', name: 'read_file', parameters: {} }],
+    ...fields,
+  };
+  await start(body, 'openai', '/v1/responses', { host: 'api.openai.com' });
+  await reject(0, 404, 'model_not_found');
+  expect(requests).toHaveLength(2);
+  const retried = JSON.parse(sent(1));
+  expect(retried.model).toBe('gpt-6.2-sol');
+  expect(retried.reasoning).toBeUndefined();
+  expect(retried.max_output_tokens).toBe(4096);
+  expect(retried.stream).toBe(true);
+  expect(retried.tools).toEqual(body.tools);
+  expect(retried.store).toBe(fields.store);
+});
+
+describe('native OpenAI Codex recovery', () => {
+  const body = {
+    model: 'gpt-5.3-codex',
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Fix the bug' }] }],
+    tools: [{ type: 'function', name: 'read_file', parameters: { type: 'object' }, strict: false }],
+    tool_choice: 'auto',
+    parallel_tool_calls: true,
+    reasoning: { effort: 'high', summary: 'auto' },
+    text: { verbosity: 'low' },
+    store: false,
+    stream: true,
+    include: ['reasoning.encrypted_content'],
+    prompt_cache_key: 'test-session',
+    client_metadata: { session_id: 'test-session', 'x-codex-installation-id': 'test-installation' },
+  };
+
+  beforeEach(() => {
+    catalog.replaceRuntimeModels('openai', [{ id: 'gpt-6.2-sol' }]);
+  });
+
+  test('retries a stateless turn on the same endpoint, changing only the model', async () => {
+    const { bytes } = await start(body, 'openai', '/v1/responses', { host: 'api.openai.com' });
+    expect(sent()).toEqual(bytes);
+
+    await reject(0, 404, 'model_not_found');
+
+    expect(requests).toHaveLength(2);
+    expect(requests[1].options.path).toBe('/v1/responses');
+    expect(JSON.parse(sent(1))).toEqual({ ...body, model: 'gpt-6.2-sol' });
+  });
+
+  test('requires model-specific evidence for the summary and verbosity options', () => {
+    const { isRecoveryCompatible } = require('./model-recovery');
+    const { reasoning, text, ...base } = body;
+    const request = { ...base, model: 'gpt-5.99', reasoning: { effort: reasoning.effort } };
+    const candidate = { id: 'gpt-5.4-mini' };
+    const req = { awfFallbackTarget: { targetHost: 'api.openai.com', targetScheme: 'https' } };
+    expect(isRecoveryCompatible(candidate, 'openai', request, '/v1/responses', undefined, req)).toBe(true);
+    for (const options of [{ reasoning }, { text }]) {
+      expect(isRecoveryCompatible(candidate, 'openai', { ...request, ...options },
+        '/v1/responses', undefined, req)).toBe(false);
+    }
+  });
+
+  test.each([
+    ['stored response', { previous_response_id: 'resp_1' }],
+    ['stored conversation', { conversation: 'conv_1' }],
+    ['item reference', { input: [...body.input, { type: 'item_reference', id: 'msg_1' }] }],
+    ['untyped item reference', { input: [...body.input, { id: 'msg_1' }] }],
+    ['Codex parent response metadata', { client_metadata: { ...body.client_metadata, parent_response_id: 'resp_1' } }],
+    ['Codex turn state header', {}, { headers: { 'x-codex-turn-state': 'opaque' } }],
+    ['encrypted reasoning input', {
+      input: [...body.input, { type: 'reasoning', summary: [], encrypted_content: 'opaque' }],
+    }],
+    ['encrypted assistant message', {
+      input: [...body.input, { type: 'message', role: 'assistant', content: [], encrypted_content: 'opaque' }],
+    }],
+    ['unverified response include', { include: [...body.include, 'output.encrypted_content'] }],
+    ['unverified reasoning summary mode', { reasoning: { ...body.reasoning, summary: 'future' } }],
+    ['unverified text verbosity', { text: { verbosity: 'future' } }],
+  ])('does not retry a request with %s on a different model', async (_label, fields, options = {}) => {
+    const { res } = await start({ ...body, ...fields }, 'openai', '/v1/responses', { host: 'api.openai.com', ...options });
+    await reject(0, 404, 'model_not_found');
+
+    expect(requests).toHaveLength(1);
+    expect(res.writeHead).toHaveBeenCalledWith(502, expect.any(Object));
+    expect(JSON.parse(res.end.mock.calls[0][0]).error.code).toBe('model_fallback_exhausted');
+  });
+});
+
+test('recovers streaming function-tool requests on native Anthropic using ID-only /v1/models records with required max_tokens in coding-tier order', async () => {
+  catalog.replaceRuntimeModels('anthropic', [
+    { id: 'claude-haiku-4-5-20251001' },
+    { id: 'claude-sonnet-4-6' },
+  ]);
+  const body = {
+    model: 'claude-missing',
+    messages: [{ role: 'user', content: 'Fix the bug' }],
+    max_tokens: 4096,
+    stream: true,
+    tools: [{ name: 'read_file', input_schema: { type: 'object' } }],
+  };
+  await start(body, 'anthropic', '/v1/messages', { host: 'api.anthropic.com' });
+  await reject(0, 404, 'model_not_found');
+  expect(requests).toHaveLength(2);
+  const retried = JSON.parse(sent(1));
+  expect(retried.model).toBe('claude-sonnet-4-6');
+  expect(retried.max_tokens).toBe(4096);
+  expect(retried.output_config).toBeUndefined();
+});
+
+test('fails closed on native OpenAI/Anthropic ID-only records for unverified models, excessive max_tokens, and unsupported exotic content', async () => {
+  const { isRecoveryCompatible } = require('./model-recovery');
+  const nativeOpenAiReq = { awfFallbackTarget: { targetHost: 'api.openai.com', targetScheme: 'https' } };
+  expect(isRecoveryCompatible(
+    { id: 'unclassified-native' },
+    'openai',
+    { model: 'gpt-5.99', input: 'hi', stream: true },
+    '/v1/responses',
+    undefined,
+    nativeOpenAiReq,
+  )).toBe(false);
+  expect(isRecoveryCompatible(
+    { id: 'gpt-6.2-sol' },
+    'openai',
+    { model: 'gpt-5.99', input: 'hi', max_output_tokens: 5_000_000, stream: true },
+    '/v1/responses',
+    undefined,
+    nativeOpenAiReq,
+  )).toBe(false);
+  expect(isRecoveryCompatible(
+    { id: 'gpt-6.2-sol' },
+    'openai',
+    { model: 'gpt-5.99', input: [{ type: 'input_audio', data: 'abc' }], stream: true },
+    '/v1/responses',
+    undefined,
+    nativeOpenAiReq,
+  )).toBe(false);
+  // Native OpenAI Chat Completions tool recovery follows the exact reviewed features.tool_calls fact
+  // while always permitting plain streaming Chat recovery on supported models.
+  const { lookupExactModelProtocolToolCalls } = require('./model-api-mapping');
+  for (const id of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra']) {
+    const expectedTools = lookupExactModelProtocolToolCalls(id, 'openai', 'chat-completions') === 'supported';
+    expect(isRecoveryCompatible(
+      { id },
+      'openai',
+      { model: 'gpt-5.99', messages: [], stream: true, tools: [{ type: 'function', function: { name: 'read_file' } }] },
+      '/v1/chat/completions',
+      undefined,
+      nativeOpenAiReq,
+    )).toBe(expectedTools);
+    expect(isRecoveryCompatible(
+      { id },
+      'openai',
+      { model: 'gpt-5.99', messages: [{ role: 'user', content: 'hi' }], stream: true },
+      '/v1/chat/completions',
+      undefined,
+      nativeOpenAiReq,
+    )).toBe(true);
+  }
+  // Missing capacity metadata fails closed when a max_tokens limit is requested.
+  expect(isRecoveryCompatible(
+    { id: 'claude-haiku-4-5-20251001' },
+    'anthropic',
+    { model: 'claude-missing', messages: [], max_tokens: 5_000_000, stream: true },
+    '/v1/messages',
+    undefined,
+    { awfFallbackTarget: { targetHost: 'api.anthropic.com', targetScheme: 'https' } },
+  )).toBe(false);
+});
+
+test('toggles native OpenAI Chat Completions tool recovery directly from exact reviewed features.tool_calls state', () => {
+  const nativeOpenAiReq = { awfFallbackTarget: { targetHost: 'api.openai.com', targetScheme: 'https' } };
+  const toolBody = { model: 'gpt-5.99', messages: [], stream: true, tools: [{ type: 'function', function: { name: 'read_file' } }] };
+  for (const [state, expected] of [['unsupported', false], ['conditional', false], ['supported', true]]) {
+    jest.isolateModules(() => {
+      const { getModelApiMapping } = require('./model-api-mapping');
+      const chatProto = getModelApiMapping().providers.openai.modelProtocols['gpt-6.2-sol']
+        .find(item => item.protocol === 'chat_completions');
+      chatProto.features = {
+        tool_calls: state === 'conditional'
+          ? { state, condition: 'reasoning_effort=none' }
+          : { state },
+      };
+      const { isRecoveryCompatible } = require('./model-recovery');
+      expect(isRecoveryCompatible(
+        { id: 'gpt-6.2-sol' },
+        'openai',
+        toolBody,
+        '/v1/chat/completions',
+        undefined,
+        nativeOpenAiReq,
+      )).toBe(expected);
+    });
+  }
+});
+
+test('forces accept-encoding: identity when deferred explicit fallback translates Copilot Chat to Responses', async () => {
+  load({ AWF_FALLBACK_MODELS: 'responses-only', AWF_MODEL_FALLBACK: '{"enabled":false}' });
+  catalog.replaceRuntimeModels('copilot', [
+    record('responses-only', { supportedEndpoints: ['/responses'] }),
+  ]);
+  await start(
+    { model: 'gpt-5-codex', messages: [{ role: 'user', content: 'hi' }] },
+    'copilot',
+    '/v1/chat/completions',
+    { headers: { 'accept-encoding': 'gzip' } },
+  );
+  expect(requests).toHaveLength(1);
+  expect(requests[0].options.path).toBe('/v1/responses');
+  expect(requests[0].options.headers['accept-encoding']).toBe('identity');
+  expect(JSON.parse(sent(0)).model).toBe('responses-only');
+});
+
+test('defers primary model-policy guard so retired primary can reach permitted explicit fallbackModels', async () => {
+  load({
+    AWF_FALLBACK_MODELS: 'chosen-1',
+    AWF_ALLOWED_MODELS: JSON.stringify(['chosen-1']),
+    AWF_MODEL_FALLBACK: '{"enabled":false}',
+  });
+  catalog.replaceRuntimeModels('copilot', [record('chosen-1')]);
+  await start({ model: 'gpt-5-codex', messages: [{ role: 'user', content: 'hi' }] });
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(sent(0)).model).toBe('chosen-1');
+});
+
+test('does not apply pre-dispatch explicit model fallback to Decisions', async () => {
+  load({ AWF_FALLBACK_MODELS: 'chosen-1', AWF_MODEL_FALLBACK: '{"enabled":false}' });
+  catalog.replaceRuntimeModels('copilot', [record('chosen-1')]);
+  const { bytes } = await start(
+    { model: 'gpt-6-luna-decisions', input: 'allow?' },
+    'copilot',
+    '/v1/decisions',
+  );
+  expect(requests).toHaveLength(1);
+  expect(sent(0)).toEqual(bytes);
+});
+
+test('skips primary-specific Copilot wire translation when a retired primary hands off to an explicit Chat fallback', async () => {
+  load({ AWF_FALLBACK_MODELS: 'chosen-chat', AWF_MODEL_FALLBACK: '{"enabled":false}' });
+  catalog.replaceRuntimeModels('copilot', [
+    record('gpt-5-codex', { supportedEndpoints: ['/responses'] }),
+    record('chosen-chat', { supportedEndpoints: ['/chat/completions'] }),
+  ]);
+  await start({
+    model: 'gpt-5-codex',
+    messages: [{ role: 'user', content: 'hi' }],
+    response_format: { type: 'text' },
+  }, 'copilot', '/v1/chat/completions');
+  expect(requests).toHaveLength(1);
+  expect(requests[0].options.path).toBe('/v1/chat/completions');
+  expect(JSON.parse(sent(0)).model).toBe('chosen-chat');
+});
+
+test('explicit fallbackModels owns Copilot endpoint-blocked retries ahead of alias-ranked candidates', async () => {
+  load({ AWF_FALLBACK_MODELS: 'explicit' });
+  catalog.replaceRuntimeModels('copilot', [
+    record('primary', { supportedEndpoints: ['/chat/completions'] }),
+    record('alias-next', { supportedEndpoints: ['/chat/completions'] }),
+    record('explicit', { supportedEndpoints: ['/chat/completions'] }),
+  ]);
+  await start({ model: 'primary', messages: [] }, 'copilot', '/v1/chat/completions', {
+    req: { awfModelCandidates: ['primary', 'alias-next'] },
+  });
+  await reject(0, 400, 'model_endpoint_incompatible');
+  expect(requests).toHaveLength(2);
+  expect(JSON.parse(sent(1)).model).toBe('explicit');
+});
+
+test.each([400, 404])('recovers on coded %s model_endpoint_incompatible upstream rejection', async status => {
+  catalog.replaceRuntimeModels('copilot', [record('primary'), record('next')]);
+  const { req } = await start({ model: 'primary', messages: [] });
+  await reject(0, status, 'model_endpoint_incompatible');
+  expect(requests).toHaveLength(2);
+  expect(JSON.parse(sent(1)).model).toBe('next');
+  expect(req.awfModelFallback).toMatchObject({
+    requested_model: 'primary', model: 'next', reason: 'model_endpoint_incompatible',
+  });
 });
 
 test.each([401, 403, 429, 500])('does not automatically switch on upstream %s', async status => {
@@ -422,9 +805,9 @@ test.each([
     'primary',
   ],
   [
-    'family alias',
+    'explicit gpt-5 alias',
     { 'gpt-5': { patterns: ['copilot/gpt-5.3-codex'], fallback: false } },
-    { model: 'gpt-5.4', messages: [] },
+    { model: 'gpt-5', messages: [] },
     'gpt-5.3-codex',
   ],
   [
@@ -612,14 +995,27 @@ test('bounded assessment blocks deeply nested automatic replacement but leaves t
   expect(sent()).toEqual(bytes);
 });
 
-test('pre-dispatch recovery and later fallback retain the same original native model identity', async () => {
-  load({ AWF_FALLBACK_MODELS: 'other' });
-  catalog.replaceRuntimeModels('copilot', [record('gpt-5.3-codex'), record('other')]);
+test('pre-dispatch explicit fallback and later retry retain the same original native model identity', async () => {
+  load({ AWF_FALLBACK_MODELS: 'first-fallback,other' });
+  catalog.replaceRuntimeModels('copilot', [record('gpt-5.3-codex'), record('first-fallback'), record('other')]);
   const observe = jest.fn();
   await start({ model: 'copilot/gpt-5-codex', messages: [] }, 'copilot', '/chat/completions', {
     req: { awfObserveModelDecision: observe },
   });
   await reject(0, 503, 'overloaded');
+  expect(requests).toHaveLength(2);
+  expect(observe.mock.calls.map(([r]) => [r.model, r.originModel])).toEqual([
+    ['first-fallback', 'gpt-5-codex'], ['other', 'gpt-5-codex'],
+  ]);
+});
+
+test('pre-dispatch automatic recovery and later upstream recovery retain the same original native model identity', async () => {
+  catalog.replaceRuntimeModels('copilot', [record('gpt-5.3-codex'), record('other')]);
+  const observe = jest.fn();
+  await start({ model: 'copilot/gpt-5-codex', messages: [] }, 'copilot', '/chat/completions', {
+    req: { awfObserveModelDecision: observe },
+  });
+  await reject(0, 400, 'model_not_supported');
   expect(requests).toHaveLength(2);
   expect(observe.mock.calls.map(([r]) => [r.model, r.originModel])).toEqual([
     ['gpt-5.3-codex', 'gpt-5-codex'], ['other', 'gpt-5-codex'],
@@ -709,51 +1105,210 @@ test('pre-dispatch assessment retains runtime pins across an asynchronous transf
   });
 });
 
-test('real nested initial family fallback skips incompatible wire routing and sends the next already-ranked model', async () => {
-  load({ AWF_MODEL_ALIASES: JSON.stringify({ models: { outer: ['gpt-5.9', 'copilot/gpt-4.1'] } }) });
+test('unavailable gpt-5.99 fails closed when modelFallback.enabled is false even with a gpt-5 alias installed', async () => {
+  load({
+    AWF_MODEL_FALLBACK: JSON.stringify({ enabled: false }),
+    AWF_MODEL_ALIASES: JSON.stringify({ models: { 'gpt-5': ['copilot/gpt-5*'] } }),
+  });
   catalog.replaceRuntimeModels('copilot', [
-    record('gpt-5.4', { supportedEndpoints: ['/responses'] }),
-    record('gpt-4.1', { supportedEndpoints: ['/chat/completions'] }),
+    record('gpt-5.2', { supportedEndpoints: ['/chat/completions'] }),
+    record('gpt-5.4', { supportedEndpoints: ['/chat/completions'] }),
   ]);
-  const { makeModelBodyTransform } = require('./model-config');
-  const refresh = jest.fn(async () => {});
-  const transform = makeModelBodyTransform('copilot', { copilot: ['gpt-5.4', 'gpt-4.1'] },
-    refresh, null, catalog.getRuntimeModels, true);
-  const observe = jest.fn();
-  const body = { model: 'outer', messages: [{ role: 'developer', content: 'PRIVATE_RULES' }, { role: 'user', content: 'hi' }] };
-  const { req } = await start(body, 'copilot', '/chat/completions', {
-    transform, req: { awfObserveModelDecision: observe },
-  });
+  const transform = require('./model-config').makeModelBodyTransform(
+    'copilot', { copilot: ['gpt-5.2', 'gpt-5.4'] }, async () => {}, null, catalog.getRuntimeModels, true,
+  );
+  const { res } = await start(
+    { model: 'gpt-5.99', messages: [{ role: 'user', content: 'hi' }] },
+    'copilot', '/chat/completions', { transform },
+  );
   expect(requests).toHaveLength(1);
-  expect(JSON.parse(sent())).toEqual({ ...body, model: 'gpt-4.1' });
-  expect(requests[0].options.path).toBe('/chat/completions');
-  expect(req.awfResolverFallback).toMatchObject({
-    provider: 'copilot', originalModel: 'outer', fromModel: 'outer', model: 'gpt-5.4',
-    candidates: ['gpt-5.4', 'gpt-4.1'],
-  });
-  expect(Object.isFrozen(req.awfResolverFallback.candidates)).toBe(true);
-  expect(observe.mock.calls.map(([r]) => [r.model, r.outcome])).toEqual([
-    ['gpt-5.4', 'skipped'], ['gpt-4.1', 'accepted'],
-  ]);
-  expect(refresh).not.toHaveBeenCalled();
-  expect(JSON.stringify(observe.mock.calls)).not.toContain('PRIVATE_RULES');
+  expect(JSON.parse(sent(0)).model).toBe('gpt-5.99');
+  await reject(0, 404, 'model_not_found');
+  expect(requests).toHaveLength(1);
+  expect(res.writeHead).toHaveBeenCalledWith(404, expect.any(Object));
 });
 
-test('initial automatic fallback exhaustion sends the existing 400 without inference', async () => {
-  load({ AWF_MODEL_ALIASES: JSON.stringify({ models: { outer: ['gpt-5.9'] } }) });
-  catalog.replaceRuntimeModels('copilot', [record('gpt-5.4', { supportedEndpoints: ['/responses'] })]);
-  const transform = require('./model-config').makeModelBodyTransform('copilot', { copilot: ['gpt-5.4'] },
-    async () => {}, null, catalog.getRuntimeModels, true);
-  const observe = jest.fn();
-  const { res } = await start({ model: 'outer', messages: [
-    { role: 'developer', content: 'rule' }, { role: 'user', content: 'hello' },
-  ] }, 'copilot', '/chat/completions', { transform, req: { awfObserveModelDecision: observe } });
-  expect(requests).toHaveLength(0);
-  expect(res.writeHead).toHaveBeenCalledWith(400, expect.any(Object));
-  expect(JSON.parse(res.end.mock.calls[0][0]).error.code).toBe('model_recovery_exhausted');
-  expect(observe.mock.calls.map(([r]) => [r.model, r.outcome])).toEqual([
-    ['gpt-5.4', 'skipped'], [null, 'exhausted'],
+test('unavailable gpt-5.99 recovers via coding-tier order when modelFallback.enabled is true even with a gpt-5 alias installed', async () => {
+  load({
+    AWF_MODEL_FALLBACK: JSON.stringify({ enabled: true, strategy: 'middle_power' }),
+    AWF_MODEL_ALIASES: JSON.stringify({ models: { 'gpt-5': ['copilot/gpt-5*'] } }),
+  });
+  // gpt-5.2 is the only gpt-5.* model, while claude-sonnet-4.6 is a newer standard-tier
+  // model and gpt-4.1 would have been the legacy middle_power median. 08a coding-tier
+  // recovery should select claude-sonnet-4.6 rather than rewriting via the gpt-5 alias
+  // or legacy middle_power median.
+  catalog.replaceRuntimeModels('copilot', [
+    record('gpt-5.2', { supportedEndpoints: ['/chat/completions'] }),
+    record('gpt-4.1', { supportedEndpoints: ['/chat/completions'] }),
+    record('claude-sonnet-4.6', { supportedEndpoints: ['/chat/completions'] }),
   ]);
+  const transform = require('./model-config').makeModelBodyTransform(
+    'copilot', { copilot: ['gpt-5.2', 'gpt-4.1', 'claude-sonnet-4.6'] }, async () => {},
+    null, catalog.getRuntimeModels, true,
+  );
+  const { req } = await start(
+    { model: 'gpt-5.99', messages: [{ role: 'user', content: 'hi' }] },
+    'copilot', '/chat/completions', { transform },
+  );
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(sent(0)).model).toBe('claude-sonnet-4.6');
+  expect(req.awfModelFallback).toMatchObject({
+    requested_model: 'gpt-5.99',
+    from_model: 'gpt-5.99',
+    model: 'claude-sonnet-4.6',
+    reason: 'model_unavailable',
+  });
+});
+
+test('explicit gpt-5 alias still resolves through its alias when modelFallback.enabled is false', async () => {
+  load({
+    AWF_MODEL_FALLBACK: JSON.stringify({ enabled: false }),
+    AWF_MODEL_ALIASES: JSON.stringify({ models: { 'gpt-5': ['copilot/gpt-5*'] } }),
+  });
+  catalog.replaceRuntimeModels('copilot', [
+    record('gpt-5.2', { supportedEndpoints: ['/chat/completions'] }),
+    record('gpt-5.4', { supportedEndpoints: ['/chat/completions'] }),
+  ]);
+  const transform = require('./model-config').makeModelBodyTransform(
+    'copilot', { copilot: ['gpt-5.2', 'gpt-5.4'] }, async () => {}, null, catalog.getRuntimeModels, true,
+  );
+  const { req } = await start(
+    { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
+    'copilot', '/chat/completions', { transform },
+  );
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(sent(0)).model).toBe('gpt-5.4');
+  expect(req.awfModelFallback).toBeUndefined();
+});
+
+test('model-less custom gateway requests resolve via apiProxy.models[""] when modelFallback.enabled is false', async () => {
+  load({
+    AWF_MODEL_FALLBACK: JSON.stringify({ enabled: false }),
+    AWF_MODEL_ALIASES: JSON.stringify({ models: { '': ['openai/gateway-model'] } }),
+  });
+  catalog.replaceRuntimeModels('openai', [record('gateway-model', { supportedEndpoints: ['/chat/completions'] })]);
+  const transform = require('./model-config').makeModelBodyTransform(
+    'openai', { openai: ['gateway-model'] }, async () => {}, null, catalog.getRuntimeModels,
+  );
+  await start(
+    { messages: [{ role: 'user', content: 'hi' }] },
+    'openai', '/chat/completions', { transform, host: 'gateway.example.com' },
+  );
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(sent(0)).model).toBe('gateway-model');
+});
+
+test('unresolved strict alias with fallback: false still disables automatic runtime recovery', async () => {
+  load({
+    AWF_MODEL_ALIASES: JSON.stringify({
+      models: { strict: { patterns: ['gpt-5.99'], fallback: false } },
+    }),
+  });
+  catalog.replaceRuntimeModels('copilot', [
+    record('claude-sonnet-4.6', { supportedEndpoints: ['/chat/completions'] }),
+  ]);
+  const transform = require('./model-config').makeModelBodyTransform(
+    'copilot', { copilot: ['claude-sonnet-4.6'] }, async () => {}, null, catalog.getRuntimeModels, true,
+  );
+  const { req, res } = await start(
+    { model: 'strict', messages: [{ role: 'user', content: 'hi' }] },
+    'copilot', '/chat/completions', { transform },
+  );
+  expect(req.awfModelRecoveryDisabled).toBe(true);
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(sent(0)).model).toBe('strict');
+  await reject(0, 404, 'model_not_found');
+  expect(requests).toHaveLength(1);
+  expect(res.writeHead).toHaveBeenCalledWith(404, expect.any(Object));
+});
+
+test.each([false, true])('Copilot Chat auto honors policy without inheriting an unused alias fallback flag (opt-in=%s)', async allowAuto => {
+  load({
+    ...(allowAuto ? { AWF_ALLOWED_MODELS: '["auto"]' } : {}),
+    AWF_MODEL_ALIASES: JSON.stringify({
+      models: { auto: { patterns: ['copilot/gpt-5.4'], fallback: false } },
+    }),
+  });
+  catalog.replaceRuntimeModels('copilot', [
+    record('gpt-5.4', { supportedEndpoints: ['/chat/completions'] }),
+  ]);
+  const transform = require('./model-config').makeModelBodyTransform(
+    'copilot', { copilot: ['gpt-5.4'] }, async () => {}, null, catalog.getRuntimeModels, true,
+  );
+  const { req, res } = await start(
+    { model: 'auto', messages: [{ role: 'user', content: 'hi' }] },
+    'copilot', '/chat/completions', { transform, host: 'custom.example.com' },
+  );
+  expect(req.awfModelRecoveryDisabled).toBeUndefined();
+  if (allowAuto) {
+    expect(requests).toHaveLength(1);
+    expect(JSON.parse(sent(0)).model).toBe('auto');
+  } else {
+    expect(requests).toHaveLength(0);
+    expect(res.writeHead).toHaveBeenCalledWith(403, expect.any(Object));
+    expect(JSON.parse(res.end.mock.calls[0][0]).error).toMatchObject({
+      type: 'model_policy_violation', reason: 'dynamic_model_unverifiable',
+    });
+  }
+});
+
+test('concurrent alias misses both await the in-flight refresh before cooldown activates', async () => {
+  load({
+    AWF_MODEL_ALIASES: JSON.stringify({
+      models: { strict: { patterns: ['copilot/gpt-5.4'], fallback: false } },
+    }),
+  });
+  const cached = { copilot: [] };
+  let finishRefresh;
+  let pendingRefresh = null;
+  const refresh = jest.fn(() => {
+    if (!pendingRefresh) {
+      pendingRefresh = new Promise(resolve => {
+        finishRefresh = () => {
+          cached.copilot = ['gpt-5.4'];
+          catalog.replaceRuntimeModels('copilot', [record('gpt-5.4', { supportedEndpoints: ['/chat/completions'] })]);
+          resolve();
+        };
+      });
+    }
+    return pendingRefresh;
+  });
+  const transform = require('./model-config').makeModelBodyTransform(
+    'copilot', cached, refresh, null, catalog.getRuntimeModels, true,
+  );
+  const body = Buffer.from(JSON.stringify({ model: 'strict', messages: [] }));
+  const first = transform(body, { method: 'POST', url: '/chat/completions' });
+  const second = transform(body, { method: 'POST', url: '/chat/completions' });
+  finishRefresh();
+  const [res1, res2] = await Promise.all([first, second]);
+  expect(JSON.parse(res1.toString('utf8')).model).toBe('gpt-5.4');
+  expect(JSON.parse(res2.toString('utf8')).model).toBe('gpt-5.4');
+});
+
+test('sequential unavailable gpt-5.99 misses reuse the refreshed catalogue during cooldown instead of refetching every turn', async () => {
+  load({
+    AWF_MODEL_ALIASES: JSON.stringify({ models: { 'gpt-5': ['copilot/gpt-5*'] } }),
+  });
+  catalog.replaceRuntimeModels('copilot', [
+    record('gpt-5.2', { supportedEndpoints: ['/chat/completions'] }),
+    record('claude-sonnet-4.6', { supportedEndpoints: ['/chat/completions'] }),
+  ]);
+  const refresh = jest.fn(async () => {});
+  const transform = require('./model-config').makeModelBodyTransform(
+    'copilot', { copilot: ['gpt-5.2', 'claude-sonnet-4.6'] }, refresh, null, catalog.getRuntimeModels, true,
+  );
+  await start(
+    { model: 'gpt-5.99', messages: [{ role: 'user', content: 'turn 1' }] },
+    'copilot', '/chat/completions', { transform },
+  );
+  await start(
+    { model: 'gpt-5.99', messages: [{ role: 'user', content: 'turn 2' }] },
+    'copilot', '/chat/completions', { transform },
+  );
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(requests).toHaveLength(2);
+  expect(JSON.parse(sent(0)).model).toBe('claude-sonnet-4.6');
+  expect(JSON.parse(sent(1)).model).toBe('claude-sonnet-4.6');
 });
 
 test('an explicitly authorized initial alias remains a direct primary request', async () => {
@@ -762,35 +1317,11 @@ test('an explicitly authorized initial alias remains a direct primary request', 
   const transform = require('./model-config').makeModelBodyTransform('copilot', { copilot: ['gpt-5.4'] },
     async () => {}, null, catalog.getRuntimeModels, true);
   const observe = jest.fn();
-  const { req } = await start({ model: 'outer', messages: [
+  await start({ model: 'outer', messages: [
     { role: 'developer', content: 'rule' }, { role: 'user', content: 'hello' },
   ] }, 'copilot', '/chat/completions', { transform, req: { awfObserveModelDecision: observe } });
   expect(requests).toHaveLength(1);
   expect(requests[0].options.path).toBe('/responses');
   expect(JSON.parse(sent()).instructions).toBe('rule');
-  expect(req.awfResolverFallback).toBeUndefined();
   expect(observe).not.toHaveBeenCalled();
-});
-
-test('real OpenAI synthesized middle-power fallback is marked and rejects unverified effort before inference', async () => {
-  load({ AWF_MODEL_ALIASES: JSON.stringify({ models: { direct: ['openai/gpt-5.4'] } }) });
-  const ids = ['gpt-5.4', 'gpt-4.1', 'gpt-3.5-turbo'];
-  catalog.replaceRuntimeModels('openai', ids.map(id => record(id, {
-    supportedEndpoints: ['/chat/completions'], supportedReasoningEfforts: ['future-effort'],
-  })));
-  const refresh = jest.fn(async () => {});
-  const transform = require('./model-config').makeModelBodyTransform('openai', { openai: ids },
-    refresh, null, catalog.getRuntimeModels);
-  const observe = jest.fn();
-  const { req, res } = await start({ model: 'missing', messages: [], reasoning_effort: 'future-effort' },
-    'openai', '/chat/completions', { transform, host: 'api.openai.com', req: { awfObserveModelDecision: observe } });
-  expect(requests).toHaveLength(0);
-  expect(JSON.parse(res.end.mock.calls[0][0]).error.code).toBe('model_recovery_exhausted');
-  expect(req.awfResolverFallback).toMatchObject({ originalModel: 'missing', model: 'gpt-4.1' });
-  expect(res.writeHead).toHaveBeenCalledWith(400, expect.any(Object));
-  expect(JSON.parse(res.end.mock.calls[0][0]).error.code).toBe('model_recovery_exhausted');
-  expect(observe.mock.calls.map(([r]) => [r.model, r.outcome])).toEqual([
-    ['gpt-4.1', 'skipped'], [null, 'exhausted'],
-  ]);
-  expect(refresh).toHaveBeenCalledTimes(1);
 });

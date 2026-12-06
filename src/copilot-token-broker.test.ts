@@ -5,7 +5,7 @@ import {
   resolveCopilotBrokerRuntime, resolveCopilotBrokerUpstreams,
 } from './copilot-token-broker';
 import { OIDC_AUTH_ENV_VARS } from './api-proxy-env-constants';
-import { buildApiProxyBaseEnv } from './services/api-proxy-env-config';
+import { buildApiProxyBaseEnv, buildProviderTargetEnv } from './services/api-proxy-env-config';
 import { buildAgentEnvironment } from './services/agent-environment/environment-builder';
 import { buildCopilotCredentialEnv } from './services/credentials/copilot-credential-env';
 import { generateSquidConfig, generatePolicyManifest } from './squid-config';
@@ -70,7 +70,7 @@ it('maps only an explicit boolean opt-in, with no URL config surface', () => {
 it('builds actual CLI broker configuration without implicit fallback or routing defaults', () => {
   program.parse(['node', 'awf', '--copilot-token-broker', '--', 'true']);
   const config = buildConfig(buildMinimalBuildConfigInput({
-    options: { ...program.opts(), enableApiProxy: true, workDir: root },
+    options: { ...program.opts(), keepContainers: false, enableApiProxy: true, workDir: root },
   }));
   expect(config.copilotTokenBroker).toBe(true);
   expect(config.modelFallback).toBeUndefined();
@@ -88,6 +88,14 @@ it('preserves exact runtime URL and immutable host bootstrap/context', () => {
   process.env.GH_AW_TOKEN_BROKER_URL = 'https://changed.example.com';
   expect(buildApiProxyBaseEnv(config, network)).toEqual(first);
   expect(Object.isFrozen(resolveCopilotBrokerRuntime(config)?.environment)).toBe(true);
+});
+
+it('defaults the broker target without adding private bootstrap values to target routing', () => {
+  const targets = buildProviderTargetEnv(makeConfig());
+  expect(targets.COPILOT_API_TARGET).toBe('api.githubcopilot.com');
+  for (const name of [...COPILOT_BROKER_PRIVATE_ENV, ...COPILOT_BROKER_CONTEXT_ENV]) {
+    expect(targets[name]).toBeUndefined();
+  }
 });
 
 it.each(Object.keys(runtime))('requires host runtime %s even with explicit sandbox env', name => {
@@ -141,9 +149,9 @@ it.each([
   };
   const squid = generateSquidConfig(squidConfig);
   expect(buildApiProxyBaseEnv(config, network).GH_AW_TOKEN_BROKER_URL).toBe(url);
-  expect(squid).toContain(`acl api_upstream_0_host dst ${cidr}`);
-  expect(squid).toContain(`acl api_broker_tls_0_host dst ${cidr}`);
-  expect(squid).toContain(`acl api_broker_log_0_destination dst ${cidr}`);
+  expect(squid).toContain(`acl api_upstream_0_host dst -n ${cidr}`);
+  expect(squid).toContain(`acl api_broker_tls_0_host dst -n ${cidr}`);
+  expect(squid).toContain(`acl api_broker_log_0_destination dst -n ${cidr}`);
   expect(squid).toContain(`acl api_broker_log_0_source src ${network.proxyIp}/32`);
   expect(squid).toContain('acl api_broker_log_0_private all-of api_broker_log_0_source api_broker_log_0_destination api_broker_log_0_port');
   for (const line of squid.split('\n').filter(value => value.startsWith('access_log '))) {

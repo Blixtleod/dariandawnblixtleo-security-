@@ -9,7 +9,7 @@ describe('routing configuration', () => {
 
   it('returns a closed immutable copy', () => {
     const input = {
-      objective: { goal: 'cost-speed', mode: 'robust' },
+      objective: { goal: 'cost', mode: 'robust' },
       task: { conversationFile: '/tmp/gh-aw/conversation.json' },
     };
 
@@ -52,6 +52,19 @@ describe('routing configuration', () => {
     }
   });
 
+  it.each(['auto', 'economy', 'balanced', 'robust'])('preserves cost/%s and rejects cost-speed without aliasing', mode => {
+    const input = {
+      objective: { goal: 'cost', mode },
+      task: { conversationFile: '/tmp/gh-aw/conversation.json' },
+    };
+
+    expect(parseRoutingConfig(JSON.stringify(input)).objective).toEqual(input.objective);
+    expect(() => parseRoutingConfig(JSON.stringify({
+      ...input,
+      objective: { goal: 'cost-speed', mode },
+    }))).toThrow('routing.objective.goal is not supported');
+  });
+
   it('preserves a distinct non-empty candidate list', () => {
     const input = {
       candidateModels: ['  github-copilot/gpt-5*  '],
@@ -82,5 +95,101 @@ describe('routing configuration', () => {
       .toThrow('routing.provider is not supported');
     expect(() => parseRoutingConfig(JSON.stringify({ ...base, provider: null })))
       .toThrow('routing.provider is not supported');
+  });
+
+  it('accepts an adaptive summary path and rejects a blank one', () => {
+    const base = { objective: { goal: 'cost', mode: 'balanced' }, task: { conversationFile: '/private/task' } };
+    const parse = fields => parseRoutingConfig(JSON.stringify({ ...base, ...fields }));
+    expect(parse({ adaptiveSummaryFile: '/run/awf-routing/input/adaptive-summary.json' }).adaptiveSummaryFile)
+      .toBe('/run/awf-routing/input/adaptive-summary.json');
+    expect(parse({})).not.toHaveProperty('adaptiveSummaryFile');
+    for (const adaptiveSummaryFile of ['', ' ', 3, null]) {
+      expect(() => parse({ adaptiveSummaryFile })).toThrow('routing.adaptiveSummaryFile must be a nonblank string');
+    }
+  });
+
+  it('accepts an explicit bounded integer topK without enabling a manual model override', () => {
+    const base = { objective: { goal: 'cost', mode: 'balanced' }, task: { conversationFile: '/private/task' } };
+    const parse = fields => parseRoutingConfig(JSON.stringify({ ...base, ...fields }));
+    expect(parse({})).not.toHaveProperty('topK');
+    expect(() => parse({ topK: 3, excludedModels: ['openai/model-a'] })).toThrow('routing.excludedModels is not supported');
+    for (const topK of [1, 3, 32]) {
+      expect(parse({ topK }).topK).toBe(topK);
+    }
+    for (const topK of [0, -1, 33, 1.5, '3', null, true]) {
+      expect(() => parse({ topK })).toThrow('routing.topK');
+    }
+  });
+
+  it('accepts an optional unique list of canonical engine endpoints and rejects invalid values', () => {
+    const base = { objective: { goal: 'cost', mode: 'balanced' }, task: { conversationFile: '/private/task' } };
+    const parse = fields => parseRoutingConfig(JSON.stringify({ ...base, ...fields }));
+    expect(parse({})).not.toHaveProperty('endpoints');
+
+    for (const endpoints of [
+      ['/responses'],
+      ['/v1/messages'],
+      ['/responses', '/chat/completions'],
+      ['/v1/messages', '/responses', '/chat/completions'],
+    ]) {
+      const parsed = parse({ endpoints });
+      expect(parsed.endpoints).toEqual(endpoints);
+      expect(Object.isFrozen(parsed.endpoints)).toBe(true);
+    }
+
+    for (const endpoints of [[], null, '/responses', {}]) {
+      expect(() => parse({ endpoints })).toThrow('routing.endpoints must be a non-empty array');
+    }
+    for (const endpoints of [
+      ['/v1/decisions'],
+      ['responses'],
+      [' /responses '],
+      ['/RESPONSES'],
+      [123],
+      [null],
+    ]) {
+      expect(() => parse({ endpoints })).toThrow('routing.endpoints[0] must be one of');
+    }
+    expect(() => parse({ endpoints: ['/responses', '/responses'] }))
+      .toThrow('routing.endpoints must not contain duplicates');
+  });
+
+  it('accepts optional supportedEfforts and allowNoEffort and rejects invalid values', () => {
+    const base = { objective: { goal: 'cost', mode: 'balanced' }, task: { conversationFile: '/private/task' } };
+    const parse = fields => parseRoutingConfig(JSON.stringify({ ...base, ...fields }));
+    expect(parse({})).not.toHaveProperty('supportedEfforts');
+    expect(parse({})).not.toHaveProperty('allowNoEffort');
+
+    for (const supportedEfforts of [
+      ['low', 'medium', 'high'],
+      ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      ['medium'],
+    ]) {
+      const parsed = parse({ supportedEfforts });
+      expect(parsed.supportedEfforts).toEqual(supportedEfforts);
+      expect(Object.isFrozen(parsed.supportedEfforts)).toBe(true);
+    }
+
+    expect(parse({ allowNoEffort: true }).allowNoEffort).toBe(true);
+    expect(parse({ allowNoEffort: false }).allowNoEffort).toBe(false);
+
+    for (const supportedEfforts of [[], null, 'medium', {}]) {
+      expect(() => parse({ supportedEfforts })).toThrow('routing.supportedEfforts must be a non-empty array');
+    }
+    for (const supportedEfforts of [
+      ['ultra'],
+      ['LOW'],
+      [' low '],
+      [123],
+      [null],
+    ]) {
+      expect(() => parse({ supportedEfforts })).toThrow('routing.supportedEfforts[0] must be one of');
+    }
+    expect(() => parse({ supportedEfforts: ['medium', 'medium'] }))
+      .toThrow('routing.supportedEfforts must not contain duplicates');
+
+    for (const allowNoEffort of ['true', 'false', 1, 0, null, []]) {
+      expect(() => parse({ allowNoEffort })).toThrow('routing.allowNoEffort must be a boolean');
+    }
   });
 });

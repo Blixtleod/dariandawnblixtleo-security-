@@ -214,7 +214,7 @@ test('discovery identities are cached per request and rebuilt when its records s
   expect(replacementId).toHaveBeenCalledTimes(1);
 });
 
-test('a rejected default alias is blocked when the request omits its model', () => {
+test('an unverifiable model is blocked before a default alias harness rejection', () => {
   eligibility.proxyEligibilityStore.replaceTrustedEvidence(evidence());
   const req = makeReq('/chat/completions');
   req.awfRequestContext = { purpose: 'routing_classification' };
@@ -230,8 +230,10 @@ test('a rejected default alias is blocked when the request omits its model', () 
     body: Buffer.from('{"messages":[]}'), provider: 'copilot', req, res,
     requestId: 'default-alias-rejection', startTime: Date.now(), span: {}, inboundBytes: 15,
   })).toBe(true);
-  expect(res.writeHead).toHaveBeenCalledWith(400, expect.any(Object));
-  expect(JSON.parse(res.end.mock.calls[0][0]).error.code).toBe('model_harness_incompatible');
+  expect(res.writeHead).toHaveBeenCalledWith(403, expect.any(Object));
+  expect(JSON.parse(res.end.mock.calls[0][0]).error).toMatchObject({
+    type: 'model_policy_violation', reason: 'model_unverifiable',
+  });
 });
 
 test.each([true, false])('real HTTP alias exhaustion cannot become unrelated preflight recovery (harness constrained=%s)', async constrained => {
@@ -722,25 +724,24 @@ test.each([
   expect(state.blocked).toBe(true);
 });
 
-test('admission continues to a genuine compatible sibling but retains fallback for genuinely missing aliases', () => {
+test('admission continues to a genuine compatible sibling and returns null for genuinely missing aliases', () => {
   const { resolveModel } = require('./model-resolver');
   const req = { awfEligibility: eligibility.createProxyEligibilityStore(evidence('gpt-6-sol', 'openai')).pin() };
   const inventory = { openai: ['gpt-6-sol', 'gpt-5.3-codex'] };
   expect(resolveModel('coding', { coding: ['openai/gpt-6-sol', 'openai/gpt-5.3-codex'] },
     inventory, 'openai', [], undefined, null, true, { blocked: false }, req))
-    .toMatchObject({ resolvedModel: 'gpt-5.3-codex', fallback: { activated: false } });
+    .toMatchObject({ resolvedModel: 'gpt-5.3-codex' });
   expect(resolveModel('coding', { coding: ['openai/missing-*'] },
     inventory, 'openai', [], undefined, null, true, { blocked: false }, req))
-    .toMatchObject({ resolvedModel: 'gpt-5.3-codex', fallback: { activated: true } });
+    .toBeNull();
 });
 
-test('harness rejection of genuine family-version matches cannot synthesize an unrelated replacement', () => {
+test('unavailable gpt-5.<minor> does not synthesize an unrelated replacement regardless of sibling harness constraints', () => {
   const { resolveModel } = require('./model-resolver');
   const req = { awfEligibility: eligibility.createProxyEligibilityStore(evidence('gpt-5.9', 'openai')).pin() };
   const state = { blocked: false };
   expect(resolveModel('gpt-5.8', {}, { openai: ['gpt-5.9', 'unrelated'] },
     'openai', [], undefined, null, true, state, req)).toBeNull();
-  expect(state.blocked).toBe(true);
 });
 
 test('advertised display-name selection checks shared eligibility and rejects through the ordered HTTP guard', async () => {

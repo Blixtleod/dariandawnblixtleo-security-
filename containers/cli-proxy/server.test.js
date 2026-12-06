@@ -25,6 +25,8 @@ const {
 } = require('./security');
 const { runGhCommand } = require('./gh-runner');
 const { requestHandler } = require('./server');
+const { createShimHandler } = require('./gh-http-shim');
+const { GitHubApiPointLimiter } = require('./github-api-point-limiter');
 const ghExecutable = process.env.AWF_TEST_GH_CLI || 'gh';
 const pinnedGhVersion = fs.readFileSync(path.join(__dirname, 'Dockerfile'), 'utf8')
   .match(/^ARG GH_VERSION=(\S+)$/m)?.[1];
@@ -192,6 +194,24 @@ process.stdout.write('inert gh fixture\\n');
       expect(fs.readFileSync(recordPath, 'utf8')).toBe(before);
     });
 
+    it.each([
+      ['gist', 'create', '/app/security.js'],
+      ['gist', 'new', '--', 'security.js'],
+      ['gist', 'edit', 'abc123', '--add', '/app/security.js'],
+      ['gist', 'edit', 'abc123', '--filename', 'x', '/app/security.js'],
+      ['release', 'upload', 'v1', '-'],
+      ['release', 'create', 'v1', 'security.js#label'],
+      ['release', 'new', 'v1', '-dFsecurity.js'],
+      ['release', 'edit', 'v1', '-F', '/app/security.js'],
+      ['issue', 'comment', '1', '-eF/app/security.js'],
+      ['api', '-iFbody=@/app/security.js', 'repos/owner/repo'],
+    ])('never dispatches positional or shorthand file inputs %j', async (...args) => {
+      const before = fs.readFileSync(recordPath, 'utf8');
+      const response = await postExec({ args });
+      expect(response.statusCode).toBe(403);
+      expect(fs.readFileSync(recordPath, 'utf8')).toBe(before);
+    });
+
     it.each(allowedInvocations.map((args) => [args]))('dispatches allowed argv unchanged %j', async (args) => {
       fs.writeFileSync(recordPath, '');
       expect(await postExec({ args })).toEqual({
@@ -200,6 +220,158 @@ process.stdout.write('inert gh fixture\\n');
       });
       expect(fs.readFileSync(recordPath, 'utf8')).toBe(`${JSON.stringify(args)}\n`);
     });
+  });
+});
+
+describe('POST /exec HTTP point budgets (real gh, local upstream)', () => {
+  let directory;
+  let originalEnv;
+  let upstream;
+  let shim;
+  let forwarded;
+  let pointLimiter;
+  let upstreamData;
+
+  beforeEach(async () => {
+    originalEnv = process.env;
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-gh-points-'));
+    forwarded = [];
+    upstreamData = {
+      viewer: { login: 'octo' },
+      repository: {
+        id: 'REPO_ID', name: 'repo', nameWithOwner: 'octo/repo',
+        owner: { login: 'octo' }, hasIssuesEnabled: true,
+        pullRequest: { id: 'PR_ID', number: 1, comments: { nodes: [] } },
+      },
+    };
+    upstream = http.createServer((req, res) => {
+      forwarded.push({ method: req.method, url: req.url });
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        const firstPage = new URL(req.url, 'http://localhost').searchParams.get('page') === '1';
+        const introspection = Buffer.concat(chunks).toString().includes('query Issue_fields');
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          ...(firstPage ? {
+            link: '<https://localhost:18443/api/v3/repos/octo/repo/issues?page=2>; rel="next"',
+          } : {}),
+        });
+        res.end(req.url.startsWith('/api/graphql')
+          ? JSON.stringify({ data: introspection ? { Issue: { fields: [] } } : upstreamData })
+          : firstPage ? '[{"id":1}]' : '[]');
+      });
+    });
+    await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const socketPath = path.join(directory, 'gh.sock');
+    pointLimiter = new GitHubApiPointLimiter({ maxRest: 1, maxGraphql: 1 });
+    shim = http.createServer(createShimHandler(
+      { host: '127.0.0.1', port: upstream.address().port },
+      { requestFn: http.request, pointLimiter },
+    ));
+    await new Promise((resolve) => shim.listen(socketPath, resolve));
+    fs.writeFileSync(path.join(directory, 'config.yml'), `http_unix_socket: ${socketPath}\n`);
+    fs.symlinkSync(spawnSync('which', [ghExecutable], { encoding: 'utf8' }).stdout.trim(), path.join(directory, 'gh'));
+    process.env = {
+      PATH: directory,
+      HOME: directory,
+      GH_CONFIG_DIR: directory,
+      GH_TOKEN: 'dummy',
+      GH_HOST: 'localhost:18443',
+      GH_REPO: 'octo/repo',
+    };
+  });
+
+  it.each([
+    ['pr', 'comment', '1', '--body', 'Hello'],
+    ['issue', 'create', '--title', 'Hello', '--body', 'Hello'],
+  ])('blocks the five-point mutation in %j with lookup budget still available', async (...args) => {
+    const lookupPoints = args[0] === 'issue' ? 2 : 1;
+    pointLimiter.maxGraphql = lookupPoints + 4;
+    if (args[0] === 'issue') {
+      upstreamData = { repository: { id: 'REPO_ID', name: 'repo', owner: { login: 'octo' }, hasIssuesEnabled: true } };
+    }
+    const response = await postExec({ args });
+    expect(response.body.exitCode).not.toBe(0);
+    expect(response.body.stderr).toContain('429');
+    expect(response.body.stderr).toContain('graphql API point limit exceeded');
+    expect(pointLimiter.usedGraphql).toBe(lookupPoints);
+    expect(forwarded.filter((req) => req.url === '/api/graphql')).toHaveLength(lookupPoints);
+  });
+
+  afterEach(async () => {
+    process.env = originalEnv;
+    await new Promise((resolve) => shim.close(resolve));
+    await new Promise((resolve) => upstream.close(resolve));
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['pr', 'comment', '1', '--body', 'Hello'],
+    ['issue', 'create', '--title', 'Hello', '--body', 'Hello'],
+  ])('bounds high-level commands %j after the shared budgets are exhausted', async (...args) => {
+    expect((await postExec({ args: ['api', 'repos/octo/repo/issues'] })).body.exitCode).toBe(0);
+    expect((await postExec({ args: ['api', 'graphql', '-f', 'query={viewer{login}}'] })).body.exitCode).toBe(0);
+    expect(forwarded).toHaveLength(2);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await postExec({ args });
+      expect(response.statusCode).toBe(200);
+      expect(response.body.exitCode).not.toBe(0);
+      expect(response.body.stderr).toContain('429');
+      expect(response.body.stderr).toContain('API point limit exceeded');
+    }
+    expect(forwarded).toHaveLength(2);
+  });
+
+  it('charges an implicit POST from --input stdin as a write', async () => {
+    const check = jest.spyOn(pointLimiter, 'check');
+    const response = await postExec({
+      args: ['api', 'repos/octo/repo/issues', '--input', '-'],
+      stdin: Buffer.from('{"title":"Hello"}').toString('base64'),
+    });
+    expect(response.body.exitCode).not.toBe(0);
+    expect(response.body.stderr).toMatch(/HTTP 429|write: broken pipe/);
+    expect(check).toHaveBeenCalledWith('POST', '/api/v3/repos/octo/repo/issues', undefined);
+    expect(check).toHaveReturnedWith(expect.objectContaining({ allowed: false, kind: 'rest', points: 5 }));
+    expect(forwarded).toHaveLength(0);
+  });
+
+  it.each([
+    ['api', 'repos/octo/repo/issues', '-ftitle=Hello'],
+    ['api', 'repos/octo/repo/issues', '-iXPOST'],
+    ['--jq', '.', 'api', 'repos/octo/repo/issues', '-X', 'POST'],
+    ['api', 'repos/octo/repo/issues', '--method=', '-X', 'POST'],
+  ])('meters actual writes regardless of flag spelling: %j', async (...args) => {
+    const response = await postExec({ args });
+    expect(response.body.exitCode).not.toBe(0);
+    expect(response.body.stderr).toContain('HTTP 429');
+    expect(forwarded).toHaveLength(0);
+  });
+
+  it('charges each page requested by gh api --paginate', async () => {
+    const response = await postExec({
+      args: ['api', 'repos/octo/repo/issues?page=1', '--paginate'],
+    });
+    expect(response.body.exitCode).not.toBe(0);
+    expect(response.body.stderr).toContain('HTTP 429');
+    expect(forwarded).toHaveLength(1);
+    expect(forwarded[0].method).toBe('GET');
+    expect(new URL(forwarded[0].url, 'http://localhost').searchParams.get('page')).toBe('1');
+  });
+
+  it('rejects a missing method argument without issuing requests', async () => {
+    const response = await postExec({ args: ['api', 'repos/octo/repo/issues', '-X'] });
+    expect(response.body.exitCode).not.toBe(0);
+    expect(forwarded).toHaveLength(0);
+  });
+
+  it('accounts for an empty method value when gh accepts it as GET', async () => {
+    const args = ['api', 'repos/octo/repo/issues', '--method='];
+    expect((await postExec({ args })).body.exitCode).toBe(0);
+    const denied = await postExec({ args });
+    expect(denied.body.exitCode).not.toBe(0);
+    expect(denied.body.stderr).toContain('HTTP 429');
+    expect(forwarded).toHaveLength(1);
   });
 });
 
@@ -236,6 +408,8 @@ describe('gh command-discovery contract (isolated help only)', () => {
   });
 
   it.each([
+    [['gist', 'new'], 'gist create'],
+    [['release', 'new'], 'release create'],
     [['co'], 'pr checkout'],
     [['pr', 'co'], 'pr checkout'],
     [['cs'], 'codespace'],
@@ -607,6 +781,131 @@ describe('validateArgs', () => {
       expect(validateArgs(['api', '-F', 'body=@/proc/self/environ']).valid).toBe(false);
       expect(validateArgs(['pr', 'create', '--body-file', '-']).valid).toBe(true);
       expect(validateArgs(['pr', 'create', '--body-file', '/proc/self/environ']).valid).toBe(false);
+    });
+
+    it.each([
+      ['gist', 'create', '/proc/self/environ'],
+      ['gist', 'new', 'security.js'],
+      ['gist', 'create', '-', '../secret'],
+      ['gist', 'create', '--', '--secret'],
+      ['gist', 'create', '-p', 'security.js'],
+      ['gist', 'create', '--public=false', 'security.js'],
+      ['gist', 'create', '-pd', 'description', 'security.js'],
+      ['gist', '--desc', 'description', 'create', 'security.js'],
+      ['gist', 'create', '--desc', '--', 'security.js'],
+      ['gist', 'create', '--help=false', 'security.js'],
+      ['gist', 'edit', 'abc123', '--filename', 'x', '/proc/self/environ'],
+      ['gist', 'edit', 'abc123', '--add', '/proc/self/environ'],
+      ['gist', 'edit', 'abc123', '-afoo'],
+      ['gist', 'edit', 'abc123', '-a=foo'],
+      ['gist', 'edit', 'abc123', '--add=foo'],
+      ['gist', 'edit', 'abc123', '-d', 'desc', '-afoo', '--', 'security.js'],
+      ['gist', '--desc', 'description', 'edit', 'abc123', '--add', 'foo'],
+      ['gist', 'edit', 'abc123', '--', 'security.js'],
+      ['gist', 'edit', 'abc123', '-', '-'],
+      ['release', 'upload', 'v1', '/proc/self/environ'],
+      ['release', 'upload', 'v1', '*.js#label'],
+      ['release', 'upload', 'v1', '-'],
+      ['release', 'upload', '--clobber', 'v1', 'security.js'],
+      ['release', 'create', 'v1', 'security.js'],
+      ['release', 'new', 'v1', 'security.js'],
+      ['release', 'create', '--draft', 'v1', 'security.js'],
+      ['release', 'create', 'v1', '--', '-'],
+      ['release', 'create', 'v1', '-F', 'security.js'],
+      ['release', 'create', 'v1', '-Fsecurity.js'],
+      ['release', 'create', 'v1', '-F=security.js'],
+      ['release', 'create', 'v1', '--notes-file=security.js'],
+      ['release', 'create', 'v1', '-dFsecurity.js'],
+      ['release', 'create', 'v1', '-dF', 'security.js'],
+      ['release', 'edit', 'v1', '-F', 'security.js'],
+      ['release', 'edit', 'v1', '-Fsecurity.js'],
+      ['release', 'edit', 'v1', '-F=security.js'],
+      ['release', 'edit', 'v1', '--unknown', '-n', '-F', 'security.js'],
+      ['release', '--repo', 'owner/repo', 'edit', 'v1', '-Fsecurity.js'],
+      ['issue', 'comment', '1', '-F', 'security.js'],
+      ['issue', 'comment', '1', '-eFsecurity.js'],
+      ['pr', 'create', '-dF=security.js'],
+      ['pr', 'new', '-dF', 'security.js'],
+      ['pr', 'review', '1', '-aFsecurity.js'],
+      ['discussion', 'edit', '1', '-Fsecurity.js'],
+      ['api', '-iFbody=@security.js', 'repos/owner/repo'],
+      ['api', '-iF', 'body=@security.js', 'repos/owner/repo'],
+      ['api', '-iF=body=@security.js', 'repos/owner/repo'],
+      ['api', '--field=body=@security.js', 'repos/owner/repo'],
+      ['workflow', 'run', 'ci.yml', '-Fbody=@security.js'],
+      ['workflow', 'run', 'ci.yml', '--field', 'body=@security.js'],
+      ['release', 'create', '--notes', '--', 'v1', 'security.js'],
+      ['release', 'create', '--notes=', 'v1', 'security.js'],
+      ['release', 'create', '--latest', 'false', 'security.js'],
+      ['release', 'create', 'v1', '--unknown', 'security.js'],
+      ['-R', 'owner/repo', 'release', 'create', 'v1', 'security.js'],
+      ['release', '-Rowner/repo', 'upload', 'v1', 'security.js'],
+      ['release', '--repo=owner/repo', 'new', 'v1', 'security.js'],
+      ['--repo', 'release', 'release', 'create', 'v1', 'security.js'],
+      ['release', '--repo', 'create', 'create', 'v1', 'security.js'],
+      ['release', '--repo', 'new', 'new', 'v1', 'security.js'],
+    ])('should deny local file inputs in %j', (...args) => {
+      expect(validateArgs(args).valid).toBe(false);
+    });
+
+    it.each([
+      ['gist', 'create'],
+      ['gist', 'create', '-'],
+      ['gist', 'new', '--', '-'],
+      ['gist', 'create', '-', '--desc', 'description', '--filename', 'file.txt'],
+      ['gist', 'create', '-pd', 'description', '-ffile.txt', '-'],
+      ['gist', '--desc', 'description', 'create', '-'],
+      ['gist', 'edit', 'abc123', '--desc', 'description'],
+      ['gist', 'edit', 'abc123', '--filename', 'x', '-'],
+      ['gist', 'edit', 'abc123', '--add', 'x', '-'],
+      ['gist', 'edit', 'abc123', '-ax', '--', '-'],
+      ['gist', '--desc', 'description', 'edit', 'abc123', '--add', 'foo', '-'],
+      ['gist', 'edit', 'abc123', '--remove', 'x'],
+      ['gist', 'edit', 'abc123', '--add='],
+      ['release', 'create', 'v1'],
+      ['release', 'new', '--', 'v1'],
+      ['release', 'create', 'v1', '--notes-file', '-'],
+      ['release', 'create', 'v1', '-F-'],
+      ['release', 'create', 'v1', '-dF-'],
+      ['release', 'create', 'v1', '-dF=-'],
+      ['release', 'edit', 'v1', '-F=-'],
+      ['release', 'edit', 'v1', '-nFsecurity.js'],
+      ['issue', 'comment', '1', '-eF-'],
+      ['issue', 'comment', '1', '-bFsecurity.js'],
+      ['issue', 'comment', '1', '--body', '-Fsecurity.js'],
+      ['pr', 'review', '1', '-aF=-'],
+      ['api', '-iFbody=@-', 'repos/owner/repo'],
+      ['api', '-F', 'body=literal', 'repos/owner/repo'],
+      ['api', '-F', 'body=literal=@security.js', 'repos/owner/repo'],
+      ['api', '--header', '-Fbody=@security.js', 'repos/owner/repo'],
+      ['api', '-f', 'body=@security.js', 'repos/owner/repo'],
+      ['workflow', 'run', 'ci.yml', '--field=body=@-'],
+      ['workflow', 'run', 'ci.yml', '-Fbody=literal'],
+      ['release', 'create', 'v1', '-nFsecurity.js'],
+      ['release', 'create', 'v1', '--notes='],
+      ['release', 'create', 'v1', '-d=false'],
+      ['release', 'create', '-dtTitle', 'v1', '-n', 'notes'],
+      ['release', 'create', '--latest=false', 'v1', '--generate-notes'],
+      ['release', 'create', '--title=v1', 'v1', '--target', 'main'],
+      ['-R', 'owner/repo', 'release', 'create', 'v1', '--notes', 'notes'],
+      ['release', '-Rowner/repo', 'create', '--notes=notes', 'v1'],
+      ['release', '--repo=owner/repo', 'new', 'v1', '-F', '-'],
+      ['release', '-R=owner/repo', 'create', 'v1'],
+      ['--repo', 'release', 'release', 'create', 'v1'],
+      ['release', '--repo', 'create', 'create', 'v1'],
+      ['release', '--repo', 'new', 'new', 'v1'],
+      ['release', 'upload', '--help'],
+    ])('should preserve safe file-input command arguments in %j', (...args) => {
+      expect(validateArgs(args).valid).toBe(true);
+    });
+
+    it('should handle bounded long short-flag clusters without losing file operands', () => {
+      const cluster = `-${'p'.repeat(256 * 1024 - 1)}`;
+      expect(validateArgs(['gist', 'create', cluster, '-']).valid).toBe(true);
+      expect(validateArgs(['gist', 'create', cluster, 'security.js']).valid).toBe(false);
+      const reviewCluster = `-${'a'.repeat(256 * 1024 - 2)}F`;
+      expect(validateArgs(['pr', 'review', '1', reviewCluster, '-']).valid).toBe(true);
+      expect(validateArgs(['pr', 'review', '1', reviewCluster, 'security.js']).valid).toBe(false);
     });
   });
 

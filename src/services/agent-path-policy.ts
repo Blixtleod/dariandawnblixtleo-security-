@@ -8,11 +8,13 @@ import {
 import { logger } from '../logger';
 import { CREDENTIAL_ENTRIES, HOME_FORBIDDEN_SUBDIRS, HOME_TOOL_PATHS, systemDirectories } from '../config/mount-policy';
 import { WrapperConfig } from '../types';
+import { getAgentHostPath } from '../host-path';
 
 export function recoverHostPaths(environment: Record<string, string>): void {
-  if (process.env.PATH) {
+  const agentPath = getAgentHostPath();
+  if (agentPath) {
     const githubPathEntries = readGitHubPathEntries();
-    environment.AWF_HOST_PATH = mergeGitHubPathEntries(process.env.PATH, githubPathEntries);
+    environment.AWF_HOST_PATH = mergeGitHubPathEntries(agentPath, githubPathEntries);
     if (githubPathEntries.length > 0) {
       logger.debug(`Merged ${githubPathEntries.length} path(s) from $GITHUB_PATH into AWF_HOST_PATH`);
     }
@@ -38,7 +40,7 @@ export function recoverHostPaths(environment: Record<string, string>): void {
  * directory inside one is never auto-mounted, so `--container-workdir ~/.ssh`
  * cannot defeat credential hiding.
  */
-export function hiddenHostRoots(effectiveHome: string): string[] {
+export function hiddenHostRoots(effectiveHome: string, runnerHome = effectiveHome): string[] {
   return [
     '/etc',
     '/root',
@@ -46,8 +48,11 @@ export function hiddenHostRoots(effectiveHome: string): string[] {
     '/run',
     '/boot',
     '/var/run',
-    ...HOME_FORBIDDEN_SUBDIRS.map((subdir) => path.posix.join(effectiveHome, subdir)),
-    ...CREDENTIAL_ENTRIES.map((entry) => path.posix.join(effectiveHome, entry.path)),
+    ...[...new Set([effectiveHome, runnerHome])].flatMap((home) => [
+      ...HOME_FORBIDDEN_SUBDIRS.map((subdir) => path.posix.join(home, subdir)),
+      ...CREDENTIAL_ENTRIES.map((entry) => path.posix.join(home, entry.path)),
+      path.posix.join(home, '.copilot/session-state'),
+    ]),
   ];
 }
 
@@ -70,7 +75,7 @@ export function mountedChrootRoots(
 
   return [
     workspaceDir,
-    '/tmp',
+    '/tmp/gh-aw',
     ...systemDirectories(useSysroot),
     ...HOME_TOOL_PATHS
       .filter((toolPath) => toolPath !== '.gemini' || Boolean(config.geminiApiKey || config.googleApiKey))

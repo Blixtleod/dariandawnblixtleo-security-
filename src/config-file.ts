@@ -11,7 +11,10 @@ import type {
 import type { ModelRoutingConfig } from './types/api-proxy-routing-options';
 import type { ClaudeHostedWebConfig } from './claude-hosted-web-policy';
 import type { CodexHostedWebConfig } from './codex-hosted-web-policy';
+import type { GeminiHostedWebConfig } from './gemini-hosted-web-policy';
 import type { ModelCatalogueOptions } from './types/rate-limit-options';
+import { parseAiCreditSuffix } from './ai-credits';
+import { validateDatabricksHost } from './api-proxy-config-validation';
 
 /** @internal Used only by config-file helpers — not part of public API */
 // ts-prune-ignore-next
@@ -32,6 +35,7 @@ export interface AwfFileConfig {
   };
   filesystem?: {
     allowWrite?: string[];
+    privateHostSocketDirs?: string[];
   };
   apiProxy?: {
     copilotTokenBroker?: boolean;
@@ -47,8 +51,9 @@ export interface AwfFileConfig {
     hostedWeb?: {
       claude?: ClaudeHostedWebConfig;
       codex?: CodexHostedWebConfig;
+      gemini?: GeminiHostedWebConfig;
     };
-    maxAiCredits?: number;
+    maxAiCredits?: number | string;
     defaultAiCreditsPricing?: {
       input: number;
       output: number;
@@ -91,6 +96,7 @@ export interface AwfFileConfig {
     requestedModel?: string;
     modelFallback?: {
       enabled?: boolean;
+      /** @deprecated Accepted as a no-op for backward compatibility; runtime recovery uses coding-tier order. */
       strategy?: 'middle_power';
       excludeEngines?: string[];
     };
@@ -101,8 +107,8 @@ export interface AwfFileConfig {
     };
     routing?: ModelRoutingConfig;
     targets?: {
-      openai?: { host?: string; basePath?: string; authHeader?: string; baseUrlEnv?: string; trustedService?: import('./trusted-service').TrustedService };
-      anthropic?: { host?: string; basePath?: string; authHeader?: string; trustedService?: import('./trusted-service').TrustedService };
+      openai?: { host?: string; basePath?: string; authHeader?: string; authScheme?: string; baseUrlEnv?: string; trustedService?: import('./trusted-service').TrustedService };
+      anthropic?: { host?: string; basePath?: string; authHeader?: string; authScheme?: string; trustedService?: import('./trusted-service').TrustedService };
       copilot?: {
         host?: string;
         basePath?: string;
@@ -139,6 +145,8 @@ export interface AwfFileConfig {
       gcpWorkloadIdentityProvider?: string;
       gcpServiceAccount?: string;
       gcpScope?: string;
+      databricksHost?: string;
+      databricksClientId?: string;
       anthropicFederationRuleId?: string;
       anthropicOrganizationId?: string;
       anthropicServiceAccountId?: string;
@@ -290,9 +298,17 @@ export interface AwfFileConfig {
  */
 // ts-prune-ignore-next
 export function validateAwfFileConfig(config: unknown): string[] {
-  const errors = validateWithSchema(config);
+  const normalized = normalizeMaxAiCredits(config);
+  if (normalized.error) return [normalized.error];
+
+  const errors = validateWithSchema(normalized.config);
   if (errors.length) return errors;
-  const apiProxy = (config as AwfFileConfig).apiProxy;
+  const apiProxy = (normalized.config as AwfFileConfig).apiProxy;
+  if (apiProxy?.auth?.databricksHost !== undefined) {
+    try { validateDatabricksHost(apiProxy.auth.databricksHost); } catch (error) {
+      errors.push((error as Error).message);
+    }
+  }
   const steeringBudget = apiProxy?.steering?.budget;
   if (
     apiProxy?.enableTokenSteering !== undefined &&
@@ -312,6 +328,35 @@ export function validateAwfFileConfig(config: unknown): string[] {
     }
   }
   return errors;
+}
+
+function normalizeMaxAiCredits(config: unknown): { config: unknown; error?: string } {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return { config };
+  const record = config as Record<string, unknown>;
+  const apiProxy = record.apiProxy;
+  if (!apiProxy || typeof apiProxy !== 'object' || Array.isArray(apiProxy)) return { config };
+
+  const apiProxyRecord = apiProxy as Record<string, unknown>;
+  const suffix = parseAiCreditSuffix(apiProxyRecord.maxAiCredits);
+  if (!suffix.recognized) {
+    if (typeof apiProxyRecord.maxAiCredits === 'string') {
+      return {
+        config,
+        error: 'config.apiProxy.maxAiCredits must be a number or positive whole number followed by K or M',
+      };
+    }
+    return { config };
+  }
+  if ('error' in suffix) {
+    return { config, error: `config.apiProxy.maxAiCredits ${suffix.error}` };
+  }
+
+  return {
+    config: {
+      ...record,
+      apiProxy: { ...apiProxyRecord, maxAiCredits: suffix.value },
+    },
+  };
 }
 
 const readStdinSync = (): string => fs.readFileSync(process.stdin.fd, 'utf8');
@@ -358,10 +403,38 @@ export function loadAwfFileConfig(configPath: string, readStdin: () => string = 
     throw new Error(`Failed to parse AWF config from ${sourceLabel}: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  const errors = validateAwfFileConfig(parsed);
+  return normalizeAndValidateAwfConfig(parsed, sourceLabel);
+}
+
+function normalizeAndValidateAwfConfig(parsed: unknown, sourceLabel: string): AwfFileConfig {
+  const normalized = normalizeMaxAiCredits(parsed);
+  const errors = normalized.error ? [normalized.error] : validateAwfFileConfig(normalized.config);
   if (errors.length > 0) {
     throw new Error(`Invalid AWF config at ${sourceLabel}:\n- ${errors.join('\n- ')}`);
   }
 
-  return parsed as AwfFileConfig;
+  return normalized.config as AwfFileConfig;
+}
+
+export function loadAwfConfig(configPath?: string): AwfFileConfig | undefined {
+  if (configPath) return loadAwfFileConfig(configPath);
+
+  const rawContent = process.env.AWF_CONFIG;
+  if (!rawContent?.trim()) return undefined;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    throw new Error('Failed to parse AWF config from AWF_CONFIG environment variable: expected valid JSON');
+  }
+
+  try {
+    return normalizeAndValidateAwfConfig(parsed, 'AWF_CONFIG environment variable');
+  } catch {
+    // Validation errors can contain user-controlled property names or values.
+    throw new Error(
+      'Invalid AWF config at AWF_CONFIG environment variable: configuration must match the AWF config schema (docs/awf-config.schema.json)',
+    );
+  }
 }

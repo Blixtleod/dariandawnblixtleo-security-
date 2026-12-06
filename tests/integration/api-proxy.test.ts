@@ -10,6 +10,7 @@
 import { describe, test, expect, beforeAll, afterAll } from '@jest/globals';
 import { createRunner, AwfRunner } from '../fixtures/awf-runner';
 import { cleanup } from '../fixtures/cleanup';
+import { checkCopilotPlaceholder } from '../fixtures/copilot-placeholder';
 import * as http from 'http';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -69,7 +70,7 @@ describe('API Proxy Sidecar', () => {
         `http://host.docker.internal:11434/v1/models || true)" = 403`,
         {
           configFile,
-          buildLocal: true,
+          buildLocal: false,
           keepContainers: true,
           logLevel: 'debug',
           timeout: 300000,
@@ -117,7 +118,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.anthropic.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 300000,
         env: {
@@ -137,7 +138,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.openai.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -157,7 +158,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.anthropic.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -176,7 +177,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.anthropic.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -195,7 +196,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.openai.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -216,7 +217,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.anthropic.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -241,7 +242,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.anthropic.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -264,7 +265,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.githubcopilot.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -284,7 +285,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.githubcopilot.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -299,11 +300,11 @@ describe('API Proxy Sidecar', () => {
 
   test('should set COPILOT_TOKEN to placeholder in agent when Copilot token is provided', async () => {
     const result = await runner.run(
-      'bash -c "echo COPILOT_TOKEN=$COPILOT_TOKEN"',
+      checkCopilotPlaceholder('COPILOT_TOKEN'),
       {
         allowDomains: ['api.githubcopilot.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -313,7 +314,7 @@ describe('API Proxy Sidecar', () => {
     );
 
     expect(result).toSucceed();
-    expect(result.stdout).toContain('COPILOT_TOKEN=ghu_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    expect(result.stdout.split('\n')).toContain('COPILOT_TOKEN: placeholder verified');
   }, 180000);
 
   test('should report copilot in health providers when Copilot token is provided', async () => {
@@ -323,7 +324,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.githubcopilot.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -346,7 +347,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.githubcopilot.com'],
         enableApiProxy: true,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {
@@ -369,7 +370,7 @@ describe('API Proxy Sidecar', () => {
       {
         allowDomains: ['api.githubcopilot.com'],
         enableApiProxy: false,
-        buildLocal: true,
+        buildLocal: false,
         logLevel: 'debug',
         timeout: 120000,
         env: {

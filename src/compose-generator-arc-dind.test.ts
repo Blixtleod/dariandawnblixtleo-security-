@@ -1,10 +1,12 @@
 import { generateDockerCompose } from './compose-generator';
 import { getRealUserHome } from './host-identity';
 import * as hostIdentity from './host-identity';
+import * as dockerHostStaging from './services/agent-volumes/docker-host-staging';
 import { spawnSync } from 'child_process';
 import { logger } from './logger';
 import { WrapperConfig } from './types';
 import { baseConfig, mockNetworkConfig } from './test-helpers/docker-test-fixtures.test-utils';
+import { withEnv } from './services/service-test-setup.test-utils';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -130,6 +132,82 @@ describe('generateDockerCompose: host-gateway IP passthrough (AWF_HOST_GATEWAY_I
 });
 
 describe('generateDockerCompose: sysroot-stage service (runner.topology = arc-dind)', () => {
+  it.each([true, false])('retains executable protections and credential masks through sysroot filters (writable home=%s)', (writableHome) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-install-home-'));
+    try {
+      fs.mkdirSync(path.join(home, '.local/lib/awf'), { recursive: true });
+      if (writableHome) fs.mkdirSync(path.join(home, '.docker'));
+      fs.mkdirSync(path.join(home, '.config/gh'), { recursive: true });
+      fs.writeFileSync(path.join(home, '.config/gh/hosts.yml'), 'fixture');
+      jest.spyOn(hostIdentity, 'getRealUserHome').mockReturnValue(home);
+      const agent = generateDockerCompose({
+        ...mockConfig,
+        runnerTopology: 'arc-dind',
+        dockerHostPathPrefix: '/daemon',
+        volumeMounts: [`${home}:${home}:rw`],
+      }, mockNetworkConfig, undefined, undefined, {
+        effectiveHome: home,
+        prepareNestedMountpoints: () => [],
+      }).services.agent;
+      expect(agent.volumes).toContain(`/daemon${home}:/host${home}:${writableHome ? 'rw' : 'ro'}`);
+      expect(agent.volumes).toContain(`/daemon${home}/.local:/host${home}/.local:ro`);
+      if (writableHome) {
+        expect(agent.volumes).toContain(`/daemon${home}/.docker:/host${home}/.docker:ro`);
+      }
+      expect(agent.volumes).toContain(`/dev/null:/host${home}/.config/gh/hosts.yml:ro`);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    [undefined, '/tmp/gh-aw'],
+    ['/tmp', '/tmp/gh-aw'],
+    ['/host', '/host/tmp/gh-aw'],
+  ])('keeps Copilot SDK paths under the handoff with private host TMPDIR (prefix=%s)',
+    (dockerHostPathPrefix, handoffSource) => {
+      jest.spyOn(dockerHostStaging, 'stageHostFile').mockReturnValue(undefined);
+      const privateRuntime = path.join(mockConfig.workDir, 'gh-aw-runtime-private');
+      fs.mkdirSync(privateRuntime, { mode: 0o700 });
+
+      withEnv({ TMPDIR: privateRuntime, TMP: privateRuntime, TEMP: privateRuntime }, () => {
+        const agent = generateDockerCompose({
+          ...mockConfig,
+          workDir: path.join(privateRuntime, 'awf'),
+          runnerTopology: 'arc-dind',
+          dockerHostPathPrefix,
+          envAll: true,
+        }, mockNetworkConfig).services.agent;
+        const environment = agent.environment as Record<string, string>;
+        const child = spawnSync(process.execPath, ['-e', `
+          const path = require('path');
+          const agentsBaseDir = path.join(require('os').tmpdir(), 'gh-aw');
+          const defaultSessionStateBase = path.join(
+            agentsBaseDir, 'sandbox', 'agent', 'logs', 'copilot-session-state');
+          console.log(JSON.stringify({ agentsBaseDir, defaultSessionStateBase }));
+        `], {
+          env: { TMPDIR: environment.TMPDIR, TMP: environment.TMP, TEMP: environment.TEMP },
+          encoding: 'utf8',
+          timeout: 10000,
+        });
+
+        expect(child.error).toBeUndefined();
+        expect(child.status).toBe(0);
+        expect(JSON.parse(child.stdout)).toEqual({
+          agentsBaseDir: '/tmp/gh-aw',
+          defaultSessionStateBase: '/tmp/gh-aw/sandbox/agent/logs/copilot-session-state',
+        });
+        expect(agent.volumes).toEqual(expect.arrayContaining([
+          `${handoffSource}:/tmp/gh-aw:rw`,
+          `${handoffSource}:/host/tmp/gh-aw:rw`,
+        ]));
+        expect(agent.volumes?.some(volume => volume.split(':')[0].includes(privateRuntime))).toBe(false);
+        expect(process.env.TMPDIR).toBe(privateRuntime);
+        expect(fs.readdirSync(privateRuntime)).not.toContain('gh-aw');
+      });
+    },
+  );
+
   it('adds sysroot-stage service when runnerTopology is arc-dind', () => {
     const config = { ...mockConfig, runnerTopology: 'arc-dind' as const };
     const result = generateDockerCompose(config, mockNetworkConfig);
@@ -300,7 +378,10 @@ describe('generateDockerCompose: sysroot-stage service (runner.topology = arc-di
     // An explicitly supplied home-root mount (including trailing slash source)
     // survives the filter: the caller vouches for its daemon visibility, and a
     // writable /host$HOME is required by the credential overlays and entrypoint.
-    const effectiveHome = getRealUserHome();
+    const effectiveHome = path.join(mockConfig.workDir, 'fixture-home');
+    fs.mkdirSync(path.join(effectiveHome, '.local'), { recursive: true });
+    fs.mkdirSync(path.join(effectiveHome, '.docker'));
+    jest.spyOn(hostIdentity, 'getRealUserHome').mockReturnValue(effectiveHome);
     const configWithHomeRootMount = {
       ...config,
       volumeMounts: [`${effectiveHome}/:/host${effectiveHome}:rw`],
@@ -331,12 +412,17 @@ describe('generateDockerCompose: sysroot-stage service (runner.topology = arc-di
     // Without such a mount, those overlays are skipped (no writable parent exists).
     expect(
       volumes.some(
-        v => v.startsWith('/dev/null:') && v.split(':')[1].startsWith(`/host${effectiveHome}/`),
+        v => v.startsWith('/dev/null:') && v.split(':')[1].startsWith(`/host${effectiveHomeForFilter}/`),
       ),
     ).toBe(false);
 
-    // Should still have /tmp:/tmp, /sys, /dev, sysroot volume
-    expect(volumes).toContain('/tmp:/tmp:rw');
+    // Host /tmp stays isolated; the narrow handoff, kernel paths, and staged sysroot remain.
+    expect(volumes).toContain('/tmp/gh-aw:/tmp/gh-aw:rw');
+    expect(volumes).not.toContain('/tmp:/tmp:rw');
+    expect(result.services.agent.tmpfs).toEqual(expect.arrayContaining([
+      '/tmp:rw,exec,nosuid,nodev,size=2097152k',
+      '/host/tmp:rw,exec,nosuid,nodev,size=2097152k',
+    ]));
     expect(volumes).toContain('/sys:/host/sys:ro');
     expect(volumes).toContain('/dev:/host/dev:ro');
     expect(volumes).toContain('sysroot:/host:rw');
@@ -420,7 +506,7 @@ describe('generateDockerCompose: sysroot-stage service (runner.topology = arc-di
     expect(fs.readdirSync(homeSource)).toEqual(['.npmrc']);
   });
 
-  it('keeps a GitHub credential mask from an explicit home mount after filtering the automatic .config mount', () => {
+  it.each(['', '/', '///'])('keeps a GitHub credential mask behind a read-only home after filtering (target suffix=%s)', (suffix) => {
     const effectiveHome = path.join(mockConfig.workDir, 'effective-home');
     const homeSource = path.join(mockConfig.workDir, 'home-source');
     fs.mkdirSync(path.join(homeSource, '.config/gh'), { recursive: true });
@@ -431,12 +517,14 @@ describe('generateDockerCompose: sysroot-stage service (runner.topology = arc-di
       workDir: '/tmp/awf-12345',
       runnerTopology: 'arc-dind' as const,
       dockerHostPathPrefix: '/host',
-      volumeMounts: [`${homeSource}/:/host${effectiveHome}:rw`],
+      filesystemAllowWrite: [],
+      volumeMounts: [`${homeSource}/:/host${effectiveHome}${suffix}:rw`],
     };
 
     const result = generateDockerCompose(config, mockNetworkConfig, undefined, undefined, { effectiveHome });
     const volumes = result.services.agent.volumes as string[];
 
+    expect(volumes).toContain(`/host${homeSource}/:/host${effectiveHome}${suffix}:ro`);
     expect(volumes).toContain(`/dev/null:/host${effectiveHome}/.config/gh/hosts.yml:ro`);
   });
 

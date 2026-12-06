@@ -1,7 +1,14 @@
 'use strict';
 
-const { buildRoutingCandidates, normalizePolicyList } = require('./routing-candidates');
-const { createRoutingCatalogue } = require('./routing-catalogue');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const {
+  buildRoutingCandidates, normalizePolicyList, resolvePrimaryRank, shortlistPrimaryOptions,
+} = require('./routing-candidates');
+const { createRoutingCatalogue, normalizeModel } = require('./routing-catalogue');
+const { lookupExactModelEndpoints, lookupModelEndpoints } = require('./model-api-mapping');
 const { toRouteCandidates, validateRouteResponse } = require('./routing-contract');
 
 function model(id, overrides = {}) {
@@ -17,6 +24,27 @@ function build(models, policy, provider = 'copilot', candidateModels) {
 }
 
 describe('routing candidates', () => {
+  it('keeps the first effort per base without removing sibling efforts from the full eligible rank', () => {
+    const { fullRank } = require('./fixtures/routing-options/three-efforts.json');
+    const pool = build([model('model-a', { efforts: ['low', 'medium', 'high'] }),
+      model('model-b', { efforts: ['high'] }), model('model-c', { efforts: ['medium'] })]);
+    const route = validateRouteResponse({ ranked_choices: fullRank }, pool.choices);
+    const resolved = resolvePrimaryRank(route.ranked_choices, pool);
+    expect(resolved).toEqual(fullRank);
+    expect(resolved[0]).toBe(pool.byId[fullRank[0].id].choice);
+    expect(shortlistPrimaryOptions(resolved)).toEqual([fullRank[0], fullRank[3], fullRank[4]]);
+  });
+
+  it('refills from the full eligible rank after suspensions and supports K above the pilot value', () => {
+    const { fullRank } = require('./fixtures/routing-options/three-efforts.json');
+    const fourthBase = { id: 'fourth-base', model: 'github-copilot/model-d', effort: 'high' };
+    const rank = [...fullRank, fourthBase];
+    expect(shortlistPrimaryOptions(rank)).toEqual([fullRank[0], fullRank[3], fullRank[4]]);
+    expect(shortlistPrimaryOptions(rank, 4)).toEqual([fullRank[0], fullRank[3], fullRank[4], fourthBase]);
+    const surviving = rank.filter(choice => choice.model !== fullRank[0].model);
+    expect(shortlistPrimaryOptions(surviving)).toEqual([fullRank[3], fullRank[4], fourthBase]);
+  });
+
   it('excludes retired Copilot candidates without changing public IDs or native mappings', () => {
     const pool = build([
       model('gpt-5-codex'), model('github-copilot/GPT-5-CODEX?effort=high'),
@@ -28,7 +56,12 @@ describe('routing candidates', () => {
     expect(Object.values(pool.byId).every(mapping => mapping.wireModel === 'gpt-5.3-codex')).toBe(true);
     expect(() => build([model('gpt-5-codex')], { allowedModels: ['*'] }))
       .toThrow(expect.objectContaining({ code: 'model_policy_violation' }));
-    expect(build([model('gpt-5-codex')], undefined, 'openai').choices).toHaveLength(2);
+    // Copilot's retirement of gpt-5-codex does not block OpenAI when OpenAI advertises live endpoints.
+    expect(build([
+      normalizeModel('gpt-5-codex', { supportedEndpoints: ['/responses'], supportedReasoningEfforts: ['low', 'high'] }, 'openai'),
+    ], undefined, 'openai').choices).toHaveLength(2);
+    // Shut-down OpenAI gpt-5-codex has no affirmative maintained exact protocol fact.
+    expect(lookupExactModelEndpoints('gpt-5-codex', 'openai')).toBeNull();
   });
 
   it('does not apply bare-model retirement facts to a distinct native Copilot ID', () => {
@@ -196,6 +229,211 @@ describe('routing candidates', () => {
       .toThrow(expect.objectContaining({ code: 'no_route', retryable: false }));
   });
 
+  describe('engine endpoint filtering', () => {
+    function buildWithEndpoints(models, endpoints, provider = 'copilot') {
+      return buildRoutingCandidates({
+        catalogue: catalogue(models, provider),
+        endpoints,
+      });
+    }
+
+    it('restricts Codex-like Responses-only runs to Responses models and excludes Chat-only and Messages-only models', () => {
+      const pool = buildWithEndpoints([
+        model('gpt-responses', { efforts: ['medium'], protocols: ['responses'] }),
+        model('gpt-dual', { efforts: ['medium'], protocols: ['chat-completions', 'responses'] }),
+        model('effortless-responses', { efforts: [], protocols: ['responses'] }),
+        model('chat-only', { efforts: ['medium'], protocols: ['chat-completions'] }),
+        model('claude-haiku-4.5', { efforts: [], protocols: ['chat-completions', 'messages'] }),
+        model('messages-only', { efforts: ['medium'], protocols: ['messages'] }),
+      ], ['/responses']);
+
+      expect(pool.choices.map(choice => choice.model)).toEqual([
+        'github-copilot/effortless-responses',
+        'github-copilot/gpt-dual',
+        'github-copilot/gpt-responses',
+      ]);
+      expect(Object.values(pool.byId).every(mapping => mapping.protocol === 'responses')).toBe(true);
+    });
+
+    it('selects Messages for Claude-on-Copilot models including effortless Haiku and excludes non-Messages models', () => {
+      const pool = buildWithEndpoints([
+        model('claude-sonnet-4.6', { efforts: ['low', 'medium'], protocols: ['chat-completions', 'messages'] }),
+        model('claude-haiku-4.5', { efforts: [], protocols: ['chat-completions', 'messages'] }),
+        model('claude-messages-only', { efforts: [], protocols: ['messages'] }),
+        model('gpt-5.4', { efforts: ['medium'], protocols: ['responses', 'chat-completions'] }),
+      ], ['/v1/messages']);
+
+      expect(pool.choices.map(choice => choice.model)).toEqual([
+        'github-copilot/claude-haiku-4.5',
+        'github-copilot/claude-messages-only',
+        'github-copilot/claude-sonnet-4.6',
+        'github-copilot/claude-sonnet-4.6',
+      ]);
+      expect(Object.values(pool.byId).every(mapping => mapping.protocol === 'messages')).toBe(true);
+    });
+
+    it('excludes Messages-only models for Copilot CLI endpoints while preserving effort-aware preference', () => {
+      const pool = buildWithEndpoints([
+        model('gpt-dual', { efforts: ['medium'], protocols: ['responses', 'chat-completions'] }),
+        model('effortless-dual', { efforts: [], protocols: ['responses', 'chat-completions'] }),
+        model('claude-dual', { efforts: ['medium'], protocols: ['chat-completions', 'messages'] }),
+        model('messages-only', { efforts: ['medium'], protocols: ['messages'] }),
+      ], ['/responses', '/chat/completions']);
+
+      expect(pool.choices.map(choice => choice.model)).toEqual([
+        'github-copilot/claude-dual',
+        'github-copilot/effortless-dual',
+        'github-copilot/gpt-dual',
+      ]);
+      expect(Object.values(pool.byId).map(mapping => mapping.protocol)).toEqual([
+        'chat-completions',
+        'chat-completions',
+        'responses',
+      ]);
+    });
+
+    it('treats endpoints as an unordered allowlist for multi-endpoint engines such as Pi', () => {
+      const models = [
+        model('gpt-dual', { efforts: ['medium'], protocols: ['responses', 'chat-completions'] }),
+        model('claude-dual', { efforts: ['medium'], protocols: ['chat-completions', 'messages'] }),
+        model('claude-haiku-4.5', { efforts: [], protocols: ['chat-completions', 'messages'] }),
+        model('messages-only', { efforts: ['medium'], protocols: ['messages'] }),
+      ];
+      const first = buildWithEndpoints(models, ['/v1/messages', '/responses', '/chat/completions']);
+      const permuted = buildWithEndpoints(models, ['/chat/completions', '/v1/messages', '/responses']);
+
+      expect(first).toEqual(permuted);
+      expect(Object.values(first.byId).map(mapping => [mapping.wireModel, mapping.protocol])).toEqual([
+        ['claude-dual', 'chat-completions'],
+        ['claude-haiku-4.5', 'chat-completions'],
+        ['gpt-dual', 'responses'],
+        ['messages-only', 'messages'],
+      ]);
+    });
+
+    it('enforces Anthropic provider Messages requirement against configured endpoints', () => {
+      const anthropicModel = model('claude-sonnet-5', { efforts: ['medium'], protocols: ['messages'] });
+      expect(() => buildWithEndpoints([anthropicModel], ['/responses'], 'anthropic'))
+        .toThrow(expect.objectContaining({ code: 'no_route', retryable: false }));
+
+      const pool = buildWithEndpoints([anthropicModel], ['/v1/messages'], 'anthropic');
+      expect(pool.choices).toEqual([
+        { id: 'choice-0001', model: 'anthropic/claude-sonnet-5', effort: 'medium' },
+      ]);
+      expect(pool.byId['choice-0001'].protocol).toBe('messages');
+    });
+
+    it('throws no_route when endpoints exclude every permitted model', () => {
+      expect(() => buildWithEndpoints([
+        model('chat-only', { efforts: ['medium'], protocols: ['chat-completions'] }),
+      ], ['/responses'])).toThrow(expect.objectContaining({ code: 'no_route', retryable: false }));
+    });
+  });
+
+  describe('client effort constraints', () => {
+    it('preserves existing candidate choices when supportedEfforts and allowNoEffort are absent', () => {
+      const models = [
+        model('claude-haiku-4.5', { efforts: [], protocols: ['chat-completions'] }),
+        model('claude-opus-4.7', { efforts: ['low', 'medium', 'high', 'xhigh', 'max'], protocols: ['responses'] }),
+      ];
+      const baseline = buildRoutingCandidates({ catalogue: catalogue(models) });
+      const explicitDefault = buildRoutingCandidates({
+        catalogue: catalogue(models),
+        supportedEfforts: undefined,
+        allowNoEffort: true,
+      });
+
+      expect(baseline).toEqual(explicitDefault);
+      expect(baseline.choices).toEqual([
+        { id: 'choice-0001', model: 'github-copilot/claude-haiku-4.5' },
+        { id: 'choice-0002', model: 'github-copilot/claude-opus-4.7', effort: 'high' },
+        { id: 'choice-0003', model: 'github-copilot/claude-opus-4.7', effort: 'low' },
+        { id: 'choice-0004', model: 'github-copilot/claude-opus-4.7', effort: 'max' },
+        { id: 'choice-0005', model: 'github-copilot/claude-opus-4.7', effort: 'medium' },
+        { id: 'choice-0006', model: 'github-copilot/claude-opus-4.7', effort: 'xhigh' },
+      ]);
+    });
+
+    it('filters out unsupported efforts such as xhigh and max while keeping naturally effort-free models by default', () => {
+      const models = [
+        model('claude-haiku-4.5', { efforts: [], protocols: ['chat-completions'] }),
+        model('gpt-5.3-codex', { efforts: ['low', 'medium', 'high', 'xhigh'], protocols: ['responses'] }),
+        model('claude-opus-4.7', { efforts: ['low', 'medium', 'high', 'xhigh', 'max'], protocols: ['responses'] }),
+        model('xhigh-only', { efforts: ['xhigh', 'max'], protocols: ['responses'] }),
+      ];
+      const pool = buildRoutingCandidates({
+        catalogue: catalogue(models),
+        supportedEfforts: ['low', 'medium', 'high'],
+      });
+      const permuted = buildRoutingCandidates({
+        catalogue: catalogue(models),
+        supportedEfforts: ['high', 'low', 'medium'],
+      });
+
+      expect(pool).toEqual(permuted);
+      expect(pool.choices).toEqual([
+        { id: 'choice-0001', model: 'github-copilot/claude-haiku-4.5' },
+        { id: 'choice-0002', model: 'github-copilot/claude-opus-4.7', effort: 'high' },
+        { id: 'choice-0003', model: 'github-copilot/claude-opus-4.7', effort: 'low' },
+        { id: 'choice-0004', model: 'github-copilot/claude-opus-4.7', effort: 'medium' },
+        { id: 'choice-0005', model: 'github-copilot/gpt-5.3-codex', effort: 'high' },
+        { id: 'choice-0006', model: 'github-copilot/gpt-5.3-codex', effort: 'low' },
+        { id: 'choice-0007', model: 'github-copilot/gpt-5.3-codex', effort: 'medium' },
+      ]);
+    });
+
+    it('excludes naturally effort-free models when allowNoEffort is false', () => {
+      const models = [
+        model('claude-haiku-4.5', { efforts: [], protocols: ['chat-completions'] }),
+        model('gpt-5.3-codex', { efforts: ['low', 'medium', 'xhigh'], protocols: ['responses'] }),
+      ];
+
+      const withoutSupportedEfforts = buildRoutingCandidates({
+        catalogue: catalogue(models),
+        allowNoEffort: false,
+      });
+      expect(withoutSupportedEfforts.choices).toEqual([
+        { id: 'choice-0001', model: 'github-copilot/gpt-5.3-codex', effort: 'low' },
+        { id: 'choice-0002', model: 'github-copilot/gpt-5.3-codex', effort: 'medium' },
+        { id: 'choice-0003', model: 'github-copilot/gpt-5.3-codex', effort: 'xhigh' },
+      ]);
+
+      const withSupportedEfforts = buildRoutingCandidates({
+        catalogue: catalogue(models),
+        supportedEfforts: ['low', 'medium', 'high'],
+        allowNoEffort: false,
+      });
+      expect(withSupportedEfforts.choices).toEqual([
+        { id: 'choice-0001', model: 'github-copilot/gpt-5.3-codex', effort: 'low' },
+        { id: 'choice-0002', model: 'github-copilot/gpt-5.3-codex', effort: 'medium' },
+      ]);
+    });
+
+    it('throws no_route when effort constraints exclude every model choice', () => {
+      expect(() => buildRoutingCandidates({
+        catalogue: catalogue([model('xhigh-only', { efforts: ['xhigh', 'max'], protocols: ['responses'] })]),
+        supportedEfforts: ['low', 'medium', 'high'],
+      })).toThrow(expect.objectContaining({ code: 'no_route', retryable: false }));
+
+      expect(() => buildRoutingCandidates({
+        catalogue: catalogue([model('claude-haiku-4.5', { efforts: [], protocols: ['chat-completions'] })]),
+        allowNoEffort: false,
+      })).toThrow(expect.objectContaining({ code: 'no_route', retryable: false }));
+    });
+
+    it('rejects invalid supportedEfforts and allowNoEffort values directly', () => {
+      const snap = catalogue([model('gpt-5.3-codex', { efforts: ['low', 'medium'], protocols: ['responses'] })]);
+      for (const supportedEfforts of [[], ['ultra'], ['low', 'low'], 'medium', null]) {
+        expect(() => buildRoutingCandidates({ catalogue: snap, supportedEfforts }))
+          .toThrow(expect.objectContaining({ code: 'routing_configuration_error' }));
+      }
+      for (const allowNoEffort of ['false', 0, null]) {
+        expect(() => buildRoutingCandidates({ catalogue: snap, allowNoEffort }))
+          .toThrow(expect.objectContaining({ code: 'routing_configuration_error' }));
+      }
+    });
+  });
+
   it('deduplicates overlapping policy patterns, model identities, and efforts', () => {
     const pool = build([
       model('gpt-test', { efforts: ['low', 'low'] }), model('GPT-TEST'), model('gpt-test'),
@@ -297,5 +535,142 @@ describe('normalizePolicyList', () => {
       expect(() => build([model('gpt-test')], { [name]: value }))
         .toThrow(expect.objectContaining({ code: 'routing_configuration_error' }));
     }
+  });
+});
+
+describe('exact-ID native provider protocol enforcement', () => {
+  it('excludes gpt-4o-transcribe from the native automatic candidate pool while preserving explicit lookup', async () => {
+    expect(lookupModelEndpoints('gpt-4o-transcribe', 'openai')).toMatchObject({
+      family: 'gpt-4o',
+      endpoints: ['chat_completions', 'responses'],
+    });
+    const source = createRoutingCatalogue({
+      getAdapter: provider => provider === 'openai'
+        ? { name: 'openai', isEnabled: () => true, getTargetHost: () => 'api.openai.com' }
+        : null,
+      getDiscoveredModels: () => ['gpt-4o-transcribe', 'gpt-5.4'],
+      getRuntimeModels: () => [{ id: 'gpt-4o-transcribe', supportedReasoningEfforts: [] }],
+    });
+    const snapshot = await source.getSnapshot({ provider: 'openai' });
+    expect(snapshot.models.find(entry => entry.id === 'gpt-4o-transcribe').protocols).toBeUndefined();
+    const pool = buildRoutingCandidates({ catalogue: snapshot });
+    expect(pool.choices.every(choice => choice.model === 'openai/gpt-5.4')).toBe(true);
+    // Even if a synthetic catalogue passes wildcard-derived protocols directly for a native provider,
+    // buildRoutingCandidates enforces affirmative exact protocol evidence.
+    expect(() => buildRoutingCandidates({
+      catalogue: catalogue([
+        model('gpt-4o-transcribe', { efforts: [], protocols: ['chat-completions', 'responses'] }),
+      ], 'openai'),
+    })).toThrow(expect.objectContaining({ code: 'no_route' }));
+  });
+
+  it('rejects routingPatterns-only models and admits only exact endpoints on mixed exact-plus-wildcard models', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-native-exact-pool-'));
+    const mappingPath = path.join(dir, 'mapping.json');
+    fs.writeFileSync(mappingPath, JSON.stringify({
+      lastUpdated: '2026-11-27T00:00:00Z',
+      providers: {
+        openai: {
+          endpoints: {
+            chat_completions: { path: '/v1/chat/completions' },
+            responses: { path: '/v1/responses' },
+          },
+          models: [{
+            family: 'gpt-5.4',
+            patterns: ['gpt-5.4*'],
+            routingPatterns: ['gpt-5.4-routing-only', 'gpt-5.4-chat-only'],
+            endpoints: ['chat_completions', 'responses'],
+            routing: {
+              reasoningEfforts: ['low', 'medium'],
+              contextWindowTokens: 1_050_000,
+            },
+          }],
+          modelProtocols: {
+            'gpt-5.4-chat-only': [
+              { protocol: 'chat_completions', support: { state: 'supported' } },
+            ],
+          },
+        },
+      },
+    }));
+    const prevEnv = process.env.AWF_MODEL_API_MAPPING_PATH;
+    process.env.AWF_MODEL_API_MAPPING_PATH = mappingPath;
+    try {
+      jest.isolateModules(() => {
+        const { normalizeModel } = require('./routing-catalogue');
+        const { buildRoutingCandidates: buildIsolated, getModelRoutingChoices } = require('./routing-candidates');
+        const { lookupModelEndpoints: lookupIsolated } = require('./model-api-mapping');
+
+        // routingPatterns without exact protocol fact admits zero endpoints for automatic selection.
+        const routingOnly = normalizeModel('gpt-5.4-routing-only', undefined, 'openai');
+        expect(routingOnly.protocols).toBeUndefined();
+        expect(getModelRoutingChoices(routingOnly, 'openai')).toEqual([]);
+        expect(() => buildIsolated({
+          catalogue: { provider: 'openai', configured: true, discovery: 'complete', models: [routingOnly] },
+        })).toThrow(expect.objectContaining({ code: 'no_route' }));
+
+        // Mixed exact + wildcard: admits ONLY exact chat-completions, never wildcard-derived responses.
+        const chatOnly = normalizeModel('gpt-5.4-chat-only', undefined, 'openai');
+        expect(chatOnly.protocols).toEqual(['chat-completions']);
+        const pool = buildIsolated({
+          catalogue: { provider: 'openai', configured: true, discovery: 'complete', models: [chatOnly] },
+        });
+        expect(pool.choices.map(choice => choice.model)).toEqual([
+          'openai/gpt-5.4-chat-only',
+          'openai/gpt-5.4-chat-only',
+        ]);
+        expect(Object.values(pool.byId).every(entry => entry.protocol === 'chat-completions')).toBe(true);
+        expect(() => buildIsolated({
+          catalogue: { provider: 'openai', configured: true, discovery: 'complete', models: [chatOnly] },
+          endpoints: ['/responses'],
+        })).toThrow(expect.objectContaining({ code: 'no_route' }));
+
+        // Direct synthetic catalogue with unverified responses protocol is also narrowed to exact chat-completions.
+        const syntheticPool = buildIsolated({
+          catalogue: {
+            provider: 'openai',
+            configured: true,
+            discovery: 'complete',
+            models: [{ id: 'gpt-5.4-chat-only', efforts: ['medium'], protocols: ['chat-completions', 'responses'] }],
+          },
+        });
+        expect(Object.values(syntheticPool.byId).map(entry => entry.protocol)).toEqual(['chat-completions']);
+
+        // Explicit model lookup keeps family wildcard behavior for both models.
+        expect(lookupIsolated('gpt-5.4-routing-only', 'openai').endpoints)
+          .toEqual(['chat_completions', 'responses']);
+        expect(lookupIsolated('gpt-5.4-chat-only', 'openai').endpoints)
+          .toEqual(['chat_completions', 'responses']);
+      });
+    } finally {
+      if (prevEnv === undefined) delete process.env.AWF_MODEL_API_MAPPING_PATH;
+      else process.env.AWF_MODEL_API_MAPPING_PATH = prevEnv;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('follows declared exact protocol facts for Anthropic exact IDs claude-haiku-4-5-20251001 and claude-mythos-preview', async () => {
+    const ids = ['claude-haiku-4-5-20251001', 'claude-mythos-preview'];
+    const source = createRoutingCatalogue({
+      getAdapter: provider => provider === 'anthropic'
+        ? { name: 'anthropic', isEnabled: () => true, getTargetHost: () => 'api.anthropic.com' }
+        : null,
+      getDiscoveredModels: () => ids,
+      getRuntimeModels: () => [{ id: 'claude-haiku-4-5-20251001', supportedReasoningEfforts: [] }],
+    });
+    const snapshot = await source.getSnapshot({ provider: 'anthropic' });
+    const supportedIds = ids.filter(id => lookupExactModelEndpoints(id, 'anthropic')?.endpoints.includes('messages'));
+    if (supportedIds.length === 0) {
+      expect(() => buildRoutingCandidates({ catalogue: snapshot }))
+        .toThrow(expect.objectContaining({ code: 'no_route' }));
+      return;
+    }
+    const pool = buildRoutingCandidates({ catalogue: snapshot });
+    for (const id of ids) {
+      const choices = pool.choices.filter(choice => choice.model === `anthropic/${id}`);
+      if (supportedIds.includes(id)) expect(choices.length).toBeGreaterThan(0);
+      else expect(choices).toHaveLength(0);
+    }
+    expect(Object.values(pool.byId).every(entry => entry.protocol === 'messages')).toBe(true);
   });
 });

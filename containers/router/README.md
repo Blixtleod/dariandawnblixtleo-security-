@@ -143,12 +143,31 @@ message, with no tools. Its expected output has this shape, defined by
 Forward the validated classifier output unchanged in `/route`'s `classification` field,
 as the routing example does. `/classify` itself returns a call plan, not this inferred result.
 The caller runs the classifier and passes its output to `/route`.
-Successful classification plans always contain at least one eligible choice.
-If no offered classifier choice is supported, `/classify` returns `422 no_route`.
-An empty successful ranking is not a signal to continue without classification.
+Without an opt-in decision plan, `/classify` returns `422 no_route` if no
+offered generative classifier is supported.
 Before executing a plan, the caller must check the complete generated messages against
 the classifier model's context capacity, including output and reasoning allowance.
 Prompt escaping can expand the input. The HTTP request-size limit does not prove fit.
+
+To opt into decision classification, send `X-AWF-Include-Decision-Plan: 1` with
+the same request body. Older routers and tables without a decision order return
+the same generative response as before. A v3 table with a nonempty decision order
+can return two additional fields:
+
+- `ranked_decision_choices`: ordered `provider/model` identities without effort or parameters.
+  The caller checks whether each is eligible on its configured backend.
+- `decision_plan`: `shared_instructions` and `questions` keyed by `task_type`,
+  `scope`, `task_complexity`, and `mode`. Each question has `instructions` and
+  ordered `choices` with a `value` and, where needed, a `description`.
+
+The generative prompts are unchanged. Reuse the evidence from `prompt` by finding the
+single `\n\n<conversation_data>\n` boundary and taking the suffix beginning with
+`<conversation_data>`, including the tags. No other field repeats the evidence.
+`ranked_choices` still contains only offered generative model and effort choices
+and may be empty only when the two decision fields are present. The router omits
+both decision fields if the serialized response would exceed 1,048,576 bytes.
+It then returns the original generative plan if it fits, or `422 no_route`.
+The CLI does not opt in.
 
 Set `objective.mode` to `"auto"` to use `classification.mode`, which recommends `economy`,
 `balanced`, or `robust`. Auto falls back to `balanced` when `classification` is omitted or
@@ -160,7 +179,7 @@ caller policy permits continuing after a failure. This fallback never invents a 
 model or a default reasoning effort. Context exclusions and missing-profile errors still apply.
 
 An explicit `economy`, `balanced`, or `robust` objective mode always takes precedence over
-the classifier's mode. The goal remains the caller's choice of `cost` or `cost-speed`.
+the classifier's mode. The goal is `cost`; retired goals are never substituted.
 `/route` returns exact offered choices in preference order with the same response shape
 for automatic and explicit modes.
 
@@ -358,32 +377,33 @@ catalogue.
 
 ## Routing tables
 
-`routing/` holds one file per published profile, named `{goal}-{mode}.json` for the goals `cost`
-and `cost-speed` and the modes `economy`, `balanced`, and `robust`. Each file contains the
+`routing/` holds files named `{goal}-{mode}.json`. The served goal is `cost`, with the modes
+`economy`, `balanced`, and `robust`. Each file contains the
 ordered provider/model or provider/model-effort identities for every label cell and a separate
 classifier ranking. Prices, benchmark evidence, fitted parameters, and provider credentials stay
 outside the runtime package.
 
-The service loads every table it is given and picks one per request from `objective.goal` and
+The service validates every table it is given and picks one per request from `objective.goal` and
 the resolved mode. Auto is a selection rule, not a separate table profile. `/capabilities`
-lists only the fixed profiles that are loaded. For all automatic choices to work, load the
-three mode tables for each supported goal. The bundled `routing/` directory contains all six.
+lists only the fixed cost profiles that are loaded. For all automatic choices to work, load the
+three cost mode tables. Directory bundles must contain all three `cost` profiles (`economy`,
+`balanced`, and `robust`); missing required profiles or retired `cost-speed` table files fail
+validation at startup and in `validate-data`.
 
-A resolved profile that is not served fails with `invalid_request`, including when the
-balanced fallback table is missing. An inferred `robust` mode never silently becomes
-`balanced` because a table is unavailable. Single-file deployments work only when the
+A resolved profile that is not served fails with `invalid_request`. An inferred `robust` mode
+never silently becomes `balanced` because a table is unavailable. Single-file deployments work only when the
 resolved profile matches that file.
 
-Tables loaded together must agree on their repository, model catalogue, and classifier
-order, so they differ only in their routing order. Select a directory or a single file with
-`--routing-tables` or `GH_AW_ROUTER_ROUTING_TABLES`, and mount or publish generated tables
-read-only.
+Tables loaded together must share one schema version, repository, agent catalogue, and generative
+classifier order. In v3 bundles every profile must also share the same decision order. Select a
+directory or a single file with `--routing-tables` or `GH_AW_ROUTER_ROUTING_TABLES`, and mount or
+publish generated tables read-only.
 
-Only `schema_version` 2 is supported, and the loader rejects any other value. Version 2 replaced
-the `explain` task type with `analyze` and `review`, so version 1 tables no longer load. A table
-declares one fixed `cost` or `cost-speed` profile and carries no default-effort aliases. This
-format marker remains independent because tables can be supplied through a file or mount without
-replacing the router image.
+The loader supports `schema_version` 2 and 3. Version 2 replaced
+the `explain` task type with `analyze` and `review`, so version 1 tables no longer load. Each table
+declares one fixed `cost` profile and carries no default-effort aliases. This format marker
+remains independent because tables can be supplied through a file or mount without replacing the
+router image.
 
 [schemas/routing-table.v2.schema.json](schemas/routing-table.v2.schema.json) specifies the
 table file format as a JSON Schema. The loader also enforces rules that relate parts of a table
@@ -393,9 +413,44 @@ no two groups have the same ranking, and a model listed with explicit efforts is
 without one. The schema requires `schema_version`, which the loader defaults to 2 when it's
 missing.
 
-A published schema file never changes. A format change adds a new schema file, such as
-`routing-table.v3.schema.json`, and bumps `schema_version`. Every table must validate against
-the schema for its `schema_version`.
+[Version 3](schemas/routing-table.v3.schema.json) adds a required
+`decision_classifier_choices` array. The list can be empty, but its entries must be
+unique canonical `provider/model` strings without an effort suffix, query, or fragment.
+It does not change the generative `classification_choices`, agent rankings, or
+`/capabilities` catalogue.
+For example, `openai/gpt-6-luna` can be a decision choice while
+`openai/gpt-6-luna:low` keeps its normal generative and agent positions. For publication,
+AWF checks generative preferences and agent rankings against its model catalogue to
+reject decision-only identities, including ones written with efforts. The API proxy
+also checks model roles for automatic selection at runtime.
+
+A published schema file never changes. Every table must validate against the schema for
+its `schema_version`. The bundled production tables are v3, and their decision order lists
+only `github-copilot/microsoft-decision-1-1`. Deploy a v3-capable reader before mounting a
+generated v3 bundle, and replace all profiles together.
+
+### Cost-only routing contract
+
+Released-reader history:
+
+| AWF image tag | Router | Bundle shape | Speed behavior |
+| --- | --- | --- | --- |
+| `0.29.16` | `0.3.1` | Six tables (also accepted three cost tables) | Served `cost-speed` when loaded |
+| `0.29.17` to `0.29.23` | `0.4.0` to `0.5.1` | Accepted three cost tables or legacy six-table bundles | Rejected `cost-speed` requests; ignored legacy `cost-speed` tables |
+| Post-`0.29.23` | `0.6.0`+ | Three `cost` tables only | Rejects `cost-speed` requests and `cost-speed` table files |
+
+Router **0.6.0** removes the bundled `cost-speed` tables and stops accepting `cost-speed` table
+files in the loader. `/capabilities` advertises only `cost` profiles, `cost-speed` table files
+fail fast at startup and during `validate-data`, and explicit `cost-speed` requests continue to
+fail with HTTP 422 `invalid_json` and an `unsupported routing goal "cost-speed"` detail. The CLI
+reports the same error. Choose `cost` and an appropriate mode deliberately; there is no speed
+alias or automatic conversion. `cost/auto` still uses the classifier recommendation and falls back
+to balanced when the classification is absent or unknown.
+
+Published table schemas v1, v2, and v3 stay frozen and unchanged; the three `cost` profiles are a
+valid subset of those frozen schemas. Keep old six-table release artifacts, image digests,
+schemas, and matching contracts available for old pinned readers. Never replace bytes under an old
+release or digest.
 
 ## Container
 
@@ -418,7 +473,7 @@ SPDX SBOM. The tag is the AWF version, while the image's version label stays the
 
 The image is built `FROM scratch`. It holds only the static binary at
 `/usr/local/bin/gh-aw-router`, the bundled tables under `/routing`, `openapi.yaml` and a CA
-bundle filtered by AWF's CA distrust policy in `trust/`, and has no shell. It serves all six
+bundle filtered by AWF's CA distrust policy in `trust/`, and has no shell. It serves the three cost
 profiles, runs as user `10001:10001`, and needs no credentials or outbound network. It sets
 `GOMAXPROCS=2` and `GOMEMLIMIT=384MiB` to fit AWF's 512 MiB container limit. This invocation
 uses a private network, a read-only filesystem, and no published host port. The service
@@ -462,19 +517,20 @@ under old pins.
 ## Test fixtures
 
 [The routing-contract corpus](testdata/routing-contract) covers all four endpoints using
-synthetic model identities and six distinguishable table profiles. Each case names the method,
+synthetic model identities and three distinguishable cost table profiles. Each case names the method,
 path, expected status, optional headers and a complete request; default to
 `Content-Type: application/json` when headers are omitted. `raw_request` marks malformed JSON,
 and `request_valid: false` marks a schema-invalid object. The test-only `response_file`
 reference shares an exact classifier response between cases. A 204 response has no body.
 
-A case's optional `profiles` list restricts the table files loaded. Otherwise load all six.
-Compare successful responses exactly, including choice order, effort omission, and prompt
+A case's optional `profiles` list restricts the table files loaded. Otherwise test the three cost
+tables. Compare successful responses exactly, including choice order, effort omission, and prompt
 strings. For errors, compare status and the stable `code`; `detail` is diagnostic text, not a
-promise. The Go tests build the six tables in `corpus_test.go` and replay every case through the
+promise. The Go tests build the three cost tables in `corpus_test.go` and replay every case through the
 HTTP handler, and the container tests replay them against the image with the tables mounted.
 They also require unique case IDs, a case for every endpoint, and `explicit-*` route cases that
-cover all six profiles. The fake model identities are test data, not a provider catalogue.
+cover all three cost profiles and reject the retired speed profiles. The fake model identities
+are test data, not a provider catalogue.
 Never send them to live providers. The API proxy's tests copy a subset of these cases.
 
 [The behavior fixtures](testdata/parity) record the expected heuristic labels, request

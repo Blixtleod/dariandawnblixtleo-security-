@@ -9,6 +9,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as yaml from 'js-yaml';
+import { privateSocketTestHelpers } from './private-host-sockets';
+import { normalizeEnclavesConfig } from './parsers/enclave-parser';
 
 // Create mock functions (must remain per-file — jest.mock() is hoisted before imports)
 
@@ -53,6 +55,63 @@ describe('generateDockerCompose', () => {
 
   afterEach(() => {
     fs.rmSync(mockConfig.workDir, { recursive: true, force: true });
+  });
+
+  (process.platform === 'linux' ? it : it.skip)('gates the final agent service only with private socket declarations', () => {
+    const privateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-compose-private-'));
+    const readFileSync = fs.readFileSync;
+    const mountinfo = jest.spyOn(jest.requireActual<typeof fs>('fs'), 'readFileSync').mockImplementation((file, options) =>
+      file === '/proc/self/mountinfo' ? '1 0 8:1 / / rw - ext4 /dev/root rw' : readFileSync(file, options));
+    const uid = jest.spyOn(process, 'getuid').mockReturnValue(0);
+    const env = jest.replaceProperty(process, 'env', { ...process.env, DOCKER_CONTEXT: undefined, DOCKER_HOST: undefined });
+    try {
+      const plain = generateDockerCompose({ ...mockConfig, privateHostSocketDirs: [] }, mockNetworkConfig).services.agent;
+      const isolated = { ...mockConfig, privateHostSocketDirs: [privateDir] };
+      const agent = generateDockerCompose(isolated, mockNetworkConfig).services.agent;
+      const { CONTROL_DIR, ENTRYPOINT, wrapPrivateHostSocketCommand } = privateSocketTestHelpers;
+      expect(plain.entrypoint).toBeUndefined();
+      expect(plain.tmpfs?.join(' ')).not.toContain(CONTROL_DIR);
+      expect(agent.entrypoint).toEqual(ENTRYPOINT.map(arg => arg.replace(/\$/g, '$$$$')));
+      expect(agent.command).toEqual(wrapPrivateHostSocketCommand(plain.command as string[]));
+      expect(agent.runtime).toBe('runc');
+      expect(agent.tmpfs).toEqual(expect.arrayContaining([
+        expect.stringMatching(new RegExp(`^${CONTROL_DIR}:`)),
+        expect.stringMatching(new RegExp(`^/host${CONTROL_DIR}/probe:`)),
+      ]));
+      expect(() => generateDockerCompose({
+        ...isolated, volumeMounts: [`${privateDir}:/socket-test:ro`],
+      }, mockNetworkConfig)).toThrow('overlaps');
+    } finally {
+      mountinfo.mockRestore();
+      uid.mockRestore();
+      env.restore();
+      fs.rmSync(privateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the private home for HOME, tool sources, credential masks, and run-scoped sessions', () => {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(mockConfig.workDir, 'home-')));
+    fs.mkdirSync(path.join(home, '.config/glab-cli'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config/glab-cli/config.yml'), '');
+    const compose = generateDockerCompose({
+      ...mockConfig,
+      homeDir: home,
+      envAll: true,
+      additionalEnv: { HOME: '/runner-home-must-not-override' },
+    }, mockNetworkConfig);
+    const agent = compose.services.agent;
+    expect(agent.environment?.HOME).toBe(home);
+    expect(agent.environment?.AWF_CHROOT_IDENTITY_HOME).toBe(home);
+    expect(agent.volumes).toContain(`${mockConfig.workDir}-chroot-home:/host${home}:rw`);
+    expect(agent.volumes).toContain(`${home}/.config:/host${home}/.config:rw`);
+    expect(agent.volumes).toContain(`/dev/null:/host${home}/.config/glab-cli/config.yml:ro`);
+    expect(agent.volumes).toContain(`/dev/null:${home}/.config/glab-cli/config.yml:ro`);
+    expect(agent.volumes).toContain(`${mockConfig.workDir}/agent-session-state:/host${home}/.copilot/session-state:rw`);
+    const hostHome = process.env.HOME;
+    if (hostHome) {
+      expect(agent.volumes).not.toContain(`${hostHome}/.config:/host${hostHome}/.config:rw`);
+      expect(agent.volumes).not.toContain(`${hostHome}/.copilot:/host${hostHome}/.copilot:rw`);
+    }
   });
 
     it('redacts aggregate OTLP credentials and logs settings in audit snapshots without mutating runtime config', () => {
@@ -189,7 +248,7 @@ describe('generateDockerCompose', () => {
       ]);
       expect(apiProxyService.networks['awf-routing']).toEqual({});
       expect(apiProxyService.depends_on.router).toEqual({
-        condition: 'service_healthy',
+        condition: 'service_started',
       });
       expect(apiProxyService.depends_on['squid-proxy']).toEqual({
         condition: 'service_healthy',
@@ -202,6 +261,32 @@ describe('generateDockerCompose', () => {
       );
       expect(agentEnvironment.AWF_ROUTING_CONFIG).toBeUndefined();
       expect(result.networks['awf-routing']).toMatchObject({ internal: true });
+    });
+
+    it.each([false, true])('keeps combined feature networks ordered and isolated (networkIsolation=%s)', (networkIsolation) => {
+      const result = generateDockerCompose(routedConfig({
+        networkIsolation,
+        images: undefined,
+        enclaves: normalizeEnclavesConfig([{ agent: { model: 'test-model' }, repos: [] }]),
+      }), { ...mockNetworkConfig, proxyIp: '172.30.0.30' });
+
+      expect(Object.keys(result.networks)).toEqual([
+        'awf-net',
+        ...(networkIsolation ? ['awf-ext'] : []),
+        'awf-enclave-agent',
+        'awf-enclave-agent-egress',
+        'awf-enclave-mcp-control',
+        'awf-routing',
+      ]);
+      expect(result.services.agent.networks).toEqual({
+        'awf-net': { ipv4_address: mockNetworkConfig.agentIp },
+      });
+      expect(Object.keys(result.services['enclave-agent-api-proxy'].networks!)).toEqual([
+        'awf-enclave-agent', 'awf-enclave-agent-egress',
+      ]);
+      expect(Object.keys(result.services['enclave-mcp-server'].networks!)).toEqual(['awf-enclave-mcp-control']);
+      expect(Object.keys(result.services.router.networks!)).toEqual(['awf-routing']);
+      expect(Object.keys(result.services['api-proxy'].networks!)).toEqual(['awf-net', 'awf-routing']);
     });
 
     it('keeps cloud-hypervisor routing on the host proxy and private router bridge', () => {
@@ -219,7 +304,7 @@ describe('generateDockerCompose', () => {
       expect(router.ports).toBeUndefined();
       expect(result.networks['awf-routing']).toMatchObject({ internal: true });
       expect(proxy.networks).toHaveProperty('awf-routing');
-      expect(proxy.depends_on.router).toEqual({ condition: 'service_healthy' });
+      expect(proxy.depends_on.router).toEqual({ condition: 'service_started' });
       expect(proxy.volumes).toEqual(expect.arrayContaining([
         `${mockConfig.workDir}-routing/input:/run/awf-routing/input:ro`,
         `${mockConfig.workDir}-routing/output:/run/awf-routing/output:rw`,

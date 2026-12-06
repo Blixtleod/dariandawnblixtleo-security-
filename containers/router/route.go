@@ -155,7 +155,7 @@ func (t *Table) Route(req *RouteRequest) (*RouteResponse, error) {
 }
 
 // Service serves one routing profile per table. Every table shares the
-// repository, model catalogue and classifier order of the first.
+// repository, model catalogue and classifier orders of the first served table.
 type Service struct {
 	tables  map[Profile]*Table
 	primary *Table
@@ -165,9 +165,11 @@ type Service struct {
 // file at path.
 func LoadService(path string) (*Service, error) {
 	paths := []string{path}
+	directory := false
 	if info, err := os.Stat(path); err != nil {
 		return nil, err
 	} else if info.IsDir() {
+		directory = true
 		// ReadDir rather than Glob, so a directory name holding [, * or ? still works.
 		entries, err := os.ReadDir(path)
 		if err != nil {
@@ -191,26 +193,48 @@ func LoadService(path string) (*Service, error) {
 		}
 		tables[i] = t
 	}
-	return NewService(tables)
+	s, err := NewService(tables)
+	if err != nil {
+		return nil, err
+	}
+	if directory {
+		for _, p := range Profiles {
+			if s.tables[p] == nil {
+				return nil, fmt.Errorf("routing table bundle is missing required profile %s", p.Key())
+			}
+		}
+	}
+	return s, nil
 }
 
-// NewService indexes tables by profile, rejecting a profile served twice and
-// tables that disagree outside their rankings.
+// NewService indexes tables by profile, rejecting unsupported or duplicate
+// profiles and tables that disagree outside their rankings.
 func NewService(tables []*Table) (*Service, error) {
 	if len(tables) == 0 {
 		return nil, errors.New("a service requires at least one routing table")
 	}
-	s := &Service{tables: map[Profile]*Table{}, primary: tables[0]}
+	s := &Service{tables: map[Profile]*Table{}}
+	reference := tables[0]
 	for _, t := range tables {
-		if _, ok := s.tables[t.Profile]; ok {
+		if !slices.Contains(Profiles, t.Profile) {
+			return nil, fmt.Errorf("routing table profile is not supported: %s", t.Profile.Key())
+		}
+		if s.tables[t.Profile] != nil {
 			return nil, fmt.Errorf("more than one routing table declares %s", t.Profile.Key())
 		}
-		if t.Repository != s.primary.Repository || !sameCatalogue(t.Pairs, s.primary.Pairs) ||
-			!slices.Equal(t.Classification, s.primary.Classification) {
+		if t.schemaVersion != reference.schemaVersion {
+			return nil, errors.New("routing profiles must share one schema_version")
+		}
+		if t.Repository != reference.Repository || !sameCatalogue(t.Pairs, reference.Pairs) ||
+			!slices.Equal(t.Classification, reference.Classification) {
 			return nil, errors.New("routing profiles must share one repository, model catalogue, and classifier order")
+		}
+		if !slices.Equal(t.DecisionClassification, reference.DecisionClassification) {
+			return nil, errors.New("routing profiles must share one decision classifier order")
 		}
 		s.tables[t.Profile] = t
 	}
+	s.primary = reference
 	return s, nil
 }
 
@@ -254,14 +278,21 @@ func (s *Service) Capabilities() Capabilities {
 	}
 }
 
-// Classify plans a classifier call over the shared classifier order.
-func (s *Service) Classify(req *ClassifyRequest) (*ClassifyResponse, error) {
-	return ClassificationPlan(req, s.primary.Classification)
+// Classify plans a classifier call over the shared classifier orders.
+func (s *Service) Classify(req *ClassifyRequest, includeDecisions bool) (*ClassifyResponse, error) {
+	var decisions []string
+	if includeDecisions {
+		decisions = s.primary.DecisionClassification
+	}
+	return ClassificationPlan(req, s.primary.Classification, decisions)
 }
 
 // Route resolves automatic mode and ranks the offered models with the profile's
 // table.
 func (s *Service) Route(req *RouteRequest) (*RouteResponse, error) {
+	if req.Objective.Goal != GoalCost {
+		return nil, requestError(BadRequest, "%s", unsupportedGoalDetail(req.Objective.Goal))
+	}
 	profile := resolvedProfile(req)
 	t := s.tables[profile]
 	if t == nil {

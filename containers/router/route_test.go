@@ -286,7 +286,7 @@ func TestServiceResolvesAutoMode(t *testing.T) {
 		{ModeBalanced, RecommendEconomy, ModeBalanced},
 		{ModeRobust, RecommendBalanced, ModeRobust},
 	}
-	for _, goal := range []Goal{GoalCost, GoalCostSpeed} {
+	for _, goal := range []Goal{GoalCost} {
 		for _, c := range cases {
 			s, err := NewService(profileTables(t, Profile{goal, c.effective}))
 			if err != nil {
@@ -331,7 +331,7 @@ func TestServiceRejectsUnservedProfiles(t *testing.T) {
 		{ModeRobust, ptr(RecommendUnknown), ModeBalanced},
 		{ModeRobust, nil, ModeBalanced},
 	}
-	for _, goal := range []Goal{GoalCost, GoalCostSpeed} {
+	for _, goal := range []Goal{GoalCost} {
 		for _, c := range cases {
 			doc := syntheticDocument()
 			doc["profile"] = map[string]any{"goal": string(goal), "mode": string(c.served)}
@@ -412,7 +412,7 @@ func TestBundledProfilesRouteAndClassify(t *testing.T) {
 	alias.ID = "alias"
 	offered = slices.Insert(offered, 1, alias)
 	req := &ClassifyRequest{Conversation: List[Message]{userText("Classify this request")}, Models: offered}
-	resp, err := s.Classify(req)
+	resp, err := s.Classify(req, false)
 	if err != nil {
 		t.Fatal(err)
 	}

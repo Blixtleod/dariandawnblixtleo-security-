@@ -2,7 +2,7 @@
 # Supply the release's build-tools digest, or a locally built base via BuildKit context.
 ARG BUILD_TOOLS_IMAGE=awf-build-tools
 
-FROM python:3.13.18-alpine3.24@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS enclave-script
+FROM python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd AS enclave-script
 LABEL io.github.awf.enclave.role="script"
 
 RUN apk upgrade --no-cache \
@@ -23,7 +23,7 @@ RUN apk add --no-cache openssl ca-certificates \
     && sh /opt/awf/trust/install-system-trust.sh \
     && rm -f /sbin/apk
 
-FROM node:26.11.1-trixie-slim@sha256:193fe51b64e77981119c98c2002c9e32a70e2f006fb4d25068ce0558998917f0 AS enclave-agent-build
+FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS enclave-agent-build
 
 COPY trust/ /opt/awf/trust/
 RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates \
@@ -34,8 +34,16 @@ ENV NODE_OPTIONS="--require=/opt/awf/trust/node-trust.cjs"
 ARG NPM_CONFIG_REGISTRY=https://packagefeedproxy.microsoft.io/npm/
 ARG CODEX_VERSION=0.159.3
 ARG CLAUDE_VERSION=2.1.280
-RUN npm_config_ignore_scripts=false npm install --global --include=optional --install-strategy=nested \
-      "@openai/codex@${CODEX_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+      amd64) codex_arch=x64 ;; \
+      arm64) codex_arch=arm64 ;; \
+      *) echo "Unsupported Codex architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && npm_config_ignore_scripts=false npm install --global --include=optional --install-strategy=nested \
+      "@openai/codex@${CODEX_VERSION}" \
+      "@openai/codex-linux-${codex_arch}@npm:@openai/codex@${CODEX_VERSION}-linux-${codex_arch}" \
+      "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
     && for engine in codex claude; do \
          launcher="$(readlink -f "/usr/local/bin/$engine")"; \
          if head -n 1 "$launcher" | grep -q '^#!/usr/bin/env node'; then \
@@ -106,7 +114,7 @@ RUN chmod 0555 /usr/local/bin/run-enclave-agent \
     && rm -rf /usr/local/bin/__pycache__ \
     && mkdir -p /agent /awf/seed /run/awf-enclave-github
 
-FROM node:26.11.1-alpine3.24@sha256:143494b1da2945f061539253adc65e4f1569ddf07da2d384c022c791a9d90a4a AS enclave-mcp-server
+FROM node:26.13.1-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS enclave-mcp-server
 
 COPY trust/ /opt/awf/trust/
 RUN apk add --no-cache openssl ca-certificates \

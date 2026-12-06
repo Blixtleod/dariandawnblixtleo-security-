@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { execFileSync, spawnSync } from 'child_process';
@@ -19,7 +20,7 @@ const action = yaml.load(fs.readFileSync(path.join(root, 'action.yml'), 'utf8'))
 };
 const installAction = action.runs.steps.find(step => step.name === 'Install awf')!.run!;
 const pullAction = action.runs.steps.find(step => step.name === 'Pull Docker images')!.run!;
-const scratch = path.join(root, `.bootstrap-provenance-tests-${process.pid}`);
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-bootstrap-provenance-'));
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const tag = 'v1.2.3';
 const images = [
@@ -57,6 +58,7 @@ function fixture(options: { bundle?: boolean; identityTag?: string; containers?:
   })) fs.writeFileSync(path.join(assets, name), content);
   const scripts = {
     gh: `#!/bin/bash
+printf '%s\\n' "$*" >> "$CASE_DIR/gh-invocations.log"
 if [ "$3" = "--help" ]; then
   [ "\${GH_NO_SUPPORT:-}" != "1" ] || exit 1
   if [ "\${GH_MISSING_FLAG:-}" != "1" ]; then
@@ -72,16 +74,32 @@ if [ "$3" = "--help" ]; then
   exit "\${GH_HELP_STATUS:-0}"
 fi
 printf '%s\\n' "$*" >> "$CASE_DIR/gh.log"
+printf '%s:%s:%s:%s\\n' "\${GH_TOKEN:+present}" "\${GITHUB_TOKEN:+present}" \
+  "\${GH_ENTERPRISE_TOKEN:+present}" "\${GITHUB_ENTERPRISE_TOKEN:+present}" >> "$CASE_DIR/gh-auth.log"
 [ "$1 $2" = "attestation verify" ] || exit 51
 [[ "$*" == *"--hostname github.com"* ]] || exit 52
 [[ "$*" == *"--repo github/gh-aw-firewall"* ]] || exit 53
 [[ "$*" == *"--signer-workflow github/gh-aw-firewall/.github/workflows/release.yml"* ]] || exit 54
 [[ "$*" == *"--cert-oidc-issuer https://token.actions.githubusercontent.com"* ]] || exit 55
 [[ "$*" == *"--deny-self-hosted-runners"* ]] || exit 56
-if [ -n "\${FAIL_ATTESTATION:-}" ] && [[ "$3" == *"$FAIL_ATTESTATION"* ]]; then exit 57; fi
+if [ "\${VERIFY_ANONYMOUS:-}" = "1" ]; then
+  [[ -z "\${GH_TOKEN:-}\${GITHUB_TOKEN:-}\${GH_ENTERPRISE_TOKEN:-}\${GITHUB_ENTERPRISE_TOKEN:-}" ]] || exit 58
+  [[ "$GH_HOST" == github.com && "$GH_CONFIG_DIR" == "$CASE_DIR/"*/gh-config.* ]] || exit 59
+  [[ -d "$GH_CONFIG_DIR" && -z "$(ls -A "$GH_CONFIG_DIR")" ]] || exit 62
+  [[ "$4" == --bundle && -s "$5" ]] || exit 60
+  expected='{"signature":"fixture"}'
+  [ "$(cat "$5")" = "\${EXPECTED_BUNDLES:-$expected}" ] || exit 61
+fi
+if [ -n "\${FAIL_ATTESTATION:-}" ] && [[ "$3" == *"$FAIL_ATTESTATION"* ]]; then
+  echo "\${ATTESTATION_ERROR:-attestation rejected}" >&2
+  exit 57
+fi
 `,
     curl: `#!/bin/bash
 url=""
+printf '%s\\n' "$*" >> "$CASE_DIR/curl-invocations.log"
+printf '%s\\n' "\${GITHUB_TOKEN:+present}" >> "$CASE_DIR/curl-auth-env.log"
+if [ "\${VERIFY_ANONYMOUS:-}" = "1" ] && [[ "$*" == *"Authorization:"* ]]; then exit 58; fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) output="$2"; shift 2 ;;
@@ -91,13 +109,32 @@ while [ "$#" -gt 0 ]; do
 done
 asset="\${url##*/}"
 printf '%s\\n' "$asset" >> "$CASE_DIR/curl.log"
-if [ "$asset" = latest ]; then printf '{"tag_name": "%s"}\\n' "\${LATEST_TAG:-v1.2.3}"; exit; fi
+if [[ "$url" == https://api.github.com/repos/github/gh-aw-firewall/attestations/sha256:* ]]; then
+  [ "\${ATTESTATION_API_STATUS:-0}" = 0 ] || exit "$ATTESTATION_API_STATUS"
+  if [ -n "\${ATTESTATION_RESPONSE:-}" ]; then
+    printf '%s\\n' "$ATTESTATION_RESPONSE"
+  else
+    printf '%s\\n' '{"attestations":[{"bundle":{"signature":"fixture"}}]}'
+  fi
+  exit
+fi
+if [ "$url" = "https://bundles.example.test/fixture" ]; then
+  [ "\${BUNDLE_STATUS:-0}" = 0 ] || exit "$BUNDLE_STATUS"
+  response='{"signature":"fixture"}'
+  printf '%s\\n' "\${BUNDLE_RESPONSE:-$response}"
+  exit
+fi
+if [ "$asset" = latest ]; then
+  [ "\${CURL_LATEST_STATUS:-0}" = "0" ] || { echo "latest lookup failed" >&2; exit "$CURL_LATEST_STATUS"; }
+  printf '{"tag_name": "%s"}\\n' "\${LATEST_TAG:-v1.2.3}"
+  exit
+fi
 cp "$CASE_DIR/assets/$asset" "$output"
 `,
     file: '#!/bin/bash\necho "$1: ELF 64-bit LSB executable"\n',
     uname: '#!/bin/bash\nif [ "$1" = "-s" ]; then echo Linux; else echo x86_64; fi\n',
     docker: '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CASE_DIR/docker.log"\nexit "${DOCKER_STATUS:-0}"\n',
-    node: '#!/bin/bash\necho v22.0.0\n',
+    node: '#!/bin/bash\n[ "\${NODE_STATUS:-0}" = "0" ] || exit "$NODE_STATUS"\necho v22.0.0\n',
     'helper-installer': `#!/bin/bash
 cat > "$CASE_DIR/helper-install-body"
 printf '%s\\n' "$*" >> "$CASE_DIR/helper-install.log"
@@ -114,7 +151,7 @@ printf "%s" "\${GH_TOKEN+x}" > ${JSON.stringify(path.join(directory, 'helper-hos
   return {
     directory,
     assets,
-    run(target: 'installer' | 'action' | 'pull', overrides: Record<string, string> = {}) {
+    run(target: 'installer' | 'action' | 'pull', overrides: Record<string, string> = {}, args: string[] = []) {
       if (overrides.UNSUPPORTED_STORAGE_HOST) {
         fs.writeFileSync(path.join(directory, 'unsupported-storage-host'), '');
       }
@@ -127,10 +164,10 @@ printf "%s" "\${GH_TOKEN+x}" > ${JSON.stringify(path.join(directory, 'helper-hos
           .replace('/usr/bin/python3 -I "$TEMP_DIR/$helper" check-install-host',
             '"$CASE_DIR/bin/helper-host-check" "$TEMP_DIR/$helper"') +
           '\ncheck_sudo() { :; }\n' +
-          // Keep all test artifacts in this project's scratch directory, never the OS temp area.
-          'INSTALL_DIR="$CASE_DIR/installed"\nmain "$INPUT_VERSION"\n'
+          // Keep installer writes inside the private fixture directory.
+          'INSTALL_DIR="$CASE_DIR/installed"\nmain "$INPUT_VERSION" "$@"\n'
         : target === 'action' ? installAction : pullAction;
-      return spawnSync('bash', ['-c', script], {
+      return spawnSync('bash', ['-c', script, 'test', ...args], {
         cwd: directory,
         encoding: 'utf8',
         env: {
@@ -140,7 +177,11 @@ printf "%s" "\${GH_TOKEN+x}" > ${JSON.stringify(path.join(directory, 'helper-hos
           AWF_VERSION: '',
           AWF_FORCE_BINARY: options.bundle ? '' : '1',
           INPUT_VERSION: tag,
+          GH_TOKEN: '',
           GITHUB_TOKEN: '',
+          GH_ENTERPRISE_TOKEN: '',
+          GITHUB_ENTERPRISE_TOKEN: '',
+          GITHUB_SERVER_URL: 'https://github.com',
           RUNNER_TEMP: directory,
           GITHUB_OUTPUT: path.join(directory, 'output'),
           GITHUB_PATH: path.join(directory, 'github-path'),
@@ -208,10 +249,245 @@ describe('release bootstrap authentication', () => {
       expect(calls[3]).toContain('containers.txt');
       expect(f.log('output')).toContain(`squid=sha256:${'a'.repeat(64)}`);
     } else {
-      expect(calls[3]).toContain('enclave-storage-helper.py');
-      expect(f.log('helper-install.log')).toContain('1.2.3');
-      expect(f.log('helper-host-check-token')).toBe('');
+      expect(calls).toHaveLength(3);
+      expect(f.log('curl.log')).not.toContain('enclave-storage-helper.py');
+      expect(f.log('helper-install.log')).toBe('');
     }
+  });
+
+  for (const target of ['installer', 'action'] as const) {
+    it.each([
+      'https://acme.ghe.com',
+      'https://github.company.com',
+    ])(`${target} verifies public attestations anonymously from %s`, serverUrl => {
+      const f = fixture();
+      const config = path.join(f.directory, 'original-config');
+      fs.mkdirSync(config);
+      fs.writeFileSync(path.join(config, 'hosts.yml'), 'untrusted fixture config\n');
+      const result = f.run(target, {
+        GITHUB_SERVER_URL: serverUrl,
+        GH_HOST: new URL(serverUrl).hostname,
+        GH_CONFIG_DIR: config,
+        GH_TOKEN: 'enterprise-fixture',
+        GITHUB_TOKEN: 'enterprise-fixture',
+        GH_ENTERPRISE_TOKEN: 'enterprise-fixture',
+        GITHUB_ENTERPRISE_TOKEN: 'enterprise-fixture',
+        VERIFY_ANONYMOUS: '1',
+        INPUT_VERSION: target === 'installer' ? '' : 'latest',
+      });
+      expect(result.status).toBe(0);
+      const calls = f.log('gh.log').trim().split('\n');
+      expect(calls).toHaveLength(target === 'installer' ? 3 : 4);
+      for (const call of calls) expect(call).toContain('--bundle');
+      expect(f.log('gh-auth.log').trim().split('\n')).toEqual(calls.map(() => ':::'));
+      expect(f.log('curl.log').trim().split('\n').filter(asset => asset.startsWith('sha256:')))
+        .toHaveLength(calls.length);
+      if (target === 'action') {
+        expect(f.log('curl-invocations.log').split('\n').find(line => line.includes('/releases/latest')))
+          .toMatch(/^-q /);
+      }
+      expect(fs.readFileSync(path.join(config, 'hosts.yml'), 'utf8')).toBe('untrusted fixture config\n');
+      const installDirectory = path.join(f.directory, target === 'installer' ? 'downloads' : 'awf-bin');
+      if (fs.existsSync(installDirectory)) {
+        expect(fs.readdirSync(installDirectory).some(name => name.startsWith('gh-config.'))).toBe(false);
+      }
+      // Credential removal is confined to the verifier subprocess.
+      expect(f.log('curl-auth-env.log').trim().split('\n').every(line => line === 'present')).toBe(true);
+      expect(fs.existsSync(path.join(f.directory, target === 'installer' ? 'installed/awf' : 'awf-bin/awf'))).toBe(true);
+    });
+
+    it.each([
+      ['URL-only', '{"attestations":[{"bundle":null,"bundle_url":"https://bundles.example.test/fixture"}]}', '{"signature":"fixture"}'],
+      ['mixed', '{"attestations":[{"bundle":null,"bundle_url":"https://bundles.example.test/fixture"},{"bundle":{"signature":"fixture"}}]}', '{"signature":"fixture"}\n{"signature":"fixture"}'],
+    ])(`${target} verifies %s bundles anonymously`, (_kind, response, expected) => {
+      const f = fixture();
+      const result = f.run(target, {
+        GITHUB_SERVER_URL: 'https://acme.ghe.com',
+        GITHUB_TOKEN: 'enterprise-fixture',
+        VERIFY_ANONYMOUS: '1',
+        ATTESTATION_RESPONSE: response,
+        EXPECTED_BUNDLES: expected,
+      });
+      expect(result.stderr + result.stdout).not.toContain('Release provenance lookup failed');
+      expect(result.status).toBe(0);
+      const requests = f.log('curl-invocations.log').trim().split('\n')
+        .filter(line => line.split(/\s+/).some(token => {
+          try {
+            const u = new URL(token);
+            return u.protocol === 'https:' && u.host === 'bundles.example.test' && u.pathname === '/fixture';
+          } catch {
+            return false;
+          }
+        }));
+      expect(requests).toHaveLength(target === 'installer' ? 3 : 4);
+      for (const request of requests) expect(request).toMatch(/^-q .*--proto =https --proto-redir =https -- /);
+    });
+
+    it.each(['https://github.com', ''])(`${target} retains github.com authentication (server URL=%s)`, serverUrl => {
+      const f = fixture();
+      const result = f.run(target, {
+        GITHUB_SERVER_URL: serverUrl,
+        GH_TOKEN: 'public-fixture',
+        GITHUB_TOKEN: 'public-fixture',
+      });
+      expect(result.status).toBe(0);
+      expect(f.log('gh.log')).not.toContain('--bundle');
+      expect(f.log('gh-auth.log').trim().split('\n').every(line => line === 'present:present::')).toBe(true);
+      expect(f.log('curl.log')).not.toContain('sha256:');
+    });
+
+    it.each<Record<string, string>>([
+      { ATTESTATION_API_STATUS: '22' },
+      { ATTESTATION_RESPONSE: '{"attestations":[]}' },
+      { ATTESTATION_RESPONSE: 'invalid JSON' },
+      { ATTESTATION_RESPONSE: '{"attestations":[{"bundle":null}]}' },
+      { ATTESTATION_RESPONSE: '{"attestations":[{"bundle":null,"bundle_url":"http://example.test/fixture"}]}' },
+      { ATTESTATION_RESPONSE: '{"attestations":[{"bundle":null,"bundle_url":"https://bundles.example.test/fixture"}]}', BUNDLE_STATUS: '22' },
+      { ATTESTATION_RESPONSE: '{"attestations":[{"bundle":null,"bundle_url":"https://bundles.example.test/fixture"}]}', BUNDLE_RESPONSE: 'invalid JSON' },
+      { ATTESTATION_RESPONSE: '{"attestations":[{"bundle":null,"bundle_url":"https://bundles.example.test/fixture"}]}', BUNDLE_RESPONSE: 'null' },
+      { FAIL_ATTESTATION: 'release-identity.txt' },
+    ])(`${target} fails closed on enterprise attestation lookup or verification failure: %j`, failure => {
+      const f = fixture();
+      const result = f.run(target, {
+        GITHUB_SERVER_URL: 'https://acme.ghe.com',
+        GH_TOKEN: 'enterprise-fixture',
+        GITHUB_TOKEN: 'enterprise-fixture',
+        VERIFY_ANONYMOUS: '1',
+        ...failure,
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr + result.stdout).toMatch(/Release provenance (lookup|verification) failed/);
+      expect(fs.existsSync(path.join(f.directory, 'installed/awf'))).toBe(false);
+      expect(fs.existsSync(path.join(f.directory, 'awf-bin/awf'))).toBe(false);
+      expect(f.log('github-path')).toBe('');
+    });
+  }
+
+  it('retains curl configuration and authentication for public action latest lookups', () => {
+    const f = fixture();
+    const result = f.run('action', { INPUT_VERSION: 'latest', GITHUB_TOKEN: 'public-fixture' });
+    expect(result.status).toBe(0);
+    expect(f.log('curl-invocations.log').split('\n').find(line => line.includes('/releases/latest')))
+      .toMatch(/^-fsSL .*Authorization:/);
+  });
+
+  it.each([false, true])('installs a pinned CLI without gh or identity metadata (bundle=%s)', bundle => {
+    const f = fixture({ bundle });
+    const digest = hash(fs.readFileSync(path.join(f.assets, 'checksums.txt'), 'utf8'));
+    fs.unlinkSync(path.join(f.assets, 'release-identity.txt'));
+    const result = f.run('installer', { GH_NO_SUPPORT: '1' }, ['--checksums-sha256', digest.toUpperCase()]);
+    expect(result.status).toBe(0);
+    expect(f.log('gh-invocations.log')).toBe('');
+    expect(f.log('curl.log')).not.toMatch(/release-identity|enclave-storage-helper|latest/);
+    expect(fs.existsSync(path.join(f.directory, 'installed/awf'))).toBe(true);
+  });
+
+  it.each([false, true])('installs a pinned CLI when Sigstore is blocked (bundle=%s)', bundle => {
+    const f = fixture({ bundle });
+    const digest = hash(fs.readFileSync(path.join(f.assets, 'checksums.txt'), 'utf8'));
+    const result = f.run('installer', {
+      FAIL_ATTESTATION: '.',
+      ATTESTATION_ERROR: 'public good verifier is not available (initialization may have failed)',
+    }, ['--checksums-sha256', digest]);
+    expect(result.status).toBe(0);
+    expect(f.log('gh-invocations.log')).toBe('');
+    expect(f.log('curl.log').trim().split('\n')).toEqual([
+      'checksums.txt', bundle ? 'awf-bundle.js' : 'awf-linux-x64',
+    ]);
+    expect(fs.existsSync(path.join(f.directory, 'installed/awf'))).toBe(true);
+  });
+
+  it('supports rootless pinned installation into the user bin directory', () => {
+    const f = fixture({ bundle: true });
+    const digest = hash(fs.readFileSync(path.join(f.assets, 'checksums.txt'), 'utf8'));
+    const result = f.run('installer', { HOME: f.directory }, ['--checksums-sha256', digest, '--rootless']);
+    expect(result.status).toBe(0);
+    expect(fs.existsSync(path.join(f.directory, '.local/bin/awf'))).toBe(true);
+    expect(f.log('gh-invocations.log')).toBe('');
+  });
+
+  it.each([
+    ['--checksums-sha256'],
+    ['--checksums-sha256', 'not-a-digest'],
+    ['--checksums-sha256', 'a'.repeat(64), '--checksums-sha256', 'a'.repeat(64)],
+    ['--rootless', '--install-enclave-storage-helper'],
+    ['--unknown'],
+  ])('rejects invalid installer arguments before download: %j', (...args) => {
+    const f = fixture();
+    expect(f.run('installer', {}, args).status).not.toBe(0);
+    expect(f.log('curl.log')).toBe('');
+  });
+
+  it('requires an explicit version for a manifest pin instead of resolving latest', () => {
+    const f = fixture();
+    const result = f.run('installer', { INPUT_VERSION: '' }, ['--checksums-sha256', 'a'.repeat(64)]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('explicit release version');
+    expect(f.log('curl.log')).toBe('');
+  });
+
+  it('reports latest release lookup failures instead of exiting before diagnostics', () => {
+    const f = fixture();
+    const result = f.run('installer', { INPUT_VERSION: '', CURL_LATEST_STATUS: '22' });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('latest lookup failed');
+    expect(result.stderr).toContain('Failed to fetch latest version from GitHub API');
+  });
+
+  it('falls back to the standalone binary when the Node.js shim fails', () => {
+    const f = fixture({ bundle: true });
+    const result = f.run('installer', { NODE_STATUS: '1' });
+    expect(result.status).toBe(0);
+    expect(f.log('curl.log')).toContain('awf-linux-x64');
+  });
+
+  it('accepts a pinned AWF_VERSION and a binary-mode checksum entry', () => {
+    const f = fixture();
+    const manifest = path.join(f.assets, 'checksums.txt');
+    fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace('  awf-linux-x64', ' *awf-linux-x64'));
+    const digest = hash(fs.readFileSync(manifest, 'utf8'));
+    expect(f.run('installer', { INPUT_VERSION: '', AWF_VERSION: tag },
+      ['--checksums-sha256', digest]).status).toBe(0);
+    expect(f.log('gh-invocations.log')).toBe('');
+    expect(f.log('curl.log')).not.toContain('latest');
+  });
+
+  it.each(['manifest', 'payload', 'duplicate', 'missing', 'malformed', 'suffix'])('fails closed on pinned %s corruption', failure => {
+    const f = fixture();
+    const manifest = path.join(f.assets, 'checksums.txt');
+    if (failure === 'duplicate') fs.appendFileSync(manifest, `${hash('test ELF payload\n')}  awf-linux-x64\n`);
+    if (failure === 'missing') fs.writeFileSync(manifest, `${hash('other')}  other\n`);
+    if (failure === 'malformed') fs.writeFileSync(manifest, 'invalid  awf-linux-x64\n');
+    if (failure === 'suffix') fs.writeFileSync(manifest, `${hash('test ELF payload\n')}  awf-linux-x64 backup\n`);
+    const digest = hash(fs.readFileSync(manifest, 'utf8'));
+    if (failure === 'manifest') {
+      const payload = 'substituted payload\n';
+      fs.writeFileSync(path.join(f.assets, 'awf-linux-x64'), payload);
+      fs.writeFileSync(manifest, `${hash(payload)}  awf-linux-x64\n`);
+    }
+    if (failure === 'payload') fs.appendFileSync(path.join(f.assets, 'awf-linux-x64'), 'changed\n');
+    const result = f.run('installer', {}, ['--checksums-sha256', digest]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/verification failed|exactly one checksum|Invalid checksum/);
+    expect(fs.existsSync(path.join(f.directory, 'installed/awf'))).toBe(false);
+    expect(f.log('gh-invocations.log')).toBe('');
+    if (failure === 'manifest') expect(f.log('curl.log').trim()).toBe('checksums.txt');
+  });
+
+  it('keeps all provenance checks when a pinned install explicitly provisions the helper', () => {
+    const f = fixture();
+    const digest = hash(fs.readFileSync(path.join(f.assets, 'checksums.txt'), 'utf8'));
+    const result = f.run('installer', { GH_TOKEN: 'present' },
+      ['--checksums-sha256', digest, '--install-enclave-storage-helper']);
+    expect(result.status).toBe(0);
+    const calls = f.log('gh.log').trim().split('\n');
+    expect(calls).toHaveLength(4);
+    expect(calls[0]).toContain('release-identity.txt');
+    expect(calls[1]).toContain('checksums.txt');
+    expect(calls[2]).toContain('awf-linux-x64');
+    expect(calls[3]).toContain('enclave-storage-helper.py');
+    expect(f.log('helper-install.log')).toContain('1.2.3');
+    expect(f.log('helper-host-check-token')).toBe('');
   });
 
   it('authenticates the lightweight bundle before installation', () => {
@@ -222,7 +498,9 @@ describe('release bootstrap authentication', () => {
 
   it('authenticates the helper before privileged installation or publishing AWF', () => {
     const f = fixture();
-    expect(f.run('installer', { FAIL_ATTESTATION: 'enclave-storage-helper.py' }).status).not.toBe(0);
+    const digest = hash(fs.readFileSync(path.join(f.assets, 'checksums.txt'), 'utf8'));
+    expect(f.run('installer', { FAIL_ATTESTATION: 'enclave-storage-helper.py' },
+      ['--checksums-sha256', digest, '--install-enclave-storage-helper']).status).not.toBe(0);
     expect(f.log('helper-install.log')).toBe('');
     expect(fs.existsSync(path.join(f.directory, 'installed/awf'))).toBe(false);
   });
@@ -230,7 +508,7 @@ describe('release bootstrap authentication', () => {
   it('rejects helper checksum substitution before privileged installation', () => {
     const f = fixture();
     fs.appendFileSync(path.join(f.assets, 'enclave-storage-helper.py'), '# changed\n');
-    const result = f.run('installer');
+    const result = f.run('installer', {}, ['--install-enclave-storage-helper']);
     expect(result.status).not.toBe(0);
     expect(result.stderr + result.stdout).toContain('Checksum verification failed');
     expect(f.log('helper-install.log')).toBe('');
@@ -239,7 +517,7 @@ describe('release bootstrap authentication', () => {
 
   it('preserves authenticated legacy CLI installs without advertising helper support', () => {
     const f = fixture({ helper: false });
-    const result = f.run('installer');
+    const result = f.run('installer', {}, ['--install-enclave-storage-helper']);
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('no unprivileged Docker enclave support');
     expect(f.log('curl.log')).not.toContain('enclave-storage-helper.py');
@@ -250,7 +528,7 @@ describe('release bootstrap authentication', () => {
   it('fails closed when the signed manifest lists an unavailable helper', () => {
     const f = fixture();
     fs.unlinkSync(path.join(f.assets, 'enclave-storage-helper.py'));
-    const result = f.run('installer');
+    const result = f.run('installer', {}, ['--install-enclave-storage-helper']);
     expect(result.status).not.toBe(0);
     expect(f.log('helper-install.log')).toBe('');
     expect(fs.existsSync(path.join(f.directory, 'installed/awf'))).toBe(false);
@@ -258,7 +536,7 @@ describe('release bootstrap authentication', () => {
 
   it('preserves ordinary CLI installs on unsupported storage hosts only after authenticating the helper', () => {
     const f = fixture();
-    const result = f.run('installer', { UNSUPPORTED_STORAGE_HOST: '1' });
+    const result = f.run('installer', { UNSUPPORTED_STORAGE_HOST: '1' }, ['--install-enclave-storage-helper']);
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('not a supported privileged storage host');
     expect(f.log('gh.log')).toContain('enclave-storage-helper.py');
@@ -267,7 +545,7 @@ describe('release bootstrap authentication', () => {
     const bad = fixture();
     expect(bad.run('installer', {
       UNSUPPORTED_STORAGE_HOST: '1', FAIL_ATTESTATION: 'enclave-storage-helper.py',
-    }).status).not.toBe(0);
+    }, ['--install-enclave-storage-helper']).status).not.toBe(0);
   });
 
   it('packages, attests and uploads the version-matched narrow helper', () => {
@@ -285,24 +563,26 @@ describe('release bootstrap authentication', () => {
     expect(installer).toContain('"/usr/sbin/visudo", "-cf"');
   });
 
-  it('accepts supported gh help larger than the pipe buffer under pipefail', () => {
+  it.each(['installer', 'action'] as const)('%s accepts supported gh help larger than the pipe buffer under pipefail', target => {
     const f = fixture();
-    const result = f.run('action', { GH_LARGE_HELP: '1' });
+    const result = f.run(target, { GH_LARGE_HELP: '1' });
     expect(result.stderr + result.stdout).not.toContain('::error::');
     expect(result.status).toBe(0);
     expect(f.log('gh.log')).toContain('awf-linux-x64');
   });
 
-  it.each<Record<string, string>>([
-    { GH_MISSING_FLAG: '1' },
-    { GH_HELP_STATUS: '1' },
-  ])('rejects unsupported or failed gh help before downloading: %j', overrides => {
-    const f = fixture();
-    const result = f.run('action', overrides);
-    expect(result.status).not.toBe(0);
-    expect(result.stderr + result.stdout).toMatch(/trusted gh CLI/);
-    expect(f.log('curl.log')).toBe('');
-  });
+  for (const target of ['installer', 'action'] as const) {
+    it.each<Record<string, string>>([
+      { GH_MISSING_FLAG: '1' },
+      { GH_HELP_STATUS: '1' },
+    ])(`${target} rejects unsupported or failed gh help before downloading: %j`, overrides => {
+      const f = fixture();
+      const result = f.run(target, overrides);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr + result.stdout).toMatch(/trusted gh CLI/);
+      expect(f.log('curl.log')).toBe('');
+    });
+  }
 
   it('rejects an unattested lightweight bundle', () => {
     const f = fixture({ bundle: true });
@@ -311,6 +591,41 @@ describe('release bootstrap authentication', () => {
   });
 
   for (const target of ['installer', 'action'] as const) {
+    it(`${target} explains blocked Sigstore trust roots without falling back`, () => {
+      const f = fixture();
+      const message = 'public good verifier is not available (initialization may have failed)';
+      const result = f.run(target, {
+        FAIL_ATTESTATION: 'release-identity.txt',
+        ATTESTATION_ERROR: message,
+      });
+      expect(result.status).not.toBe(0);
+      const output = result.stderr + result.stdout;
+      expect(output).toContain(message);
+      expect(output).toContain('Sigstore public-good trust root could not be fetched');
+      for (const host of [
+        'api.github.com', 'tuf-repo.github.com', 'tuf-repo-cdn.sigstore.dev',
+      ]) expect(output).toContain(host);
+      for (const host of [
+        'sigstore-tuf-root.storage.googleapis.com', 'rekor.sigstore.dev', 'fulcio.sigstore.dev',
+      ]) expect(output).not.toContain(host);
+      expect(f.log('gh.log').trim().split('\n')).toHaveLength(1);
+      expect(f.log('github-path')).toBe('');
+      expect(fs.existsSync(path.join(f.directory, 'installed/awf'))).toBe(false);
+      expect(fs.existsSync(path.join(f.directory, 'awf-bin/awf'))).toBe(false);
+    });
+
+    it(`${target} preserves other attestation errors without blaming the trust root`, () => {
+      const f = fixture();
+      const result = f.run(target, {
+        FAIL_ATTESTATION: 'release-identity.txt',
+        ATTESTATION_ERROR: 'certificate identity mismatch',
+      });
+      expect(result.status).not.toBe(0);
+      const output = result.stderr + result.stdout;
+      expect(output).toContain('certificate identity mismatch');
+      expect(output).not.toContain('trust root could not be fetched');
+    });
+
     it(`${target} requires a trusted, attestation-capable verifier before any download`, () => {
       const f = fixture();
       const result = f.run(target, { GH_NO_SUPPORT: '1' });

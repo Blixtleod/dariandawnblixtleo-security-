@@ -11,6 +11,10 @@ const { createStandardProviderAdapter } = require('../adapter-factory');
 const { bearerAuthHeaders, providerKeyHeaders } = require('./auth-headers');
 const { GOOGLE_PROVIDER_SPECS } = require('./google-provider-specs');
 const { buildOidcUnavailableScaffold } = require('../oidc-adapter-utils');
+const { hasSelectedCloudOidcTarget } = require('./cloud-oidc-init');
+const { composeBodyTransforms } = require('../proxy-utils');
+const { parseGeminiHostedWebPolicy, makeGeminiHostedWebTransform } = require('../gemini-hosted-web');
+const { parseClaudeHostedWebPolicy, makeClaudeHostedWebTransform } = require('../claude-hosted-web');
 
 function isGcpOidcRequested(env) {
   return (env.AWF_AUTH_TYPE || '').trim().toLowerCase() === 'github-oidc'
@@ -58,6 +62,18 @@ function createGoogleAuthAdapter(env, deps = {}, opts) {
   } = opts;
 
   const gcpOidcRequested = isGcpOidcRequested(env);
+  const hostedWebPolicy = parseGeminiHostedWebPolicy(env.AWF_GEMINI_HOSTED_WEB_POLICY);
+  const geminiTransform = makeGeminiHostedWebTransform(hostedWebPolicy);
+  const claudeTransform = name === 'vertex'
+    ? makeClaudeHostedWebTransform(parseClaudeHostedWebPolicy(env.AWF_CLAUDE_HOSTED_WEB_POLICY))
+    : null;
+  const hostedWebTransform = (body, req) => {
+    const path = decodeURIComponent(new URL(req?.awfUpstreamPath || req?.url || '/', 'http://localhost').pathname).replace(/\/+$/, '');
+    if (claudeTransform && /\/publishers\/anthropic\/models\/[^/:]+:(?:rawPredict|streamRawPredict)$/.test(path)) {
+      return claudeTransform(body, req);
+    }
+    return geminiTransform(body, req);
+  };
 
   return createStandardProviderAdapter(env, deps, {
     envVars: {
@@ -68,7 +84,11 @@ function createGoogleAuthAdapter(env, deps = {}, opts) {
     name,
     port,
     defaultTarget,
-    createOidcAuthOptions: () => ({ skipWhen: !gcpOidcRequested }),
+    prepareConfig: (config) => ({
+      ...config,
+      bodyTransform: composeBodyTransforms(config.bodyTransform, hostedWebTransform),
+    }),
+    createOidcAuthOptions: () => ({ skipWhen: !gcpOidcRequested, allowCloudOidc: gcpOidcRequested }),
     createHeaderBuilders: ({ apiKey }) => ({
       buildOidcHeaders: bearerAuthHeaders,
       buildStaticHeaders: () => providerKeyHeaders('x-goog-api-key', apiKey),
@@ -106,6 +126,7 @@ function createGoogleAuthAdapter(env, deps = {}, opts) {
         ...(transformRequestUrl !== undefined ? { transformRequestUrl } : {}),
         extra: {
           _oidcProvider: oidcProvider,
+          _hostedWebPolicy: hostedWebPolicy,
         },
       };
     },
@@ -161,7 +182,8 @@ function createGoogleProviderAdapter(providerKey, env, deps = {}) {
     ...(transformRequestUrl !== undefined ? { transformRequestUrl } : {}),
   });
 
-  if (vertexOidc && !(env[spec.envConstants.TARGET] || '').trim()) {
+  if (vertexOidc && !(env[spec.envConstants.TARGET] || '').trim()
+      && !(adapter.getOidcProvider() && hasSelectedCloudOidcTarget(env))) {
     const getConfiguredTargetHost = adapter.getTargetHost;
     adapter.getTargetHost = (req) => {
       const match = req?.url?.match(/^\/v1(?:beta1)?\/projects\/[^/]+\/locations\/([a-z0-9]+(?:-[a-z0-9]+)*)(?:\/|$)/);

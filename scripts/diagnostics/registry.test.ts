@@ -1,5 +1,8 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
+import { execFileSync } from 'child_process';
+import { validateDomainOrPattern } from '../../src/domain-validation';
 
 import {
   BOUNDARIES,
@@ -26,6 +29,29 @@ describe('diagnosis registry', () => {
       return rank(a) - rank(b) || a.localeCompare(b, 'en');
     }));
     expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it.each([
+    'example.com:8080',
+    'https://example.com/path',
+    'ftp://example.com',
+    'user@example.com',
+  ])('routes the actual preflight error for %s separately from Squid denials', (entry) => {
+    let message = '';
+    try {
+      validateDomainOrPattern(entry);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).not.toBe('');
+    const matches = searchFindings(loaded, { text: message, boundary: 'network' });
+    expect(matches[0].id).toBe('NET-010');
+    expect(matches.map(({ id }) => id)).not.toContain('NET-001');
+  });
+
+  it('continues to route Squid denials to NET-001', () => {
+    const matches = searchFindings(loaded, { text: 'TCP_DENIED:HIER_NONE', boundary: 'network' });
+    expect(matches[0].id).toBe('NET-001');
   });
 
   it('passes schema, ID, provenance and safety validation', () => {
@@ -57,6 +83,61 @@ describe('diagnosis registry', () => {
     expect(finding.conditions.join(' ')).toContain('/tmp<dir>');
   });
 
+  it.each([
+    ['AWF trust policy: missing CA input', 'arc-dind', 'A30'],
+    ['Host TMPDIR is not forwarded by --env-all', 'arc-dind', 'A31'],
+    ['EACCES writing Copilot session state', 'arc-dind', 'A31'],
+    ['401 from api.github.com release or attestation lookups', 'ghe-com', 'C11'],
+    ['Release provenance lookup failed: HTTP 401 on tenant.ghe.com', 'ghe-com', 'C11'],
+    ['Release provenance lookup failed: HTTP 401 on tenant.ghe.com', 'arc-dind', 'C11'],
+    ['Release provenance lookup failed: HTTP 401 on tenant.ghe.com', 'self-hosted', 'C11'],
+  ])('routes %s on %s to %s', (text, runner, id) => {
+    expect(searchFindings(loaded, { text, runner, boundary: 'runner' })[0].id).toBe(id);
+    const finding = loaded.find((entry) => entry.finding.id === id)!.finding;
+    expect(finding.status).toBe('fixed');
+    expect(finding.versions).toEqual({ introduced: 'unknown', fixed: 'unknown' });
+    expect(finding.owner).toBe('@github/gh-aw-firewall-maintainers');
+    expect(finding.reviewBy).toBe('2027-03-31');
+  });
+
+  it('preserves the safety boundaries of the new runner fixes', () => {
+    const finding = (id: string) => loaded.find((entry) => entry.finding.id === id)!.finding;
+    expect(finding('A30').conditions).toContain('SSL-bump is not enabled');
+    expect(finding('A30').action).toContain('Mandatory SSL-bump still fails closed');
+    expect(finding('A30').probe.command).toContain('AWF_DIAG_ORIGINAL_NODE_EXTRA_CA_CERTS');
+    expect(finding('A30').probe.command).toContain('extra-CA-unset');
+    expect(finding('A30').probe.command).not.toContain('NODE_EXTRA_CA_CERTS:-/dev/null');
+    expect(finding('A30').probe.expect).toContain('Before AWF startup');
+    expect(finding('A31').action).toContain('--env TMPDIR=<sandbox-writable-path>');
+    expect(finding('A31').action).toContain('--env-file');
+    expect(finding('A31').action).toContain('/tmp/gh-aw');
+    expect(finding('A31').action).toContain('#12210 adds tests only');
+    expect(finding('C11').probe.command).toBe(
+      "curl -q -sS -o /dev/null -w '%{http_code}\\n' https://api.github.com/repos/github/gh-aw-firewall/releases/latest"
+    );
+    expect(finding('C11').action).toContain('signer, issuer and checksum verification remain fail-closed');
+    expect(finding('C11').affects.runner).toBe('any');
+    expect(finding('C11').conditions.join(' ')).toContain('*.ghe.com');
+  });
+
+  it('keeps the new runner catalog rows intact and linked from the doctor playbook', () => {
+    const catalog = fs.readFileSync(
+      path.join(REPO_ROOT, '.github/workflows/shared/self-hosted-failure-modes.md'), 'utf8'
+    );
+    const doctor = fs.readFileSync(
+      path.join(REPO_ROOT, '.github/workflows/self-hosted-runner-doctor.md'), 'utf8'
+    );
+    for (const id of ['A30', 'A31', 'C11']) {
+      const row = catalog.split('\n').find((line) => line.startsWith(`| ${id} |`))!;
+      expect(row).toBeDefined();
+      expect(row.match(/(?<!\\)\|/g)).toHaveLength(7);
+      expect(doctor).toContain(`→ ${id}`);
+      expect(doctor).toContain(`(${id})`);
+    }
+    expect(catalog).toMatch(/\| A29 \|[^\n]*\n\| A30 \|[^\n]*\n\| A31 \|/);
+    expect(catalog).toMatch(/\| C10 \|[^\n]*\n\| C11 \|/);
+  });
+
   it('routes Pi tee read-only errors to the ARC/DinD streaming-log workaround', () => {
     const matches = searchFindings(loaded, {
       text: 'tee: /tmp/gh-aw/pi-streaming.jsonl: Read-only file system',
@@ -73,6 +154,91 @@ describe('diagnosis registry', () => {
       expect(finding.probe.readOnly).toBe(true);
       expect(finding.probe.secretSafe).toBe(true);
       expect(finding.probe.command).not.toMatch(/--env-all|printenv|Authorization:/i);
+    }
+  });
+
+  it('includes every destination-IP ACL in the NET-008 read-only probe', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'net008-probe-'));
+    try {
+      const configPath = path.join(root, 'squid.conf');
+      const destinationAcls = [
+        'acl allow_api_proxy_ip dst -n 172.30.0.30',
+        'acl allow_ip_192_0_2_10 dst -n 192.0.2.10',
+        'acl tls_sni_guard_allowed_ip dst 192.0.2.10',
+        'acl api_upstream_0_host dst 192.0.2.10/32',
+        'acl api_broker_tls_0_host dst 2001:db8::10/128',
+        'acl api_broker_log_0_destination dst 192.0.2.10/32',
+      ];
+      const config = [
+        ...destinationAcls,
+        'acl api_upstream_source src 172.30.0.30/32',
+        'acl api_upstream_1_host dstdom_regex -i -n ^broker\\.example\\.com$',
+      ].join('\n') + '\n';
+      fs.writeFileSync(configPath, config);
+      const finding = loaded.find((entry) => entry.finding.id === 'NET-008')!.finding;
+      const command = finding.probe.command.replace('path/to/squid.conf', configPath);
+      const output = execFileSync('sh', ['-c', command], { encoding: 'utf8' });
+      expect(output.trim().split('\n').map(line => line.replace(/^\d+:/, '')))
+        .toEqual(destinationAcls);
+      expect(fs.readFileSync(configPath, 'utf8')).toBe(config);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps B37 unresolved and distinguishes confirmed safeoutputs identity from the gateway report', () => {
+    const finding = loaded.find((entry) => entry.finding.id === 'B37')!.finding;
+    expect(finding.status).toBe('unresolved');
+    expect(finding.versions).toEqual({ introduced: 'unknown', fixed: 'unknown' });
+    expect(finding.affects).toEqual({
+      runner: 'self-hosted', runtime: 'runc|chroot', provider: 'any', authMode: 'any',
+    });
+    expect(finding.rootCause).toContain('fixes the confirmed safeoutputs child-container identity omission');
+    expect(finding.rootCause).toContain('gateway generator already emits --user');
+    expect(finding.rootCause).toContain('leaves legacy /tmp/gh-aw cleanup');
+    expect(finding.action).toContain('runner.installation: rootless');
+    expect(finding.action).toContain('falls back to rootless installation');
+    expect(finding.action).toContain('full per-run private runtime-root isolation');
+    expect(finding.action).toContain('Do not add passwordless sudo or widen permissions');
+    for (const number of [75439, 75440, 75441, 75442]) {
+      expect(finding.references.map(({ ref }) => ref))
+        .toContain(`https://github.com/github/gh-aw/issues/${number}`);
+    }
+    expect(finding.probe.command).toContain('install_copilot_cli.sh');
+    expect(finding.probe.command).toContain('install_threat_detect_binary.sh');
+    expect(finding.probe.command).toContain('--rootless');
+  });
+
+  it.each([
+    {
+      name: 'mixed rootless and privileged installers',
+      locks: [
+        'run: install_copilot_cli.sh 1.0.103\nrun: install_threat_detect_binary.sh --rootless\n',
+        'run: install_copilot_cli.sh --rootless 1.0.103\nrun: install_threat_detect_binary.sh\n',
+      ],
+      counts: 'install_copilot_cli.sh total/rootless:\n2 1\ninstall_threat_detect_binary.sh total/rootless:\n2 1\n',
+    },
+    {
+      name: 'no matching installers',
+      locks: ['run: echo unrelated\n'],
+      counts: 'install_copilot_cli.sh total/rootless:\n0 0\ninstall_threat_detect_binary.sh total/rootless:\n0 0\n',
+    },
+  ])('counts B37 installer commands without printing lock contents: $name', ({ locks, counts }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'b37-probe-'));
+    try {
+      const workflows = path.join(root, '.github', 'workflows');
+      fs.mkdirSync(workflows, { recursive: true });
+      locks.forEach((content, index) => {
+        fs.writeFileSync(path.join(workflows, `fixture-${index}.lock.yml`), content);
+      });
+      const finding = loaded.find((entry) => entry.finding.id === 'B37')!.finding;
+      expect(execFileSync('sh', ['-c', finding.probe.command], { cwd: root, encoding: 'utf8' }))
+        .toBe(counts);
+      locks.forEach((content, index) => {
+        expect(fs.readFileSync(path.join(workflows, `fixture-${index}.lock.yml`), 'utf8')).toBe(content);
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -332,6 +498,30 @@ describe('diagnosis routing fixtures', () => {
       name: 'uv Python-install permission failure',
       query: { text: 'uv Permission denied under UV_PYTHON_INSTALL_DIR' },
       expected: 'B36',
+    },
+    {
+      name: 'no-sudo self-hosted setup cleanup',
+      query: {
+        text: 'sudo -n fails removing root-owned /tmp/gh-aw during setup or cleanup',
+        runner: 'self-hosted', runtime: 'runc',
+      },
+      expected: 'B37',
+    },
+    {
+      name: 'no-sudo self-hosted installers',
+      query: {
+        text: 'Copilot or threat-detect installer calls sudo because the compiled command lacks --rootless',
+        runner: 'self-hosted', runtime: 'chroot',
+      },
+      expected: 'B37',
+    },
+    {
+      name: 'owner-only self-hosted MCP config',
+      query: {
+        text: 'MCP gateway or safeoutputs container cannot read runner-owned mode 0600 config',
+        runner: 'self-hosted',
+      },
+      expected: 'B37',
     },
   ];
 

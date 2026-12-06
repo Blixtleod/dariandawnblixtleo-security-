@@ -14,15 +14,19 @@ describe('cli-options program', () => {
   beforeEach(() => {
     // Reset accumulated option values between parses.
     program.setOptionValueWithSource('env', [], 'default');
+    program.setOptionValueWithSource('home', undefined, 'default');
     program.setOptionValueWithSource('excludeEnv', [], 'default');
     program.setOptionValueWithSource('mount', [], 'default');
     program.setOptionValueWithSource('inputDir', undefined, 'default');
+    program.setOptionValueWithSource('privateHostSocketDir', [], 'default');
     program.setOptionValueWithSource('maxAiCredits', undefined, 'default');
     program.setOptionValueWithSource('cloudHypervisorMountPolicy', undefined, 'default');
     program.setOptionValueWithSource('cloudHypervisorScratchMib', undefined, 'default');
     program.setOptionValueWithSource('cloudHypervisorEnclaveDebugPublic', undefined, 'default');
     program.setOptionValueWithSource('steeringBudget', undefined, 'default');
     program.setOptionValueWithSource('enableTokenSteering', undefined, 'default');
+    program.setOptionValueWithSource('openaiApiAuthScheme', undefined, 'default');
+    program.setOptionValueWithSource('anthropicApiAuthScheme', undefined, 'default');
   });
 
   it('parses budget steering flags and the --enable-token-steering alias', () => {
@@ -44,10 +48,30 @@ describe('cli-options program', () => {
     expect(program.description()).toContain('firewall');
   });
 
-  it.each(['-1', '0', '0.5', '100'])('parses --max-ai-credits %s', (value) => {
-    program.parse(['node', 'awf', '--max-ai-credits', value, '--', 'true'], { from: 'node' });
-    expect(program.opts().maxAiCredits).toBe(value);
+  it('parses static adapter auth schemes without defaults', () => {
+    program.parse(['node', 'awf', '--', 'true'], { from: 'node' });
+    expect(program.opts().openaiApiAuthScheme).toBeUndefined();
+    expect(program.opts().anthropicApiAuthScheme).toBeUndefined();
+    program.parse([
+      'node', 'awf', '--openai-api-auth-scheme', 'Bearer',
+      '--anthropic-api-auth-scheme', 'Basic', '--', 'true',
+    ], { from: 'node' });
+    expect(program.opts().openaiApiAuthScheme).toBe('Bearer');
+    expect(program.opts().anthropicApiAuthScheme).toBe('Basic');
   });
+
+  it('parses a job-scoped --home', () => {
+    program.parse(['node', 'awf', '--home', '/var/tmp/job-home', '--', 'true'], { from: 'node' });
+    expect(program.opts().home).toBe('/var/tmp/job-home');
+  });
+
+  it.each(['-1', '0', '0.5', '100', '20K', '100M', '20k', '100m'])(
+    'parses --max-ai-credits %s',
+    (value) => {
+      program.parse(['node', 'awf', '--max-ai-credits', value, '--', 'true'], { from: 'node' });
+      expect(program.opts().maxAiCredits).toBe(value);
+    },
+  );
 
   it('accumulates repeated --env values via the collect callback', () => {
     program.parse(
@@ -82,6 +106,14 @@ describe('cli-options program', () => {
       { from: 'node' },
     );
     expect(program.opts().inputDir).toEqual(['/guest/inputs', '/guest/with space']);
+  });
+
+  it('accumulates trusted private socket directories', () => {
+    program.parse([
+      'node', 'awf', '--private-host-socket-dir', '/run/broker one',
+      '--private-host-socket-dir', '/run/broker-two', '--', 'true',
+    ], { from: 'node' });
+    expect(program.opts().privateHostSocketDir).toEqual(['/run/broker one', '/run/broker-two']);
   });
 
   it('collector callbacks work when called with no previous value (default parameter)', () => {

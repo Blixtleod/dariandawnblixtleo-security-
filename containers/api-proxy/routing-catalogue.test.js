@@ -1,8 +1,10 @@
 'use strict';
 
-const { createRoutingCatalogue, normalizeModel } = require('./routing-catalogue');
+const { createRoutingCatalogue, normalizeModel, recognizeAgentEndpointProtocol } = require('./routing-catalogue');
 const { buildRoutingCandidates, getModelRoutingChoices } = require('./routing-candidates');
+const { buildRoutingModelMetadata } = require('./management');
 const { createCopilotAdapter } = require('./providers/copilot');
+const { parseProviderModelMetadata } = require('./runtime-model-catalog');
 
 describe('Decisions catalogue protocols', () => {
   test.each(['/decisions', '/v1/decisions', 'decisions'])('retains %s without creating translation/routing choices', endpoint => {
@@ -20,6 +22,21 @@ describe('Decisions catalogue protocols', () => {
     expect(normalizeModel('gpt-6-luna', { supportedEndpoints: ['/responses'] }, 'openai').protocols)
       .toEqual(['responses']);
     expect(normalizeModel('gpt-6-luna', { supportedEndpoints: [] }, 'openai').protocols).toEqual([]);
+  });
+
+  test.each([
+    [undefined, ['systemone']],
+    [['/v1/systemone'], ['systemone']],
+    [['/responses'], ['responses']],
+  ])('normalizes Copilot System One with live endpoints %p without offering it as an agent', (supportedEndpoints, protocols) => {
+    const id = 'microsoft-decision-1-1';
+    const scope = { provider: 'copilot', channel: 'copilot-api' };
+    const [record] = parseProviderModelMetadata('copilot', {
+      data: [{ id, supported_endpoints: supportedEndpoints }],
+    }, { scope });
+    const model = normalizeModel(id, record, 'copilot', scope);
+    expect(model).toMatchObject({ protocols, automaticSelectionEligible: false, contextWindow: 32_767 });
+    expect(getModelRoutingChoices(model, 'copilot')).toEqual([]);
   });
 });
 
@@ -47,16 +64,42 @@ function dependencies(overrides = {}) {
 }
 
 describe('routing catalogue', () => {
+  it('routes only eligible models over advertised HTTP endpoints', async () => {
+    const records = [
+      { id: 'websocket-only', supportedEndpoints: ['ws:/responses'], supportedReasoningEfforts: ['high'] },
+      { id: 'mixed', supportedEndpoints: ['ws:/responses', '/chat/completions'], supportedReasoningEfforts: ['high'] },
+      { id: 'disabled', supportedEndpoints: ['/responses'], supportedReasoningEfforts: ['high'], modelPickerEnabled: false },
+      { id: 'responses', supportedEndpoints: ['/responses'], supportedReasoningEfforts: ['high'] },
+    ];
+    const snapshot = await createRoutingCatalogue(dependencies({
+      getDiscoveredModels: () => records.map(record => record.id),
+      getRuntimeModels: () => records,
+    })).getSnapshot();
+    const reflected = buildRoutingModelMetadata('copilot', records.map(record => record.id), records);
+    expect(reflected.map(model => model.automatic_selection_eligible)).toEqual([false, true, false, true]);
+    expect(reflected.map(model => model.candidate_metadata_complete)).toEqual([false, true, false, true]);
+    expect(getModelRoutingChoices(snapshot.models[0], 'copilot')).toEqual([]);
+    expect(() => buildRoutingCandidates({ catalogue: snapshot, candidateModels: ['websocket-only'] }))
+      .toThrow(expect.objectContaining({ code: 'no_route' }));
+    const result = buildRoutingCandidates({ catalogue: snapshot });
+    expect(result.choices.map(choice => choice.model)).toEqual([
+      'github-copilot/mixed', 'github-copilot/responses',
+    ]);
+    expect(result.choices.map(choice => result.byId[choice.id].protocol)).toEqual(['chat-completions', 'responses']);
+  });
+
   it('takes one frozen snapshot from authoritative discovery and private metadata', async () => {
     const deps = dependencies();
     const catalogue = createRoutingCatalogue(deps);
     const snapshot = await catalogue.getSnapshot();
     expect(snapshot).toEqual({
       provider: 'copilot', configured: true, discovery: 'complete',
+      systemOneUpstreamPath: '/v1/systemone',
+      decisionsUpstreamPath: '/v1/decisions',
       models: [
         { id: 'gpt-test', efforts: ['high', 'low'], protocols: ['responses', 'chat-completions', 'messages'], contextWindow: 128_000 },
         { id: 'missing' },
-        { id: 'empty', efforts: [], protocols: [] },
+        { id: 'empty', efforts: [], protocols: [], automaticSelectionEligible: false },
         { id: 'no-reasoning', efforts: [], protocols: ['chat-completions'] },
       ],
     });
@@ -80,9 +123,15 @@ describe('routing catalogue', () => {
   });
 
   it.each([
-    ['openai', 'gpt-5.4', 'api.openai.com', ['none', 'low', 'medium', 'high', 'xhigh'], ['chat-completions', 'responses']],
-    ['anthropic', 'claude-opus-5-5', 'api.anthropic.com', ['low', 'medium', 'high', 'max'], ['messages']],
-  ])('uses maintained endpoint, effort, and context metadata for %s', async (provider, model, host, efforts, protocols) => {
+    ['openai', 'gpt-5.4', 'api.openai.com', ['none', 'low', 'medium', 'high', 'xhigh']],
+    ['anthropic', 'claude-opus-5-5', 'api.anthropic.com', ['low', 'medium', 'high', 'max']],
+  ])('uses maintained endpoint, effort, and context metadata for %s', async (provider, model, host, efforts) => {
+    const mapping = require('./model-api-mapping.json');
+    const protocols = mapping.providers[provider].modelProtocols[model]
+      .filter(item => item.support.state === 'supported')
+      .map(item => recognizeAgentEndpointProtocol(item.protocol))
+      .filter(Boolean);
+    expect(protocols.length).toBeGreaterThan(0);
     const catalogue = createRoutingCatalogue({
       getAdapter: name => ({
         name,
@@ -97,6 +146,7 @@ describe('routing catalogue', () => {
       provider,
       configured: true,
       discovery: 'complete',
+      ...(provider === 'openai' ? { decisionsUpstreamPath: '/v1/decisions' } : {}),
       models: [{
         id: model,
         efforts,
@@ -154,6 +204,7 @@ describe('routing catalogue', () => {
 
   it('does not admit an OIDC provider even after its token becomes ready', async () => {
     const adapter = createCopilotAdapter({
+      COPILOT_API_TARGET: 'aoai.example.com',
       AWF_AUTH_TYPE: 'github-oidc',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'test-token',

@@ -4,6 +4,13 @@ import {
   verifyNvxConfinement,
   type NvxConfinementVerifierDependencies,
 } from './confinement';
+import { verifyNvxCgroup } from './confinement-verify-cgroup';
+import {
+  verifyNvxNamespaces,
+  verifyNvxProcessIdentity,
+  verifyStableNvxProcessIdentity,
+} from './confinement-verify-process';
+import { verifyNvxThreads } from './confinement-verify-threads';
 
 const PID = 4242;
 const LAUNCHER_PID = 4200;
@@ -308,6 +315,136 @@ describe('NVX host confinement', () => {
     });
   });
 
+  describe('NVX confinement verification modules', () => {
+    const procDirectory = `/proc/${PID}`;
+
+    it.each([
+      [{ finalStartTime: '33333' },
+        `NVX confinement detected a process identity race: OpenVMM pid ${PID} ` +
+        'start time changed from 11111 to 33333'],
+      [{ finalExecutableIdentityMismatch: true },
+        'NVX confinement detected a process identity race: OpenVMM executable changed from ' +
+        '"/trusted/openvmm" (10:20) to "/trusted/openvmm" (10:21)'],
+    ])('rechecks the original process identity with %j', async (overrides, message) => {
+      const deps = dependencies(overrides);
+      const initialIdentity = await verifyNvxProcessIdentity(
+        procDirectory, '/trusted/openvmm', deps,
+      );
+
+      expect(initialIdentity).toEqual({
+        startTimeTicks: '11111',
+        executable: '/trusted/openvmm',
+        executableIdentity: { dev: 10n, ino: 20n },
+      });
+      await expect(verifyStableNvxProcessIdentity(
+        procDirectory, PID, initialIdentity, deps,
+      )).rejects.toThrow(new Error(message));
+    });
+
+    it('rejects an executable link change even when its device and inode are unchanged', async () => {
+      const deps = dependencies();
+      const initialIdentity = await verifyNvxProcessIdentity(
+        procDirectory, '/trusted/openvmm', deps,
+      );
+      jest.mocked(deps.readlink).mockResolvedValueOnce('/replaced/openvmm');
+
+      await expect(verifyStableNvxProcessIdentity(
+        procDirectory, PID, initialIdentity, deps,
+      )).rejects.toThrow(new Error(
+        'NVX confinement detected a process identity race: OpenVMM executable changed from ' +
+        '"/trusted/openvmm" (10:20) to "/replaced/openvmm" (10:20)',
+      ));
+    });
+
+    it.each([
+      ['net:[1]', 'mnt:[4026533001]', 'NVX OpenVMM is not in the expected network namespace'],
+      ['net:[4026533000]', 'mnt:[1]',
+        'NVX OpenVMM is not in the expected filesystem jail namespace'],
+    ])('rejects namespace mismatches for %s and %s', async (network, mount, message) => {
+      const deps = dependencies();
+      jest.mocked(deps.readlink).mockResolvedValueOnce(network).mockResolvedValueOnce(mount);
+
+      await expect(verifyNvxNamespaces(
+        procDirectory, verificationOptions(), deps,
+      )).rejects.toThrow(new Error(message));
+    });
+
+    it('returns cgroup evidence independently with sorted, deduplicated expected PIDs', async () => {
+      const deps = dependencies({ cgroupPids: `${PID}\n${LAUNCHER_PID}\n` });
+      const options = {
+        ...verificationOptions(),
+        expectedCgroupPids: [PID, LAUNCHER_PID, PID],
+      };
+
+      await expect(verifyNvxCgroup(procDirectory, options, deps)).resolves.toEqual({
+        path: CGROUP,
+        membership: `/awf-nvx/${RUN_ID}`,
+        processIds: [LAUNCHER_PID, PID],
+        limits: options.cgroupLimits,
+      });
+      expect(deps.readFile).toHaveBeenCalledTimes(5);
+      for (const operation of ['readlink', 'readdir', 'realpath', 'stat'] as const) {
+        expect(deps[operation]).not.toHaveBeenCalled();
+      }
+    });
+
+    it('rejects cgroup membership before reading PIDs or limits', async () => {
+      const deps = dependencies({
+        extraFiles: { [`${procDirectory}/cgroup`]: '0::/unexpected\n' },
+      });
+
+      await expect(verifyNvxCgroup(
+        procDirectory, verificationOptions(), deps,
+      )).rejects.toThrow(new Error(
+        `NVX confinement found cgroup /unexpected, expected /awf-nvx/${RUN_ID}`,
+      ));
+      expect(deps.readFile).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['memory.max', 'memoryMax'],
+      ['cpu.max', 'cpuMax'],
+      ['pids.max', 'pidsMax'],
+    ] as const)('rejects an unexpected %s limit', async (fileName, key) => {
+      const options = verificationOptions();
+      const deps = dependencies({ extraFiles: { [`${CGROUP}/${fileName}`]: 'max\n' } });
+
+      await expect(verifyNvxCgroup(procDirectory, options, deps)).rejects.toThrow(new Error(
+        `NVX confinement found ${key}=max, expected ${options.cgroupLimits[key]}`,
+      ));
+    });
+
+    it('defers the final thread sample and rejects a new unconfined worker', async () => {
+      const worker = PID + 1;
+      const deps = dependencies({
+        taskListings: [[String(PID)], [String(PID), String(worker)]],
+        extraFiles: {
+          [`${procDirectory}/task/${worker}/stat`]: procStat(worker, '22223'),
+          [`${procDirectory}/task/${worker}/status`]: status(worker, { Seccomp: '0' }),
+        },
+      });
+      const threads = await verifyNvxThreads(procDirectory, verificationOptions(), deps);
+
+      expect(deps.readdir).toHaveBeenCalledTimes(1);
+      expect(deps.readFile).not.toHaveBeenCalledWith(
+        `${procDirectory}/task/${worker}/status`, 'utf8',
+      );
+      await expect(threads.verifyFinalThreadSet()).rejects.toThrow(new Error(
+        `NVX OpenVMM thread ${worker} does not have seccomp filter mode 2`,
+      ));
+      expect(deps.readdir).toHaveBeenCalledTimes(2);
+    });
+
+    it('requires the main thread in the final thread set', async () => {
+      const deps = dependencies({ taskListings: [[String(PID)], [String(PID + 1)]] });
+      const threads = await verifyNvxThreads(procDirectory, verificationOptions(), deps);
+
+      await expect(threads.verifyFinalThreadSet()).rejects.toThrow(new Error(
+        `NVX confinement final task set is missing main thread ${PID}`,
+      ));
+    });
+  });
+
   it('verifies executable, identity, threads, namespaces, and cgroup limits', async () => {
     await expect(verifyNvxConfinement(
       verificationOptions(),
@@ -329,6 +466,65 @@ describe('NVX host confinement', () => {
     }));
   });
 
+  it('checks confinement before rechecking threads and process identity in order', async () => {
+    const deps = dependencies({
+      taskListings: [
+        [String(PID), String(PID + 1)],
+        [String(PID), String(PID + 1), String(PID + 2)],
+      ],
+      extraFiles: {
+        [`/proc/${PID}/task/${PID + 1}/status`]: status(PID + 1),
+        [`/proc/${PID}/task/${PID + 2}/status`]: status(PID + 2),
+      },
+      taskStartTime: (taskId, read) => (
+        taskId === PID + 1 && read > 1 ? '33333' : '22222'
+      ),
+    });
+
+    await expect(verifyNvxConfinement(verificationOptions(), deps)).resolves.toEqual(
+      expect.objectContaining({ process: expect.objectContaining({ threadCount: 3 }) }),
+    );
+
+    const checks = Object.entries(deps).flatMap(([operation, dependency]) => {
+      const { mock } = dependency as jest.Mock;
+      return mock.calls.map(([filePath], index) => ({
+        order: mock.invocationCallOrder[index],
+        check: `${operation} ${filePath}`,
+      }));
+    }).sort((left, right) => left.order - right.order).map(({ check }) => check);
+
+    expect(checks).toEqual([
+      'realpath /trusted/openvmm',
+      'stat /trusted/openvmm',
+      `readFile /proc/${PID}/stat`,
+      `readlink /proc/${PID}/exe`,
+      `stat /proc/${PID}/exe`,
+      `readdir /proc/${PID}/task`,
+      `readFile /proc/${PID}/task/${PID}/stat`,
+      `readFile /proc/${PID}/task/${PID}/status`,
+      `readFile /proc/${PID}/task/${PID + 1}/stat`,
+      `readFile /proc/${PID}/task/${PID + 1}/status`,
+      `readFile /proc/${PID}/cgroup`,
+      `readFile ${CGROUP}/cgroup.procs`,
+      `readFile ${CGROUP}/memory.max`,
+      `readFile ${CGROUP}/cpu.max`,
+      `readFile ${CGROUP}/pids.max`,
+      `readlink /proc/${PID}/ns/net`,
+      'stat /run/netns/awfnvx-test',
+      `readlink /proc/${PID}/ns/mnt`,
+      `readdir /proc/${PID}/task`,
+      `readFile /proc/${PID}/task/${PID}/stat`,
+      `readFile /proc/${PID}/task/${PID + 1}/stat`,
+      `readFile /proc/${PID}/task/${PID + 1}/stat`,
+      `readFile /proc/${PID}/task/${PID + 1}/status`,
+      `readFile /proc/${PID}/task/${PID + 2}/stat`,
+      `readFile /proc/${PID}/task/${PID + 2}/status`,
+      `readFile /proc/${PID}/stat`,
+      `readlink /proc/${PID}/exe`,
+      `stat /proc/${PID}/exe`,
+    ]);
+  });
+
   it.each([
     ['executable substitution', {
       executable: '/usr/bin/python3',
@@ -337,6 +533,15 @@ describe('NVX host confinement', () => {
     ['supplementary group retention', {
       status: status(PID, { Groups: '27' }),
     }, /supplementary groups/],
+    ['mismatched UID', {
+      status: status(PID, { Uid: '1000 1000 0 1000' }),
+    }, /unexpected UID/],
+    ['missing GID', {
+      status: status(PID, { Gid: '' }),
+    }, /unexpected GID/],
+    ['malformed UID', {
+      status: status(PID, { Uid: 'invalid' }),
+    }, /NVX UID is malformed/],
     ['missing seccomp', {
       status: status(PID, { Seccomp: '0' }),
     }, /seccomp filter mode 2/],

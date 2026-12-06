@@ -1,6 +1,40 @@
 import { mapAwfFileConfigToCliOptions } from './config-mapper';
 
 describe('mapAwfFileConfigToCliOptions', () => {
+  it('maps Databricks OIDC and static adapter auth schemes', () => {
+    const result = mapAwfFileConfigToCliOptions({
+      apiProxy: {
+        auth: {
+          type: 'github-oidc',
+          provider: 'databricks',
+          databricksHost: 'https://workspace.cloud.databricks.com',
+          databricksClientId: 'service-principal',
+          oidcAudience: 'workspace-audience',
+        },
+        targets: {
+          openai: { authHeader: 'Authorization', authScheme: 'Bearer' },
+          anthropic: { authHeader: 'Authorization', authScheme: 'Bearer' },
+        },
+      },
+    });
+    expect(result).toMatchObject({
+      authType: 'github-oidc',
+      authProvider: 'databricks',
+      authDatabricksHost: 'https://workspace.cloud.databricks.com',
+      authDatabricksClientId: 'service-principal',
+      authOidcAudience: 'workspace-audience',
+      openaiApiAuthHeader: 'Authorization',
+      openaiApiAuthScheme: 'Bearer',
+      anthropicApiAuthHeader: 'Authorization',
+      anthropicApiAuthScheme: 'Bearer',
+    });
+    const unset = mapAwfFileConfigToCliOptions({});
+    expect(unset.authDatabricksHost).toBeUndefined();
+    expect(unset.authDatabricksClientId).toBeUndefined();
+    expect(unset.openaiApiAuthScheme).toBeUndefined();
+    expect(unset.anthropicApiAuthScheme).toBeUndefined();
+  });
+
   it.each([-1, 0])('omits a disabled AI-credit budget of %s', (maxAiCredits) => {
     expect(mapAwfFileConfigToCliOptions({ apiProxy: { maxAiCredits } }).maxAiCredits).toBeUndefined();
   });
@@ -74,6 +108,19 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(result.topologyAttach).toEqual(['mcp-gateway', 'difc-proxy']);
   });
 
+  it.each([undefined, []])('does not populate an empty agent allowlist for a gateway (%j)', (allowDomains) => {
+    const result = mapAwfFileConfigToCliOptions({
+      network: {
+        allowDomains,
+        isolation: true,
+        topologyAttach: ['mcp-gateway'],
+      },
+    });
+
+    expect(result.allowDomains).toBeUndefined();
+    expect(result.topologyAttach).toEqual(['mcp-gateway']);
+  });
+
   it('maps filesystem.allowWrite without collapsing an empty boundary', () => {
     expect(mapAwfFileConfigToCliOptions({
       filesystem: { allowWrite: ['/workspace', '/tmp/gh-aw/agent'] },
@@ -81,6 +128,12 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(mapAwfFileConfigToCliOptions({
       filesystem: { allowWrite: [] },
     }).filesystemAllowWrite).toEqual([]);
+  });
+
+  it('maps filesystem.privateHostSocketDirs to the repeatable CLI option', () => {
+    expect(mapAwfFileConfigToCliOptions({
+      filesystem: { privateHostSocketDirs: ['/run/private-broker'] },
+    }).privateHostSocketDir).toEqual(['/run/private-broker']);
   });
 
   it('returns undefined for unset optional fields', () => {
@@ -135,19 +188,29 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(result.openaiBaseUrlEnv).toBe('CODEX_LB_BASE_URL');
   });
 
-  it('preserves routing candidate models in the routed config', () => {
+  it('preserves routing candidate models, endpoints, and effort constraints in the routed config', () => {
     const candidateModels = ['gpt-5.6-luna'];
+    const endpoints = ['/responses' as const];
+    const supportedEfforts = ['low' as const, 'medium' as const, 'high' as const];
     const result = mapAwfFileConfigToCliOptions({
       apiProxy: {
         routing: {
           candidateModels,
+          endpoints,
+          supportedEfforts,
+          allowNoEffort: false,
           objective: { goal: 'cost', mode: 'balanced' },
           task: { conversationFile: '/tmp/conversation.json' },
         },
       },
     });
 
-    expect(result.modelRouting).toMatchObject({ candidateModels });
+    expect(result.modelRouting).toMatchObject({
+      candidateModels,
+      endpoints,
+      supportedEfforts,
+      allowNoEffort: false,
+    });
   });
 
   it('maps authHeader fields for openai and anthropic targets', () => {
@@ -233,7 +296,7 @@ describe('mapAwfFileConfigToCliOptions', () => {
   it('maps task-level model routing fields', () => {
     const routing = {
       provider: 'anthropic' as const,
-      objective: { goal: 'cost-speed' as const, mode: 'robust' as const },
+      objective: { goal: 'cost' as const, mode: 'robust' as const },
       task: { conversationFile: '/tmp/gh-aw/conversation.json' },
     };
 

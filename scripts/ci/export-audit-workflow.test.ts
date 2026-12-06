@@ -16,7 +16,7 @@ describe('export audit workflow optimization config', () => {
 
     // Rec 2: max-turns reduced
     expect(source).toContain('max-turns: 6');
-    expect(source).toContain('model: auto');
+    expect(source).toContain('model: router');
     expect(source).toContain('HARD LIMIT: You have at most 6 turns total.');
     expect(source).not.toContain('max-turns: 12');
 
@@ -70,8 +70,10 @@ describe('export audit workflow optimization config', () => {
 
     // Rec 2: reduced max-turns
     expect(lock).toContain('GH_AW_MAX_TURNS: 6');
-    expect(lock).toContain('"agent_model":"auto"');
-    expect(lock).toContain('COPILOT_MODEL: auto');
+    expect(lock).not.toContain('"agent_model":"auto"');
+    expect(lock).toContain(
+      "GH_AW_INFO_MODEL: ${{ vars.GH_AW_MODEL_AGENT_COPILOT || vars.GH_AW_DEFAULT_MODEL_COPILOT || 'auto' }}"
+    );
     expect(lock).not.toContain('--max-turns 12');
 
     // Rec 5: consolidated step
@@ -84,6 +86,6 @@ describe('export audit workflow optimization config', () => {
     expect(lock).not.toContain('TypeScript build output:\n```');
 
     // github-mcp-server image reference present
-    expect(lock).toContain('ghcr.io/github/github-mcp-server:v2.1.0');
+    expect(lock).toContain('ghcr.io/github/github-mcp-server:v2.3.0');
   });
 });

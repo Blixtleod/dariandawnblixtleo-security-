@@ -182,8 +182,8 @@ In chroot mode, selective paths are mounted for security instead of the entire f
 | `/dev` | `/host/dev:ro` | Device nodes (`/dev/null` is re-added read-write, see below) |
 | `/etc/ssl` | `/host/etc/ssl:ro` | SSL certificates |
 | `/etc/ca-certificates` | `/host/etc/ca-certificates:ro` | CA certificates |
-| `/etc/pki/ca-trust/extracted` | `/host/etc/pki/ca-trust/extracted:ro` | RHEL/Amazon Linux extracted CA bundle roots |
-| `/etc/pki/tls/certs` | `/host/etc/pki/tls/certs:ro` | RHEL/Amazon Linux CA certificate directory |
+| `/etc/pki/ca-trust/extracted` | `/host/etc/pki/ca-trust/extracted:ro` | RHEL/Amazon Linux extracted CA bundle roots (mounted only when the host path exists) |
+| `/etc/pki/tls/certs` | `/host/etc/pki/tls/certs:ro` | RHEL/Amazon Linux CA certificate directory (mounted only when the host path exists) |
 | `/etc/alternatives` | `/host/etc/alternatives:ro` | Alternatives symlinks |
 | `/etc/ld.so.cache` | `/host/etc/ld.so.cache:ro` | Dynamic linker cache |
 | `/etc/nsswitch.conf` | `/host/etc/nsswitch.conf:ro` | Name service switch config |
@@ -222,7 +222,7 @@ When `chroot.binariesSourcePath` is set in stdin config, AWF also mounts:
 
 **Note:** As of v0.13.13, `/proc` is no longer bind-mounted. Instead, a fresh container-scoped procfs is mounted at `/host/proc` during entrypoint initialization. This provides dynamic `/proc/self/exe` resolution required by Java and .NET runtimes.
 
-**System CA Bundle Detection:** The entrypoint automatically detects the host system CA bundle from common locations (Debian/Ubuntu `/etc/ssl/certs/ca-certificates.crt`, RHEL/Amazon Linux `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/pki/tls/cert.pem`, macOS `/etc/ssl/cert.pem`). If the bundle is not already accessible in the chroot via the mounted CA paths, it is copied to `/run/awf-lib/system-ca-certificates.crt` and `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `GIT_SSL_CAINFO` are set to point at it.
+**System CA Trust Store:** Before user code runs, the entrypoint builds a filtered, private CA store from the host's CA inputs (the `/etc/ssl/certs` and `/etc/pki/tls/certs` directories, the `/etc/ssl/cert.pem`, `/etc/pki/tls/cert.pem`, and `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` bundles, plus any staged AWF CA or `NODE_EXTRA_CA_CERTS` input), applying AWF's distrust policy. The store is written to `/run/awf-lib/trust/` (`ca-certificates.crt`, `certs/`, and a Node trust hook). It is then bind-mounted read-only over the host CA paths in the chroot. `SSL_CERT_DIR` points to `/run/awf-lib/trust/certs`, while `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `GIT_SSL_CAINFO` point to `/run/awf-lib/trust/ca-certificates.crt`. The host CA stores are never used directly. See [`copy_system_ca_bundle`](../containers/agent/lib/chroot-staging.sh) and [`filter-ca-store.sh`](../containers/agent/trust/filter-ca-store.sh).
 
 ### Read-Write Mounts
 
@@ -232,7 +232,8 @@ When `chroot.binariesSourcePath` is set in stdin config, AWF also mounts:
 | Empty chroot home (`<workDir>-chroot-home`) | `/host$HOME:rw` | Empty writable home; the real `$HOME` is **not** mounted |
 | `$HOME/<tool dir>` | `/host$HOME/<tool dir>:rw` | Allowlisted tool dirs (`.cache`, `.config`, `.local/{bin,lib,lib64,share,pipx}`, `.azure`, `.anthropic`, `.claude`, `.cargo`, `.rustup`, `.npm`, `.nvm`; `.gemini` only when a Gemini/Google API key is set) |
 | `$HOME/.copilot` | `/host$HOME/.copilot:rw` | Host bind only when the directory exists and is readable/writable; session-state and logs are separately overlaid from AWF's work directory |
-| `/tmp` | `/host/tmp:rw` | Temporary files |
+| Private tmpfs | `/tmp:rw` and `/host/tmp:rw` | Isolated temporary files; host `/tmp` is not shared |
+| `/tmp/gh-aw` | `/tmp/gh-aw:rw` and `/host/tmp/gh-aw:rw` | Narrow host handoff; do not place privileged host IPC here |
 | `/dev/null` | `/host/dev/null:rw` | Lets chrooted tools write to `/dev/null` |
 
 Known credential files inside the mounted tool dirs are masked with

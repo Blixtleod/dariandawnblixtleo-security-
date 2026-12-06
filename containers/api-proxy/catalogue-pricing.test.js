@@ -22,6 +22,37 @@ jest.mock('./model-information.naming.generated.json', () => ({
 const { resolveCentralPricing, validateTariffs, getMedianPricingFact } = require('./catalogue-pricing');
 const { computeTokenBudgetUsage } = require('./token-budget-log');
 
+test('imported fallback lookup exposes only projected fixed rates', () => {
+  // Schedule exclusion is covered at the importer boundary in import.test.ts.
+  const projection = {
+    catalogRevision: 'fixture-revision',
+    compatibility: { providers: {} },
+    imported: { openrouter: {
+      'fixture/fixed': {
+        sourceNamespace: 'fixture', currency: 'USD', unit: 'USD_PER_1M_TOKENS',
+        components: { input: { price: '0.02' }, output: { price: '0.2' } },
+        provenance: {
+          source: 'fixture', revision: 'fixture-revision', at: '2026-10-23T00:00:00Z',
+        },
+      },
+    } },
+  };
+  try {
+    jest.isolateModules(() => {
+      jest.doMock('./model-information.fallback-pricing.generated.json', () => projection);
+      const { getImportedPricingFact } = require('./catalogue-pricing');
+      expect(getImportedPricingFact('openrouter', 'fixture/scheduled')).toBeNull();
+      expect(getImportedPricingFact('openrouter', 'fixture/fixed')).toMatchObject({
+        source: 'models.dev', default: { input: 0.02, output: 0.2 },
+        metadata: { pricingCatalogVersion: 'fixture-revision' },
+      });
+      expect(getImportedPricingFact('copilot', 'fixture/fixed')).toBeNull();
+    });
+  } finally {
+    jest.dontMock('./model-information.fallback-pricing.generated.json');
+  }
+});
+
 const provenance = { at: '2026-10-23T00:00:00Z' };
 function capture(rawId = 'canonical-model', price = '2', deployment) {
   return {
@@ -274,6 +305,14 @@ describe('reviewed Copilot pricing projection', () => {
         pricing: Object.fromEntries(Object.entries(tariff.components).map(([field, item]) =>
           [field, typeof item.price === 'object' ? null : Number(item.price)])),
       });
+      const expectedUnavailable = fixture.projection[id].tariffs
+        ? Object.entries(tariff.components)
+          .filter(([, item]) => item.price?.unavailable === true)
+          .map(([field]) => field)
+        : [];
+      expect(selected.unavailableComponents).toEqual(
+        expectedUnavailable.length ? expectedUnavailable : undefined,
+      );
       expect(pricing.getImportedPricingFact('copilot', id)).toBeNull();
       expect(pricing.getImportedPricingFact('copilot', `google/${id}`)).toBeNull();
     }

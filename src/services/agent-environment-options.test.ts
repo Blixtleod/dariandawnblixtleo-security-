@@ -1,4 +1,4 @@
-import { generateDockerCompose, WrapperConfig, baseConfig, mockNetworkConfig, useTempWorkDir } from './service-test-setup.test-utils';
+import { generateDockerCompose, WrapperConfig, baseConfig, mockNetworkConfig, useTempWorkDir, withEnv } from './service-test-setup.test-utils';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -84,6 +84,91 @@ describe('agent environment: options', () => {
 
     expect(env.CUSTOM_VAR).toBe('custom_value');
     expect(env.ANOTHER_VAR).toBe('another_value');
+  });
+
+  describe('sandbox temporary directory', () => {
+    it('forwards caller Chrome configuration and preserves explicit overrides', () => {
+      withEnv({ CHROME_CONFIG_HOME: '/tmp/caller-chrome' }, () => {
+        const forwarded = generateDockerCompose(mockConfig, mockNetworkConfig);
+        expect(forwarded.services.agent.environment?.CHROME_CONFIG_HOME).toBe('/tmp/caller-chrome');
+        const overridden = generateDockerCompose({
+          ...mockConfig, additionalEnv: { CHROME_CONFIG_HOME: '/tmp/explicit-chrome' },
+        }, mockNetworkConfig);
+        expect(overridden.services.agent.environment?.CHROME_CONFIG_HOME).toBe('/tmp/explicit-chrome');
+      });
+    });
+
+    it('keeps ARC DinD Copilot session paths under the mounted handoff instead of private host TMPDIR', () => {
+      const hostTmpDir = '/tmp/gh-aw-runtime-private';
+      withEnv({ TMPDIR: hostTmpDir }, () => {
+        const result = generateDockerCompose({
+          ...mockConfig,
+          envAll: true,
+          runnerTopology: 'arc-dind',
+          dockerHostPathPrefix: '/runner',
+        }, mockNetworkConfig);
+        const agent = result.services.agent;
+        const env = agent.environment as Record<string, string>;
+
+        expect(env.TMPDIR).toBe('/tmp');
+        expect(path.join(env.TMPDIR, 'gh-aw', 'sandbox', 'agent', 'logs', 'copilot-session-state'))
+          .toBe('/tmp/gh-aw/sandbox/agent/logs/copilot-session-state');
+        expect(agent.volumes).toEqual(expect.arrayContaining([
+          '/runner/tmp/gh-aw:/tmp/gh-aw:rw',
+          '/runner/tmp/gh-aw:/host/tmp/gh-aw:rw',
+        ]));
+        expect((agent.volumes as string[]).some(mount => mount.includes(hostTmpDir))).toBe(false);
+        expect(agent.tmpfs).toContain('/host/tmp:rw,exec,nosuid,nodev,size=2097152k');
+        expect(process.env.TMPDIR).toBe(hostTmpDir);
+      });
+    });
+
+    it.each([false, true])('defaults TMPDIR to private /tmp with envAll=%s', (envAll) => {
+      withEnv({ TMPDIR: undefined }, () => {
+        const result = generateDockerCompose({ ...mockConfig, envAll }, mockNetworkConfig);
+        const env = result.services.agent.environment as Record<string, string>;
+        expect(env.TMPDIR).toBe('/tmp');
+      });
+    });
+
+    it.each([false, true])(
+      'does not inherit host TMPDIR (nested work directory: %s)',
+      (nestedWorkDir) => {
+        const hostTmpDir = nestedWorkDir ? mockConfig.workDir : '/var/tmp/host-only';
+        const workDir = path.join(mockConfig.workDir, 'awf-nested');
+        fs.mkdirSync(workDir, { mode: 0o700 });
+
+        withEnv({ TMPDIR: hostTmpDir }, () => {
+          const result = generateDockerCompose({ ...mockConfig, workDir, envAll: true }, mockNetworkConfig);
+          const agent = result.services.agent;
+          const env = agent.environment as Record<string, string>;
+
+          expect(env.TMPDIR).toBe('/tmp');
+          expect(agent.tmpfs).toContain('/host/tmp:rw,exec,nosuid,nodev,size=2097152k');
+          expect(agent.tmpfs).toContain(`${workDir}:rw,noexec,nosuid,size=1m`);
+          expect(process.env.TMPDIR).toBe(hostTmpDir);
+        });
+      },
+    );
+
+    it.each(['env', 'env-file', 'both'])('preserves explicit TMPDIR from --%s', (source) => {
+      const envFile = path.join(mockConfig.workDir, 'runtime.env');
+      fs.writeFileSync(envFile, 'TMPDIR=/tmp/gh-aw/file-temp\n');
+
+      withEnv({ TMPDIR: '/tmp/gh-aw-runtime-host' }, () => {
+        const result = generateDockerCompose({
+          ...mockConfig,
+          envAll: true,
+          ...(source !== 'env' ? { envFile } : {}),
+          ...(source !== 'env-file' ? { additionalEnv: { TMPDIR: '/tmp/gh-aw/explicit-temp' } } : {}),
+        }, mockNetworkConfig);
+        const env = result.services.agent.environment as Record<string, string>;
+
+        expect(env.TMPDIR).toBe(
+          source === 'env-file' ? '/tmp/gh-aw/file-temp' : '/tmp/gh-aw/explicit-temp',
+        );
+      });
+    });
   });
 
   it('should exclude system variables when envAll is enabled', () => {
@@ -246,6 +331,24 @@ describe('agent environment: options', () => {
     }
   });
 
+  it.each(['host', 'env', 'env-file'])('does not pass AWF_CONFIG from %s to the agent', (source) => {
+    const envFile = path.join(mockConfig.workDir, 'awf-config.env');
+    fs.writeFileSync(envFile, 'AWF_CONFIG={"network":{}}\nFILE_VAR=kept\n');
+    withEnv({ AWF_CONFIG: '{"network":{}}', AWF_CONFIG_TEST_OTHER: 'kept' }, () => {
+      const result = generateDockerCompose({
+        ...mockConfig,
+        envAll: source === 'host',
+        ...(source === 'env' ? { additionalEnv: { AWF_CONFIG: '{"network":{}}', EXPLICIT_VAR: 'kept' } } : {}),
+        ...(source === 'env-file' ? { envFile } : {}),
+      }, mockNetworkConfig);
+      const env = result.services.agent.environment as Record<string, string>;
+
+      expect(env.AWF_CONFIG).toBeUndefined();
+      expect(env[source === 'host' ? 'AWF_CONFIG_TEST_OTHER' : source === 'env' ? 'EXPLICIT_VAR' : 'FILE_VAR']).toBe('kept');
+      expect(process.env.AWF_CONFIG).toBe('{"network":{}}');
+    });
+  });
+
   it('should skip env vars exceeding MAX_ENV_VALUE_SIZE from env-all passthrough', () => {
     const largeVarName = 'AWF_TEST_OVERSIZED_VAR';
     const saved = process.env[largeVarName];
@@ -352,6 +455,29 @@ describe('agent environment: options', () => {
 
     afterEach(() => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it.each([false, true])('prioritizes Chrome config from --env-file and --env over the host (envAll=%s)', (envAll) => {
+      const envFile = path.join(tmpDir, '.env');
+      fs.writeFileSync(envFile, 'CHROME_CONFIG_HOME=/tmp/file-chrome\n');
+      withEnv({ CHROME_CONFIG_HOME: '/tmp/host-chrome' }, () => {
+        const fromFile = generateDockerCompose({ ...mockConfig, envFile, envAll }, mockNetworkConfig);
+        expect(fromFile.services.agent.environment?.CHROME_CONFIG_HOME).toBe('/tmp/file-chrome');
+        const fromFlag = generateDockerCompose({
+          ...mockConfig, envFile, envAll, additionalEnv: { CHROME_CONFIG_HOME: '/tmp/flag-chrome' },
+        }, mockNetworkConfig);
+        expect(fromFlag.services.agent.environment?.CHROME_CONFIG_HOME).toBe('/tmp/flag-chrome');
+        const excluded = generateDockerCompose({
+          ...mockConfig, envFile, envAll, excludeEnv: ['CHROME_CONFIG_HOME'],
+        }, mockNetworkConfig);
+        expect(excluded.services.agent.environment?.CHROME_CONFIG_HOME).toBeUndefined();
+        fs.writeFileSync(envFile, 'UNRELATED=value\n');
+        const hostFallback = generateDockerCompose({ ...mockConfig, envFile, envAll }, mockNetworkConfig);
+        expect(hostFallback.services.agent.environment?.CHROME_CONFIG_HOME).toBe('/tmp/host-chrome');
+        fs.writeFileSync(envFile, 'CHROME_CONFIG_HOME=\n');
+        const emptyOverride = generateDockerCompose({ ...mockConfig, envFile, envAll }, mockNetworkConfig);
+        expect(emptyOverride.services.agent.environment?.CHROME_CONFIG_HOME).toBe('');
+      });
     });
 
     it('should inject variables from env file into agent environment', () => {

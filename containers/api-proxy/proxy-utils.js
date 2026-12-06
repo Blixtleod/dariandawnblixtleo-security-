@@ -10,6 +10,9 @@
 
 const { URL } = require('url');
 
+const SYSTEM_ONE_PATH = '/v1/systemone';
+const DECISIONS_PATH = '/v1/decisions';
+
 /**
  * Normalizes an API target value to a host (including its port), optionally prefixed with an
  * explicit `http://` scheme.
@@ -196,6 +199,18 @@ function buildUpstreamPath(reqUrl, targetHost, basePath) {
   return prefix + pathname + targetUrl.search;
 }
 
+function getDecisionProtocol(endpoint) {
+  return typeof endpoint === 'string'
+    ? /^\/?(?:v1\/)?(decisions|systemone)\/*$/.exec(endpoint)?.[1]
+    : undefined;
+}
+
+function getPricingEndpoint(upstreamPath) {
+  const path = upstreamPath.startsWith('/') ? upstreamPath : `/${upstreamPath}`;
+  const pathname = new URL(`http://localhost${path}`).pathname.replace(/\/+$/, '');
+  return getDecisionProtocol(pathname.slice(pathname.lastIndexOf('/') + 1));
+}
+
 /**
  * Strip all known Gemini API-key query parameters from a request URL.
  *
@@ -239,7 +254,9 @@ const STRIPPED_HEADERS = new Set([
 /** Returns true if the header name should be stripped (case-insensitive). */
 function shouldStripHeader(name) {
   const lower = name.toLowerCase();
-  return STRIPPED_HEADERS.has(lower) || lower.startsWith('x-forwarded-');
+  return STRIPPED_HEADERS.has(lower) || lower.startsWith('x-forwarded-')
+    || ['AWF_OPENAI_AUTH_HEADER', 'AWF_ANTHROPIC_AUTH_HEADER']
+      .some(envVar => (process.env[envVar] || '').trim().toLowerCase() === lower);
 }
 
 /**
@@ -369,6 +386,10 @@ module.exports = {
   parseApiTargetAndBasePath,
   normalizeBasePath,
   buildUpstreamPath,
+  SYSTEM_ONE_PATH,
+  DECISIONS_PATH,
+  getDecisionProtocol,
+  getPricingEndpoint,
   stripGeminiKeyParam,
   shouldStripHeader,
   composeBodyTransforms,

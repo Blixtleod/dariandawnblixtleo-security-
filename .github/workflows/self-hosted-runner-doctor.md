@@ -25,8 +25,6 @@ network:
   allowed:
     - github
 safe-outputs:
-  threat-detection:
-    enabled: false
   create-issue:
     title-prefix: "🩺 Runner Doctor"
     max: 1
@@ -105,6 +103,38 @@ ls -l "${AWF_TOKEN_USAGE_LOG:-/dev/null}"
 
 Expect a set variable and an existing file when token usage was written. If `$GITHUB_ENV` was unavailable, use AWF's `Token usage log available at:` log line. Do not hardcode `/tmp/gh-aw/...` or print the file contents. Upgrade to AWF v0.28.31 or newer for github/gh-aw-firewall#9357; gh-aw's `parse_token_usage.cjs` must still consume the exported path.
 
+For an optional runner-only `NODE_EXTRA_CA_CERTS` path on ARC/DinD (A30), capture its original value before AWF starts and pass it to the agent under a separate name. This avoids checking the generated trust bundle that replaces `NODE_EXTRA_CA_CERTS` during startup:
+
+```bash
+original_node_extra_ca_certs="${NODE_EXTRA_CA_CERTS:-}"
+# Pass this captured value with --env AWF_DIAG_ORIGINAL_NODE_EXTRA_CA_CERTS="$original_node_extra_ca_certs"
+if [ -z "${AWF_DIAG_ORIGINAL_NODE_EXTRA_CA_CERTS:-}" ]; then
+  echo extra-CA-unset
+elif [ -f "$AWF_DIAG_ORIGINAL_NODE_EXTRA_CA_CERTS" ]; then
+  echo visible
+else
+  echo not-visible
+fi
+```
+
+Run the probe inside the agent. Expect `not-visible` when the original path was not staged. Match A30 only when `AWF_CA_CHROOT` is unset and SSL-bump is disabled. Upgrade for github/gh-aw-firewall#12189; stage and mount the bundle if private CA trust is required. Mandatory SSL-bump still fails closed when the AWF CA is unstaged.
+
+For Copilot session-state `EACCES` or the host TMPDIR warning with `--env-all` (A31), check inside the agent:
+
+```bash
+test -w "${TMPDIR:-/tmp}" && echo writable || echo not-writable
+```
+
+Expect writable `/tmp` unless explicitly overridden. AWF already excludes inherited host TMPDIR; github/gh-aw-firewall#12227 adds the warning and github/gh-aw-firewall#12210 is test-only. If another temp path is needed, pass `--env TMPDIR=<sandbox-writable-path>` or use `--env-file`; keep Copilot session state under `/tmp/gh-aw`.
+
+For `401` from public release or attestation lookups during installation on `*.ghe.com` (C11), probe anonymously, with no auth header:
+
+```bash
+curl -q -sS -o /dev/null -w '%{http_code}\n' https://api.github.com/repos/github/gh-aw-firewall/releases/latest
+```
+
+Expect `200`; anonymous rate limits and network restrictions can also affect the result. Upgrade for github/gh-aw-firewall#12224. Public lookups use anonymous requests; signer, issuer and checksum verification remain fail-closed. Requires `jq`.
+
 ### 3. Match symptom → failure mode
 
 Use the imported knowledge base to map the observed error strings and environment facts to the most likely failure mode ID. Cite the matched ID and linked issue numbers in your output.
@@ -173,6 +203,9 @@ Prefer the narrowest match. Examples:
 - `malformed version:` from `gh pr list --search`, `gh issue list --search`, or `gh search prs or issues` in cli-proxy gh-proxy mode → C5 (fixed in github/gh-aw-firewall#9189; the later-step `GH_HOST` leak remains a gh-aw issue)
 - `tee: /tmp/gh-aw/pi-streaming.jsonl: Read-only file system` on arc-dind → A28 (intended sandbox path: `/tmp/gh-aw/sandbox/agent/logs/pi-streaming.jsonl`; until compiler relocation, symlink the compiled `tee` path to the real child file and mount that file `:rw` at the child path, not at the symlink; fixed in github/gh-aw-firewall#9188)
 - `token-usage.jsonl` not found / missing `gh-aw.aic` or `gen_ai.usage.*` telemetry on arc-dind → A29 (check `AWF_TOKEN_USAGE_LOG` first; AWF path reporting fixed in github/gh-aw-firewall#9357, gh-aw parser adoption remains unresolved)
+- `AWF trust policy: missing CA input` on ARC/DinD with optional unstaged `NODE_EXTRA_CA_CERTS`, no `AWF_CA_CHROOT`, and SSL-bump disabled → A30 (github/gh-aw-firewall#12185; fixed in github/gh-aw-firewall#12189)
+- `Host TMPDIR is not forwarded by --env-all`, or `EACCES` writing Copilot session state with a non-`/tmp` host TMPDIR on ARC/DinD → A31 (github/gh-aw-firewall#12194, github/gh-aw-firewall#12203; warning added in github/gh-aw-firewall#12227, test-only coverage in github/gh-aw-firewall#12210)
+- `Release provenance lookup failed` with `401` during public release or attestation lookup on `*.ghe.com` → C11 (github/gh-aw-firewall#12193; fixed in github/gh-aw-firewall#12224; use anonymous public lookups without relaxing provenance checks)
 - TLS/certificate verification failure from api-proxy against a custom `--openai-api-target`/`--anthropic-api-target` internal endpoint using a private/corporate CA → B28 (api-proxy sidecar had no custom CA trust extension point; fixed in github/gh-aw-firewall#7816 with `apiProxy.caCert`/`--api-proxy-ca-cert`)
 - `context-rebuild circuit breaker tripped` together with a failed `cd` into the expected workspace path → B29 (container-workdir not bind-mounted into the chroot; fixed in github/gh-aw-firewall#8021)
 - `awf logs summary` reports "no log sources found" after a pre-egress startup failure with no Squid `access.log` → B30 (check preserved logs dir for `awf-startup-error.json`; fixed in github/gh-aw-firewall#8023)
@@ -281,6 +314,8 @@ D7 / github/gh-aw-firewall#6260, github/gh-aw-firewall#6261, github/gh-aw-firewa
 D11 / github/gh-aw-firewall#6558 — gVisor + Node.js v22 V8 ESM startup crash root cause remains unresolved (`SIGABRT` `StringBytes::Encode` assertion and occasional exit 139). **Mitigated in AWF (PR github/gh-aw-firewall#6514, merged 2026-07-23):** `runAgentCommand()` does a one-shot retry (`MAX_GVISOR_AGENT_RETRIES = 1`) when gVisor exits 134/139 within `GVISOR_STARTUP_CRASH_WINDOW_MS = 30_000`, but this does not prevent the underlying crash.
 
 B35 / github/gh-aw-firewall#9028, github/gh-aw-firewall#9029 — Host-side gh-aw steps such as `validateMemoryStep` fail with `EACCES` writing under `/tmp/gh-aw` after the UID-remapped AWF agent exits. **Fixed in AWF (PR github/gh-aw-firewall#9029, merged 2026-09-26):** the agent entrypoint sets `umask 0002` for the user command and runs `relax_gh_aw_shared_permissions()` as root after command exit to add group-write to `/tmp/gh-aw` without making it world-writable. Upgrade AWF to include github/gh-aw-firewall#9029.
+
+B37 / github/gh-aw-firewall#11130 — gh-aw PR #75443 fixes the confirmed safeoutputs child-container identity omission; PR #75445 adds `runner.installation: rootless`, and #75446 adds automatic rootless fallback when passwordless sudo is unavailable. Apply those behaviors only on compiler/setup versions containing the changes, and retain mode 0600 config permissions. PR #75444 improves unprivileged cleanup, but legacy `/tmp/gh-aw` cleanup and full per-run private runtime-root isolation remain incomplete. The v1.0.1 gateway generator already emits `--user`; request the original lock and compiler metadata before attributing a gateway identity failure. Keep release bounds unknown. Probe: use B37's read-only registry command to count total versus `--rootless` lines for both `install_copilot_cli.sh` and `install_threat_detect_binary.sh`; counts alone do not prove cleanup or identity defects. Do not add passwordless sudo or widen permissions, and do not treat a renamed shared directory as run-scoped cleanup isolation.
 
 ### 5. Avoid duplicate triage
 

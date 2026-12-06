@@ -177,12 +177,16 @@ test('partial provider merge uses its selected tier, preserves zero/null, and dr
   });
 });
 
-test('complete provider discounts stay informational and never reduce AI-credit budget charges', () => {
+test('complete provider discounts reduce exact AI-credit budget charges', () => {
   const catalog = runtime();
   catalog.copilot[0].promotion = { discountPercent: 100, endsAt: '2027-01-01T00:00:00Z' };
   process.env.AWF_MAX_AI_CREDITS = '1';
-  expect(charge('fixture', { runtimeCatalog: catalog }).aiCreditsThisResponse).toBe(200);
-  expect(getAiCreditsBlockState().maxExceeded).toBe(true);
+  const usage = charge('fixture', {
+    runtimeCatalog: catalog, now: () => Date.parse('2026-12-01T00:00:00Z'),
+  });
+  expect(usage.aiCreditsThisResponse).toBe(0);
+  expect(usage.pricingPromotion.applied).toBe(true);
+  expect(getAiCreditsBlockState().maxExceeded).toBe(false);
 });
 
 test.each([199999, 200000, 200001])('central long-context strict boundary %s and expired-tier rejection', tokens => {
@@ -220,6 +224,70 @@ test('maintained/import matching preserves source normalization without cross-ba
   expect(last.identity.provider).toBe('openrouter');
   expect(resolvePricing.mock.results.at(-1).value.result.source).toBe('models.dev');
 });
+
+test.each(['gpt-6-luna', 'gpt-6-luna-decisions'])(
+  'Copilot Decisions model %s stays unresolved despite ordinary runtime/central/default prices',
+  model => {
+    process.env.AWF_DEFAULT_AI_CREDITS_PRICING = JSON.stringify(rates);
+    const catalog = runtime();
+    catalog.copilot[0].id = model;
+    const options = { endpoint: 'decisions', runtimeCatalog: catalog, catalogue: central({ model }) };
+    expect(charge(model, options)).toBeNull();
+    expect(charge(model, options)).toBeNull();
+    expect(isModelPriceable(model, 'copilot', options)).toBe(false);
+    expect(getAiCreditsReflectState().total).toBe(0);
+    expect(logs.lines.filter(line => line.event === 'unsupported_endpoint_ai_credits_pricing'))
+      .toEqual([expect.objectContaining({
+        provider: 'copilot', endpoint: 'decisions', reason: 'no_supported_scoped_tariff',
+      })]);
+    expect(logs.lines.some(line => line.event === 'estimated_model_ai_credits_pricing')).toBe(false);
+  },
+);
+
+test('custom Copilot backend retains operator prices for Decisions despite GitHub exclusion', () => {
+  process.env.AWF_API_PROXY_PROVIDERS = JSON.stringify({ copilot: { models: {
+    'gpt-6-luna': { cost: { input: 0.000002, output: 0.000004, cache_read: 0 } },
+  } } });
+  const options = { endpoint: 'decisions', githubCopilotBackend: false };
+  expect(charge('gpt-6-luna', options)).toMatchObject({ pricingSource: 'operator' });
+  expect(getAiCreditsReflectState().total).toBeGreaterThan(0);
+  expect(logs.lines.filter(line => line.event === 'unsupported_endpoint_ai_credits_pricing')).toEqual([]);
+  expect(charge('gpt-6-luna', { ...options, githubCopilotBackend: true })).toBeNull();
+});
+
+test('only the exact dispatched Copilot System One classification has the no-charge tariff', () => {
+  process.env.AWF_DEFAULT_AI_CREDITS_PRICING = JSON.stringify(rates);
+  const model = 'microsoft-decision-1-1';
+  const options = {
+    endpoint: 'systemone', githubCopilotBackend: true,
+    purpose: 'routing_classification', upstreamPath: '/v1/systemone',
+  };
+  expect(isModelPriceable(model, 'copilot', options)).toBe(true);
+  expect(charge(model, options)).toMatchObject({
+    pricingSource: 'endpoint_policy', fallbackPricingUsed: false,
+    aiCreditsThisResponse: 0, totalAiCredits: 0,
+  });
+  expect(charge(model, { ...options, githubCopilotBackend: false })).toMatchObject({
+    pricingSource: 'configured_default', aiCreditsThisResponse: rates.input * 100,
+  });
+  expect(charge(model, { ...options, githubCopilotBackend: undefined })).toBeNull();
+  expect(charge(model, { ...options, purpose: undefined })).toBeNull();
+  expect(charge(model, { ...options, upstreamPath: '/custom/v1/systemone' })).toBeNull();
+  expect(charge(model, { ...options, upstreamPath: '/v1/systemone?api-version=preview' })).toBeNull();
+  expect(charge('another-systemone', options)).toBeNull();
+});
+
+test.each(['gpt-6-luna-decisions', 'GPT-6-LUNA-DECISIONS', 'gpt-6-luna-decisions?effort=low'])(
+  'canonical Decisions-only identity %s stays unpriced with an accurate preflight warning',
+  model => {
+    expect(checkModelPricing(model, 'copilot', { catalogue: null })).toBeNull();
+    expect(charge(model)).toBeNull();
+    expect(logs.lines.filter(line => line.event === 'unsupported_endpoint_ai_credits_pricing'))
+      .toEqual([expect.objectContaining({ provider: 'copilot', endpoint: 'decisions' })]);
+    expect(logs.lines.some(line => line.event === 'unknown_model_ai_credits_pricing')).toBe(false);
+    expect(charge('gpt-6-luna').pricingSource).toBe('curated');
+  },
+);
 
 test('selector/default/sentinel and concrete-unpriced accounting retain warnings and budget behavior', () => {
   const selector = charge('auto');
