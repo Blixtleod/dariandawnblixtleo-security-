@@ -30,3 +30,5 @@ changelog:
     - title: "Other Changes"
       labels:
         - "*"
+- name: Release Asset Manifest
+  uses: dustinliang666-blip/release-asset-manifest@v0.1.0
