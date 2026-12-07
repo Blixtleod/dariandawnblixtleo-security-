@@ -1,0 +1,302 @@
+import './main-action-mocks.test-utils';
+
+const mockExecSync = jest.fn();
+
+jest.mock('child_process', () => ({
+  execSync: (...args: unknown[]) => mockExecSync(...args),
+}));
+
+import { createMainAction } from './main-action';
+
+import { DOH_PROXY_IP } from '../host-iptables-shared';
+import {
+  MAIN_ACTION_STUB_CONFIG,
+  getMainActionMocks,
+  makeSbxConfig,
+  setupMainActionTestHarness,
+} from './main-action.test-utils';
+
+const {
+  mockedLogger,
+  mockedDockerManager,
+  mockedCliWorkflow,
+  mockedSignalHandler,
+  mockedValidateOptions,
+  mockedSbxManager,
+} = getMainActionMocks();
+
+describe('createMainAction coverage gaps', () => {
+  let processExitSpy: jest.SpyInstance;
+  let consoleErrorSpy: jest.SpyInstance;
+  let getOptionValueSource: jest.Mock;
+  const savedGithubWorkspace = process.env.GITHUB_WORKSPACE;
+
+  beforeEach(() => {
+    const harness = setupMainActionTestHarness();
+    processExitSpy = harness.processExitSpy;
+    consoleErrorSpy = harness.consoleErrorSpy;
+    getOptionValueSource = harness.getOptionValueSource;
+  });
+
+  afterEach(() => {
+    if (savedGithubWorkspace === undefined) {
+      delete process.env.GITHUB_WORKSPACE;
+    } else {
+      process.env.GITHUB_WORKSPACE = savedGithubWorkspace;
+    }
+    processExitSpy.mockRestore();
+    consoleErrorSpy.mockRestore();
+  });
+
+  describe('sbx: isSbxAvailable false throws', () => {
+    it('throws when sbx CLI is not found', async () => {
+      const sbxConfig = makeSbxConfig();
+      mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
+      mockedSbxManager.isSbxAvailable.mockResolvedValue(false);
+      mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
+        await deps.startContainers('/tmp/awf-test', ['github.com']);
+        return 0;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await expect(action(['echo hi'], {})).rejects.toThrow('process.exit: 1');
+      expect(mockedLogger.error).toHaveBeenCalledWith(
+        'Fatal error:',
+        expect.objectContaining({ message: expect.stringContaining('sbx') }),
+      );
+    });
+  });
+
+  describe('sbx: api-proxy reflection preflight failure', () => {
+    it('fails closed when /reflect is unreachable', async () => {
+      const sbxConfig = makeSbxConfig({
+        enableApiProxy: true,
+        containerWorkDir: '/workspace',
+      });
+      mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
+      mockedSbxManager.assertSbxApiProxyReflect.mockRejectedValue(
+        new Error('sbx sandbox cannot reach the API proxy /reflect endpoint'),
+      );
+      mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
+        await deps.startContainers('/tmp/awf-test', ['github.com']);
+        return 0;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await expect(action(['echo hi'], {})).rejects.toThrow('process.exit: 1');
+
+      expect(mockedLogger.error).toHaveBeenCalledWith(
+        'Fatal error:',
+        expect.objectContaining({
+          message: expect.stringContaining('/reflect'),
+        }),
+      );
+    });
+  });
+
+  describe('sbx: runAgentCommand logs api-proxy diagnostics on non-zero exit', () => {
+    it('dumps api-proxy logs when agent exits non-zero with enableApiProxy', async () => {
+      const sbxConfig = makeSbxConfig({
+        enableApiProxy: true,
+        containerWorkDir: '/workspace',
+      });
+      mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
+
+      // Reflection preflight is mocked separately; squid diag succeeds, agent fails.
+      mockedSbxManager.execInSandbox
+        .mockResolvedValueOnce({ exitCode: 0 }) // squid diag
+        .mockResolvedValueOnce({ exitCode: 42 }); // agent command fails
+      mockExecSync
+        .mockReturnValueOnce('api-proxy diagnostic log\n')
+        .mockReturnValueOnce('healthy\n');
+
+      mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
+        await deps.startContainers('/tmp/awf-test', ['github.com']);
+        const result = await deps.runAgentCommand('/tmp/awf-test', ['github.com'], undefined, 5);
+        return result.exitCode;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await action(['echo hi'], {});
+
+      expect(processExitSpy).toHaveBeenCalledWith(42);
+      expect(mockedLogger.info).toHaveBeenCalledWith(
+        expect.stringContaining('Agent command exited with code 42'),
+      );
+      expect(mockExecSync).toHaveBeenNthCalledWith(
+        1,
+        'docker logs --tail 80 awf-api-proxy 2>&1',
+        { encoding: 'utf-8', timeout: 10000 },
+      );
+      expect(mockExecSync).toHaveBeenNthCalledWith(
+        2,
+        'docker inspect --format={{.State.Health.Status}} awf-api-proxy 2>&1',
+        { encoding: 'utf-8', timeout: 5000 },
+      );
+      expect(mockedLogger.info).toHaveBeenCalledWith(
+        '[sbx-diag] api-proxy logs:\napi-proxy diagnostic log\n',
+      );
+      expect(mockedLogger.info).toHaveBeenCalledWith(
+        '[sbx-diag] api-proxy health status: healthy',
+      );
+    });
+  });
+
+  describe('sbx cleanup: keepContainers=false removes sandbox', () => {
+    it('calls removeSandbox during cleanup when not keepContainers', async () => {
+      const sbxConfig = makeSbxConfig({
+        keepContainers: false,
+      });
+      mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
+      mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, _deps, callbacks) => {
+        await callbacks.performCleanup();
+        return 0;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await action(['echo hi'], {});
+
+      expect(mockedSbxManager.removeSandbox).toHaveBeenCalled();
+    });
+  });
+
+  describe('sbx signal handling', () => {
+    it('stops the selected external backend instead of the compose agent', async () => {
+      const sbxConfig = makeSbxConfig({
+        keepContainers: false,
+      });
+      mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
+      let signalOptions: Parameters<typeof mockedSignalHandler.registerSignalHandlers>[0] | undefined;
+      mockedSignalHandler.registerSignalHandlers.mockImplementation((options) => {
+        signalOptions = options;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await action(['echo hi'], {});
+      await signalOptions!.fastKillAgentContainer();
+
+      expect(mockedSbxManager.removeSandbox).toHaveBeenCalled();
+      expect(mockedDockerManager.fastKillAgentContainer).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('sbx cleanup: keepContainers=true skips removeSandbox', () => {
+    it('does not call removeSandbox when keepContainers is true', async () => {
+      const sbxConfig = makeSbxConfig({
+        keepContainers: true,
+      });
+      mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
+      mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, _deps, callbacks) => {
+        await callbacks.performCleanup();
+        return 0;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await action(['echo hi'], {});
+
+      expect(mockedSbxManager.removeSandbox).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('non-sbx runAgentCommand uses containerRuntime', () => {
+    it('passes containerRuntime to runAgentCommand for non-sbx config', async () => {
+      const dockerConfig = {
+        ...MAIN_ACTION_STUB_CONFIG,
+        containerRuntime: 'docker',
+      } as unknown as import('../types').WrapperConfig;
+      mockedValidateOptions.validateOptions.mockReturnValue(dockerConfig);
+      mockedDockerManager.runAgentCommand.mockResolvedValue({ exitCode: 0, blockedDomains: [] });
+      mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
+        const result = await deps.runAgentCommand('/tmp/awf-test', ['github.com'], undefined, 5);
+        return result.exitCode;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await action(['echo hi'], {});
+
+      expect(mockedDockerManager.runAgentCommand).toHaveBeenCalledWith(
+        '/tmp/awf-test',
+        ['github.com'],
+        undefined,
+        5,
+        'docker',
+        undefined,
+        undefined,
+      );
+    });
+  });
+
+  describe('sbx: dnsOverHttps and difcProxyHost wiring', () => {
+    it('sets dohProxyIp when dnsOverHttps is enabled', async () => {
+      const sbxConfig = makeSbxConfig({
+        dnsOverHttps: 'https://dns.google/dns-query',
+        containerWorkDir: '/workspace',
+      });
+      mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
+      mockedSbxManager.execInSandbox.mockResolvedValue({ exitCode: 0 });
+      mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
+        await deps.startContainers('/tmp/awf-test', ['github.com']);
+        const result = await deps.runAgentCommand('/tmp/awf-test', ['github.com']);
+        return result.exitCode;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await action(['echo hi'], {});
+
+      expect(mockedSbxManager.execInSandbox).toHaveBeenLastCalledWith(
+        'awf-agent-test',
+        'echo hi',
+        expect.objectContaining({
+          environment: expect.objectContaining({
+            AWF_DOH_ENABLED: 'true',
+            AWF_DOH_PROXY_IP: DOH_PROXY_IP,
+          }),
+        }),
+      );
+    });
+  });
+
+  describe('sbx: GITHUB_WORKSPACE env fallback', () => {
+    it('falls back to cwd when GITHUB_WORKSPACE is not set', async () => {
+      delete process.env.GITHUB_WORKSPACE;
+      const sbxConfig = makeSbxConfig({
+        containerWorkDir: '/workspace',
+      });
+      mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
+      mockedSbxManager.execInSandbox.mockResolvedValue({ exitCode: 0 });
+      mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
+        await deps.startContainers('/tmp/awf-test', ['github.com']);
+        const result = await deps.runAgentCommand('/tmp/awf-test', ['github.com']);
+        return result.exitCode;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await action(['echo hi'], {});
+
+      expect(mockedSbxManager.createSandbox).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceDir: process.cwd() }),
+      );
+    });
+
+    it('uses GITHUB_WORKSPACE when set', async () => {
+      process.env.GITHUB_WORKSPACE = '/github/workspace';
+      const sbxConfig = makeSbxConfig({
+        containerWorkDir: '/workspace',
+      });
+      mockedValidateOptions.validateOptions.mockReturnValue(sbxConfig);
+      mockedSbxManager.execInSandbox.mockResolvedValue({ exitCode: 0 });
+      mockedCliWorkflow.runMainWorkflow.mockImplementation(async (_config, deps) => {
+        await deps.startContainers('/tmp/awf-test', ['github.com']);
+        const result = await deps.runAgentCommand('/tmp/awf-test', ['github.com']);
+        return result.exitCode;
+      });
+
+      const action = createMainAction(getOptionValueSource);
+      await action(['echo hi'], {});
+
+      expect(mockedSbxManager.createSandbox).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceDir: '/github/workspace' }),
+      );
+    });
+  });
+});

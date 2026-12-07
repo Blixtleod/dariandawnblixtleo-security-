@@ -1,6 +1,79 @@
 import { mapAwfFileConfigToCliOptions } from './config-mapper';
 
 describe('mapAwfFileConfigToCliOptions', () => {
+  it('maps Databricks OIDC and static adapter auth schemes', () => {
+    const result = mapAwfFileConfigToCliOptions({
+      apiProxy: {
+        auth: {
+          type: 'github-oidc',
+          provider: 'databricks',
+          databricksHost: 'https://workspace.cloud.databricks.com',
+          databricksClientId: 'service-principal',
+          oidcAudience: 'workspace-audience',
+        },
+        targets: {
+          openai: { authHeader: 'Authorization', authScheme: 'Bearer' },
+          anthropic: { authHeader: 'Authorization', authScheme: 'Bearer' },
+        },
+      },
+    });
+    expect(result).toMatchObject({
+      authType: 'github-oidc',
+      authProvider: 'databricks',
+      authDatabricksHost: 'https://workspace.cloud.databricks.com',
+      authDatabricksClientId: 'service-principal',
+      authOidcAudience: 'workspace-audience',
+      openaiApiAuthHeader: 'Authorization',
+      openaiApiAuthScheme: 'Bearer',
+      anthropicApiAuthHeader: 'Authorization',
+      anthropicApiAuthScheme: 'Bearer',
+    });
+    const unset = mapAwfFileConfigToCliOptions({});
+    expect(unset.authDatabricksHost).toBeUndefined();
+    expect(unset.authDatabricksClientId).toBeUndefined();
+    expect(unset.openaiApiAuthScheme).toBeUndefined();
+    expect(unset.anthropicApiAuthScheme).toBeUndefined();
+  });
+
+  it.each([-1, 0])('omits a disabled AI-credit budget of %s', (maxAiCredits) => {
+    expect(mapAwfFileConfigToCliOptions({ apiProxy: { maxAiCredits } }).maxAiCredits).toBeUndefined();
+  });
+
+  it.each([undefined, 0.5, 10000, 10001, -2])('preserves other AI-credit budget values (%s)', (maxAiCredits) => {
+    expect(mapAwfFileConfigToCliOptions({ apiProxy: { maxAiCredits } }).maxAiCredits).toBe(maxAiCredits);
+  });
+
+  it('maps explicit runtime catalogue controls without changing egress', () => {
+    const modelCatalogue = { enabled: true, offline: true, maxAgeSeconds: 60 };
+    const result = mapAwfFileConfigToCliOptions({ apiProxy: { modelCatalogue } });
+    expect(result.modelCatalogue).toEqual(modelCatalogue);
+    expect(result.allowDomains).toBeUndefined();
+  });
+  it('maps the versioned model pricing catalog to API proxy options', () => {
+    const catalog = {
+      schemaVersion: 1 as const,
+      unit: 'USD_PER_1M_TOKENS' as const,
+      catalogId: 'github/gh-aw/model-pricing',
+      version: 'sha256:catalog-v1',
+      providers: {
+        copilot: {
+          models: {
+            'gpt-6.1-sol': {
+              input: 10,
+              output: 50,
+              cachedInput: 1,
+              cacheWrite: null,
+              reasoning: 50,
+            },
+          },
+        },
+      },
+    };
+
+    expect(mapAwfFileConfigToCliOptions({ apiProxy: { modelPricingCatalog: catalog } })
+      .modelPricingCatalog).toEqual(catalog);
+  });
+
   it('maps nested config values to CLI option names', () => {
     const result = mapAwfFileConfigToCliOptions({
       network: { allowDomains: ['github.com', 'api.github.com'], dnsServers: ['1.1.1.1', '1.0.0.1'] },
@@ -21,13 +94,46 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(result.rateLimitRpm).toBe('60');
   });
 
-  it('maps network-isolation and topology-attach', () => {
+  it('maps network-isolation, sbx egress verification, and topology-attach', () => {
     const result = mapAwfFileConfigToCliOptions({
-      network: { isolation: true, topologyAttach: ['mcp-gateway', 'difc-proxy'] },
+      network: {
+        isolation: true,
+        verifySbxEgress: true,
+        topologyAttach: ['mcp-gateway', 'difc-proxy'],
+      },
     });
 
     expect(result.networkIsolation).toBe(true);
+    expect(result.verifySbxEgress).toBe(true);
     expect(result.topologyAttach).toEqual(['mcp-gateway', 'difc-proxy']);
+  });
+
+  it.each([undefined, []])('does not populate an empty agent allowlist for a gateway (%j)', (allowDomains) => {
+    const result = mapAwfFileConfigToCliOptions({
+      network: {
+        allowDomains,
+        isolation: true,
+        topologyAttach: ['mcp-gateway'],
+      },
+    });
+
+    expect(result.allowDomains).toBeUndefined();
+    expect(result.topologyAttach).toEqual(['mcp-gateway']);
+  });
+
+  it('maps filesystem.allowWrite without collapsing an empty boundary', () => {
+    expect(mapAwfFileConfigToCliOptions({
+      filesystem: { allowWrite: ['/workspace', '/tmp/gh-aw/agent'] },
+    }).filesystemAllowWrite).toEqual(['/workspace', '/tmp/gh-aw/agent']);
+    expect(mapAwfFileConfigToCliOptions({
+      filesystem: { allowWrite: [] },
+    }).filesystemAllowWrite).toEqual([]);
+  });
+
+  it('maps filesystem.privateHostSocketDirs to the repeatable CLI option', () => {
+    expect(mapAwfFileConfigToCliOptions({
+      filesystem: { privateHostSocketDirs: ['/run/private-broker'] },
+    }).privateHostSocketDir).toEqual(['/run/private-broker']);
   });
 
   it('returns undefined for unset optional fields', () => {
@@ -38,6 +144,7 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(result.dnsServers).toBeUndefined();
     expect(result.upstreamProxy).toBeUndefined();
     expect(result.networkIsolation).toBeUndefined();
+    expect(result.verifySbxEgress).toBeUndefined();
     expect(result.topologyAttach).toBeUndefined();
     expect(result.enableApiProxy).toBeUndefined();
     expect(result.sslBump).toBeUndefined();
@@ -71,6 +178,39 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(result.geminiApiBasePath).toBe('/v1beta');
     expect(result.vertexApiTarget).toBe('us-central1-aiplatform.googleapis.com');
     expect(result.vertexApiBasePath).toBe('/v1');
+  });
+
+  it('maps apiProxy.targets.openai.baseUrlEnv to openaiBaseUrlEnv', () => {
+    const result = mapAwfFileConfigToCliOptions({
+      apiProxy: { targets: { openai: { baseUrlEnv: 'CODEX_LB_BASE_URL' } } },
+    });
+
+    expect(result.openaiBaseUrlEnv).toBe('CODEX_LB_BASE_URL');
+  });
+
+  it('preserves routing candidate models, endpoints, and effort constraints in the routed config', () => {
+    const candidateModels = ['gpt-5.6-luna'];
+    const endpoints = ['/responses' as const];
+    const supportedEfforts = ['low' as const, 'medium' as const, 'high' as const];
+    const result = mapAwfFileConfigToCliOptions({
+      apiProxy: {
+        routing: {
+          candidateModels,
+          endpoints,
+          supportedEfforts,
+          allowNoEffort: false,
+          objective: { goal: 'cost', mode: 'balanced' },
+          task: { conversationFile: '/tmp/conversation.json' },
+        },
+      },
+    });
+
+    expect(result.modelRouting).toMatchObject({
+      candidateModels,
+      endpoints,
+      supportedEfforts,
+      allowNoEffort: false,
+    });
   });
 
   it('maps authHeader fields for openai and anthropic targets', () => {
@@ -153,11 +293,35 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(result.anthropicCacheTailTtl).toBe('1h');
   });
 
-  it('maps effective-token guard fields', () => {
+  it('maps task-level model routing fields', () => {
+    const routing = {
+      provider: 'anthropic' as const,
+      objective: { goal: 'cost' as const, mode: 'robust' as const },
+      task: { conversationFile: '/tmp/gh-aw/conversation.json' },
+    };
+
+    const result = mapAwfFileConfigToCliOptions({
+      experimental: { modelRouting: true },
+      apiProxy: { routing },
+    });
+
+    expect(result.modelRouting).toEqual(routing);
+    expect(result.experimentalModelRouting).toBe(true);
+    expect(mapAwfFileConfigToCliOptions({ experimental: { modelRouting: false } }).experimentalModelRouting).toBe(false);
+    expect(mapAwfFileConfigToCliOptions({}).experimentalModelRouting).toBeUndefined();
+  });
+
+  it('maps AI-credit and model multiplier settings', () => {
     const result = mapAwfFileConfigToCliOptions({
       apiProxy: {
-        maxEffectiveTokens: 6000,
         maxAiCredits: 1.2,
+        providers: {
+          anthropic: {
+            models: {
+              'custom-model': { cost: { input: '3e-06', output: '1.5e-05' } },
+            },
+          },
+        },
         modelMultipliers: {
           'gpt-4o': 2,
           'claude-sonnet-4': 1.5,
@@ -166,14 +330,26 @@ describe('mapAwfFileConfigToCliOptions', () => {
         enableTokenSteering: true,
       },
     });
-    expect(result.maxEffectiveTokens).toBe(6000);
     expect(result.maxAiCredits).toBe(1.2);
-    expect(result.effectiveTokenModelMultipliers).toEqual({
+    expect(result.apiProxyProviders).toEqual({
+      anthropic: {
+        models: {
+          'custom-model': { cost: { input: '3e-06', output: '1.5e-05' } },
+        },
+      },
+    });
+    expect(result.modelMultipliers).toEqual({
       'gpt-4o': 2,
       'claude-sonnet-4': 1.5,
     });
-    expect(result.effectiveTokenDefaultModelMultiplier).toBe(27);
-    expect(result.enableTokenSteering).toBe(true);
+    expect(result.defaultModelMultiplier).toBe(27);
+    expect(result.steeringBudget).toBe(true);
+  });
+
+  it('maps apiProxy.steering.budget to steeringBudget', () => {
+    expect(mapAwfFileConfigToCliOptions({ apiProxy: { steering: { budget: true } } }).steeringBudget).toBe(true);
+    expect(mapAwfFileConfigToCliOptions({ apiProxy: { steering: { budget: false } } }).steeringBudget).toBe(false);
+    expect(mapAwfFileConfigToCliOptions({ apiProxy: {} }).steeringBudget).toBeUndefined();
   });
 
   it('maps maxTurns field', () => {
@@ -203,6 +379,13 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(result.modelFallback).toEqual({ enabled: false, strategy: 'middle_power' });
   });
 
+  it('maps fallbackModels field', () => {
+    const result = mapAwfFileConfigToCliOptions({
+      apiProxy: { fallbackModels: ['gpt-5.4', 'claude-sonnet-4.6'] },
+    });
+    expect(result.fallbackModels).toEqual(['gpt-5.4', 'claude-sonnet-4.6']);
+  });
+
   it('maps modelFallback.excludeEngines field', () => {
     const result = mapAwfFileConfigToCliOptions({
       apiProxy: {
@@ -214,6 +397,17 @@ describe('mapAwfFileConfigToCliOptions', () => {
       strategy: 'middle_power',
       excludeEngines: ['openai', 'copilot'],
     });
+  });
+
+  it('maps allowedModels and disallowedModels fields', () => {
+    const result = mapAwfFileConfigToCliOptions({
+      apiProxy: {
+        allowedModels: ['gpt-5.6-sol'],
+        disallowedModels: ['gpt-5.6-luna'],
+      },
+    });
+    expect(result.allowedModels).toEqual(['gpt-5.6-sol']);
+    expect(result.disallowedModels).toEqual(['gpt-5.6-luna']);
   });
 
   it('maps modelRouter fields', () => {
@@ -271,6 +465,16 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(result.difcProxyCaCert).toBe('/path/ca.crt');
   });
 
+  it('maps apiProxy.caCert', () => {
+    const result = mapAwfFileConfigToCliOptions({
+      apiProxy: {
+        caCert: '/path/api-proxy-ca.crt',
+      },
+    });
+
+    expect(result.apiProxyCaCert).toBe('/path/api-proxy-ca.crt');
+  });
+
   it('maps security.legacySecurity boolean', () => {
     const result = mapAwfFileConfigToCliOptions({
       security: { legacySecurity: true },
@@ -296,6 +500,7 @@ describe('mapAwfFileConfigToCliOptions', () => {
     const result = mapAwfFileConfigToCliOptions({
       container: {
         memoryLimit: '4g',
+        pidsLimit: 2000,
         enableDind: true,
         workDir: '/tmp/awf',
         imageRegistry: 'ghcr.io/custom',
@@ -311,6 +516,7 @@ describe('mapAwfFileConfigToCliOptions', () => {
     });
 
     expect(result.memoryLimit).toBe('4g');
+    expect(result.pidsLimit).toBe('2000');
     expect(result.enableDind).toBe(true);
     expect(result.workDir).toBe('/tmp/awf');
     expect(result.imageRegistry).toBe('ghcr.io/custom');
@@ -491,14 +697,25 @@ describe('mapAwfFileConfigToCliOptions', () => {
     expect(result.authAnthropicWorkspaceId).toBe('ws-uuid');
   });
 
-  it('maps rateLimiting fields including rph and bytesPm', () => {
+  it('maps rateLimiting fields including GitHub API point budgets', () => {
     const result = mapAwfFileConfigToCliOptions({
-      rateLimiting: { enabled: true, requestsPerHour: 3600, bytesPerMinute: 1048576 },
+      rateLimiting: {
+        enabled: true, requestsPerHour: 3600, bytesPerMinute: 1048576,
+        maxGithubApiPointsRest: 2000, maxGithubApiPointsGraphql: 1500,
+      },
     });
 
     expect(result.rateLimit).toBeUndefined(); // enabled: true → no negated flag
     expect(result.rateLimitRph).toBe('3600');
     expect(result.rateLimitBytesPm).toBe('1048576');
+    expect(result.maxGithubApiPointsRest).toBe(2000);
+    expect(result.maxGithubApiPointsGraphql).toBe(1500);
+  });
+
+  it('maps rateLimiting.maxNumToolCalls to the enclave tool-call cap', () => {
+    expect(mapAwfFileConfigToCliOptions({ rateLimiting: { maxNumToolCalls: 25 } }).maxNumToolCalls)
+      .toBe(25);
+    expect(mapAwfFileConfigToCliOptions({}).maxNumToolCalls).toBeUndefined();
   });
 
   it('returns undefined for empty allowDomains array', () => {
@@ -558,5 +775,12 @@ describe('mapAwfFileConfigToCliOptions', () => {
   it('leaves runnerTopology undefined when runner is not set', () => {
     const result = mapAwfFileConfigToCliOptions({});
     expect(result.runnerTopology).toBeUndefined();
+  });
+
+  it('passes unified enclaves through as trusted config-only state', () => {
+    const enclaves = [
+      { script: {}, repos: [{ repo: 'octo/private', sensitivity: 'internal' as const }] },
+    ];
+    expect(mapAwfFileConfigToCliOptions({ enclaves }).enclaves).toEqual(enclaves);
   });
 });

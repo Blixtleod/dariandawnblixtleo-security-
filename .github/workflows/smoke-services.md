@@ -10,12 +10,16 @@ on:
     remove_label: false
   reaction: "rocket"
 permissions:
+  copilot-requests: write
   contents: read
   pull-requests: read
   issues: read
   actions: read
 name: Smoke Services
-engine: copilot
+engine:
+  id: copilot
+  version: 1.0.101
+  checksums-sha256: 018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be
 services:
   redis:
     image: redis:7-alpine
@@ -44,12 +48,10 @@ network:
     - defaults
     - github
 tools:
+  github: false
   bash:
     - "*"
-  github:
 safe-outputs:
-    threat-detection:
-      enabled: false
     add-comment:
       hide-older-comments: true
     add-labels:
@@ -63,17 +65,46 @@ timeout-minutes: 10
 sandbox:
   agent:
     id: awf
+    runtime: docker-sudo-iptables
 strict: true
 steps:
+  - name: Build local AWF smoke images
+    timeout-minutes: 35
+    run: bash "${RUNNER_TEMP}/awf-smoke/build-smoke-images.sh"
   - name: Pre-install service client tools
     run: |
       sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools postgresql-client
       echo "redis-cli: $(redis-cli --version)"
       echo "psql: $(psql --version)"
+  - name: Require sandbox service connectivity
+    timeout-minutes: 3
+    run: |
+      evidence_file="${SMOKE_SERVICES_EVIDENCE_FILE:-/tmp/gh-aw/smoke-services/connectivity.txt}"
+      mkdir -p "$(dirname "$evidence_file")"
+      rm -f "$evidence_file"
+      probe_output=$(sudo /usr/local/bin/awf \
+        --image-registry awf-smoke --image-tag "${AWF_SMOKE_IMAGE_TAG:?}" --skip-pull \
+        --allow-domains github.com --allow-host-service-ports 5432,6379 \
+        --legacy-security -- /bin/bash -ceu '
+          redis_reply=$(timeout 10 redis-cli -h host.docker.internal -p 6379 PING)
+          test "$redis_reply" = PONG
+          echo "REDIS=$redis_reply"
+          pg_isready -h host.docker.internal -p 5432 -U postgres -t 10
+          echo "PG_READY=accepting connections"
+          pg_reply=$(PGPASSWORD=testpass PGCONNECT_TIMEOUT=10 psql -h host.docker.internal -p 5432 -U postgres -d smoketest -v ON_ERROR_STOP=1 -t -A -c "SELECT 1")
+          test "$pg_reply" = 1
+          echo "PG_QUERY=$pg_reply"
+        ')
+      printf '%s\n' "$probe_output"
+      for line in REDIS=PONG "PG_READY=accepting connections" PG_QUERY=1; do
+        grep -Fxq "$line" <<<"$probe_output"
+      done
+      printf '%s\n' REDIS=PONG "PG_READY=accepting connections" PG_QUERY=1 STATUS=PASS > "$evidence_file"
 post-steps:
   - name: Validate safe outputs were invoked
+    env:
+      OUTPUTS_FILE: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}
     run: |
-      OUTPUTS_FILE="${GH_AW_SAFE_OUTPUTS:-${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl}"
       if [ ! -s "$OUTPUTS_FILE" ]; then
         echo "::error::No safe outputs were invoked. Smoke tests require the agent to call safe output tools."
         exit 1
@@ -95,22 +126,24 @@ post-steps:
 
 ## Test Requirements
 
-Verify that the AWF sandbox can reach GitHub Actions service containers running on the host via `host.docker.internal`. The `redis-cli` and `psql` binaries are already installed — do NOT run `apt-get`.
+Report whether the AWF sandbox reached GitHub Actions service containers running on the host via `host.docker.internal`. A deterministic pre-agent step already ran Redis `PING`, PostgreSQL `pg_isready`, and PostgreSQL `SELECT 1` inside AWF and persisted only non-secret results. Do NOT rerun these checks, connect to any service, or install packages.
 
-Run all connectivity checks in a **single bash command**:
+Read the evidence with one command:
 
 ```bash
-REDIS=$(redis-cli -h host.docker.internal -p 6379 PING 2>&1); \
-PG_READY=$(pg_isready -h host.docker.internal -p 5432 -U postgres 2>&1); \
-PG_QUERY=$(PGPASSWORD=testpass psql -h host.docker.internal -p 5432 -U postgres -d smoketest -c "SELECT 1" -t -A 2>&1); \
-echo "REDIS=$REDIS"; echo "PG_READY=$PG_READY"; echo "PG_QUERY=$PG_QUERY"
+cat /tmp/gh-aw/smoke-services/connectivity.txt
 ```
 
-Interpret results:
-- Redis: ✅ if output contains `PONG`
-- PostgreSQL pg_isready: ✅ if output contains `accepting connections`
-- PostgreSQL SELECT 1: ✅ if output is `1`
+Interpret results (each line must match exactly):
+- Redis: ✅ if the file contains `REDIS=PONG`
+- PostgreSQL pg_isready: ✅ if the file contains `PG_READY=accepting connections`
+- PostgreSQL SELECT 1: ✅ if the file contains `PG_QUERY=1`
+
+Overall PASS only if all three lines and `STATUS=PASS` are present. If the file is missing or unreadable, mark every check ❌; otherwise mark each missing line ❌. Any ❌ means overall FAIL.
 
 ## Output
 
-Post a brief comment (max 5-10 lines) summarizing which checks succeeded (✅) and which failed (❌), plus overall PASS or FAIL. If every check succeeded, also apply the `smoke-services` label.
+Use the `item_number` from the triggering event: `${{ github.event.pull_request.number || inputs.item_number }}` (the PR number or the optional manual dispatch input); never guess a target from schedule or workflow metadata.
+
+- If a target is present, call `add_comment` exactly once with a brief comment (max 5-10 lines) summarizing which checks succeeded (✅) and which failed (❌), plus overall PASS or FAIL. If every check succeeded, call `add_labels` after `add_comment` to apply the `smoke-services` label. Do not call `noop` after these outputs.
+- If no target is present (scheduled runs or manual dispatches without `item_number`), call `noop` exactly once with a brief check summary and overall PASS or FAIL. Do not call `add_comment` or `add_labels`.

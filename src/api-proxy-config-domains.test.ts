@@ -1,8 +1,24 @@
+import * as apiProxyConfigDomains from './api-proxy-config-domains';
 import {
+  extractOtlpEndpointsFromEnv,
   resolveApiTargetsToAllowedDomains,
+  resolveOtlpEndpointEnv,
 } from './api-proxy-config-domains';
 
 describe('resolveApiTargetsToAllowedDomains', () => {
+  it('does not add the OpenAI WIF token exchange host to the agent allowlist', () => {
+    const domains: string[] = ['github.com'];
+
+    resolveApiTargetsToAllowedDomains({}, domains, {
+      AWF_AUTH_TYPE: 'github-oidc',
+      AWF_AUTH_PROVIDER: 'openai',
+      AWF_AUTH_OPENAI_IDENTITY_PROVIDER_ID: 'idp_test',
+      AWF_AUTH_OPENAI_SERVICE_ACCOUNT_ID: 'sa_test',
+    });
+
+    expect(domains).toEqual(['github.com']);
+  });
+
   it('should add copilot-api-target option to allowed domains', () => {
     const domains: string[] = ['github.com'];
     resolveApiTargetsToAllowedDomains({ copilotApiTarget: 'custom.copilot.com' }, domains);
@@ -45,6 +61,75 @@ describe('resolveApiTargetsToAllowedDomains', () => {
     const env = { OPENAI_API_TARGET: 'env.openai.com' };
     resolveApiTargetsToAllowedDomains({}, domains, env);
     expect(domains).toContain('https://env.openai.com');
+  });
+
+  it('should read OPENAI_ENDPOINT_OVERRIDE from env when OPENAI_API_TARGET is not set (backward compat: no sensitiveAllowedDomains)', () => {
+    const domains: string[] = [];
+    const env = { OPENAI_ENDPOINT_OVERRIDE: 'https://secret.openai.internal/path' };
+    resolveApiTargetsToAllowedDomains({}, domains, env);
+    // Backward compat: when sensitiveAllowedDomains is not supplied, falls back to allowedDomains
+    expect(domains).toContain('https://secret.openai.internal');
+  });
+
+  it('should route OPENAI_ENDPOINT_OVERRIDE host to sensitiveAllowedDomains when the array is provided', () => {
+    const domains: string[] = [];
+    const sensitive: string[] = [];
+    const env = { OPENAI_ENDPOINT_OVERRIDE: 'https://secret.openai.internal/path' };
+    resolveApiTargetsToAllowedDomains({}, domains, env, () => {}, sensitive);
+    expect(domains).not.toContain('https://secret.openai.internal');
+    expect(sensitive).toContain('https://secret.openai.internal');
+  });
+
+  it('prefers a secret-backed OpenAI base URL over configured and environment targets', () => {
+    const domains: string[] = [];
+    const sensitive: string[] = [];
+    resolveApiTargetsToAllowedDomains(
+      { openaiBaseUrl: 'https://secret.openai.internal/v1', openaiApiTarget: 'configured.openai.com' },
+      domains,
+      { OPENAI_API_TARGET: 'env.openai.com' },
+      () => {},
+      sensitive,
+    );
+    expect(sensitive).toContain('https://secret.openai.internal');
+    expect(domains).not.toContain('https://configured.openai.com');
+    expect(domains).not.toContain('https://env.openai.com');
+  });
+
+  it('should use pre-resolved openaiEndpointOverride param over env fallback', () => {
+    const domains: string[] = [];
+    const sensitive: string[] = [];
+    const env = { OPENAI_ENDPOINT_OVERRIDE: 'https://env-fallback.openai.internal' };
+    resolveApiTargetsToAllowedDomains({}, domains, env, () => {}, sensitive, 'https://additional-env.openai.internal');
+    expect(sensitive).toContain('https://additional-env.openai.internal');
+    expect(sensitive).not.toContain('https://env-fallback.openai.internal');
+  });
+
+  it('should use openaiEndpointOverride param even when env has no OPENAI_ENDPOINT_OVERRIDE', () => {
+    const domains: string[] = [];
+    const sensitive: string[] = [];
+    resolveApiTargetsToAllowedDomains({}, domains, {}, () => {}, sensitive, 'https://additionalenv-only.openai.internal');
+    expect(sensitive).toContain('https://additionalenv-only.openai.internal');
+    expect(domains).not.toContain('https://additionalenv-only.openai.internal');
+  });
+
+  it('should not include OPENAI_ENDPOINT_OVERRIDE host value in debug logs', () => {
+    const domains: string[] = [];
+    const debugMessages: string[] = [];
+    const env = { OPENAI_ENDPOINT_OVERRIDE: 'https://secret.openai.internal/path' };
+    resolveApiTargetsToAllowedDomains({}, domains, env, (msg) => debugMessages.push(msg));
+    expect(debugMessages.some(msg => msg.includes('secret.openai.internal'))).toBe(false);
+    expect(debugMessages).toContain('Auto-added OpenAI endpoint override host to allowed domains');
+  });
+
+  it('should prefer OPENAI_API_TARGET over OPENAI_ENDPOINT_OVERRIDE', () => {
+    const domains: string[] = [];
+    const env = {
+      OPENAI_API_TARGET: 'env.openai.com',
+      OPENAI_ENDPOINT_OVERRIDE: 'secret.openai.internal',
+    };
+    resolveApiTargetsToAllowedDomains({}, domains, env);
+    expect(domains).toContain('https://env.openai.com');
+    expect(domains).not.toContain('https://secret.openai.internal');
   });
 
   it('should read ANTHROPIC_API_TARGET from env when flag not set', () => {
@@ -399,5 +484,61 @@ describe('resolveApiTargetsToAllowedDomains with GHES', () => {
     expect(domains).toContain('telemetry.enterprise.githubcopilot.com');
     expect(domains).not.toContain('custom.copilot.com');
     expect(domains).toContain('https://custom.copilot.com');
+  });
+});
+
+describe('OTLP endpoint resolution', () => {
+  it('keeps the endpoint environment variable list module-private', () => {
+    expect(apiProxyConfigDomains).not.toHaveProperty('OTLP_ENDPOINT_ENV_VARS');
+  });
+
+  it('resolves env values with additional env, env-file, then host precedence', () => {
+    expect(resolveOtlpEndpointEnv(
+      { OTEL_EXPORTER_OTLP_ENDPOINT: 'https://additional.example.com' },
+      {
+        OTEL_EXPORTER_OTLP_ENDPOINT: 'https://file.example.com',
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'https://file-traces.example.com',
+      },
+      {
+        OTEL_EXPORTER_OTLP_ENDPOINT: 'https://host.example.com',
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'https://host-traces.example.com',
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'https://host-metrics.example.com',
+      }
+    )).toEqual({
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'https://additional.example.com',
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'https://file-traces.example.com',
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'https://host-metrics.example.com',
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: undefined,
+    });
+  });
+
+  it('extracts exact collector hosts, ports, and protocols from global and per-signal endpoints', () => {
+    expect(extractOtlpEndpointsFromEnv({
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'https://otel.example.com:4318',
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'http://traces.otel.example.com',
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://otel.example.com:4318',
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'http://logs.otel.example.com',
+    })).toEqual([
+      { hostname: 'otel.example.com', port: 4318, protocol: 'https' },
+      { hostname: 'traces.otel.example.com', port: 80, protocol: 'http' },
+      { hostname: 'otel.example.com', port: 4318, protocol: 'http' },
+      { hostname: 'logs.otel.example.com', port: 80, protocol: 'http' },
+    ]);
+  });
+
+  it('ignores malformed, non-HTTP(S), and dangerous-port endpoints', () => {
+    expect(extractOtlpEndpointsFromEnv({
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'not-a-valid-url',
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'grpc://otel.example.com:4317',
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'https://otel.example.com:5432',
+    })).toEqual([]);
+  });
+
+  it('does not add OTLP endpoints to the broad domain allowlist', () => {
+    const domains: string[] = [];
+    resolveApiTargetsToAllowedDomains({}, domains, {
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'https://otel.example.com:4318',
+    });
+    expect(domains).toEqual([]);
   });
 });

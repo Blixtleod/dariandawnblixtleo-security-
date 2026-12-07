@@ -1,6 +1,10 @@
 import { buildExclusionSet } from './excluded-vars';
 import { PROXY_ENV_VARS } from '../../upstream-proxy';
 import { WrapperConfig } from '../../types';
+import {
+  ENCLAVE_AGENT_EXECUTOR_DEFAULTS,
+  ENCLAVE_SCRIPT_EXECUTOR_DEFAULTS,
+} from '../../types/enclave-options';
 
 // Minimal WrapperConfig for tests
 function makeConfig(overrides: Partial<WrapperConfig> = {}): WrapperConfig {
@@ -15,6 +19,23 @@ describe('buildExclusionSet', () => {
     it('should always exclude PATH', () => {
       const set = buildExclusionSet(makeConfig());
       expect(set.has('PATH')).toBe(true);
+    });
+
+    it('never passes enclave gateway handoff material to the primary agent', () => {
+      const excluded = buildExclusionSet(makeConfig({ envAll: true }));
+      for (const name of [
+        'AWF_ENCLAVE_MCP_CAPABILITY',
+        'AWF_ENCLAVE_MCP_GATEWAY_IDENTITY',
+        'AWF_ENCLAVE_MCP_GATEWAY_ENDPOINT',
+        'AWF_ENCLAVE_MCP_GATEWAY_CONTAINER',
+        'AWF_ENCLAVE_MCP_READINESS_TIMEOUT_MS',
+        'AWF_ENCLAVE_GITHUB_MCP_AGENT_ID',
+        'AWF_ENCLAVE_GITHUB_EXECUTOR_CAPABILITY',
+        'AWF_ENCLAVE_GITHUB_DELEGATION_CONTROL_CAPABILITY',
+        'AWF_ENCLAVE_GITHUB_DELEGATION_CONTROL_ENDPOINT',
+      ]) {
+        expect(excluded.has(name)).toBe(true);
+      }
     });
 
     it('should always exclude shell state variables', () => {
@@ -44,6 +65,9 @@ describe('buildExclusionSet', () => {
       expect(set.has('AWF_PREFLIGHT_BINARY')).toBe(true);
       expect(set.has('AWF_STAGED_RUNNER_BINARY_NAME')).toBe(true);
       expect(set.has('AWF_GEMINI_ENABLED')).toBe(true);
+      expect(set.has('AWF_AI_CREDITS_HARD_CAP')).toBe(true);
+      expect(set.has('AWF_CONFIG')).toBe(true);
+      expect(set.has('AWF_RESOLVED_CONFIG')).toBe(true);
       expect(set.has('MCP_GATEWAY_HOST_DOMAIN')).toBe(true);
     });
 
@@ -62,6 +86,12 @@ describe('buildExclusionSet', () => {
       expect(buildExclusionSet(config).has('OPENAI_API_KEY')).toBe(true);
     });
 
+    it('should exclude OpenAI WIF configuration', () => {
+      const excluded = buildExclusionSet(config);
+      expect(excluded.has('AWF_AUTH_OPENAI_IDENTITY_PROVIDER_ID')).toBe(true);
+      expect(excluded.has('AWF_AUTH_OPENAI_SERVICE_ACCOUNT_ID')).toBe(true);
+    });
+
     it('should exclude OPENAI_KEY', () => {
       expect(buildExclusionSet(config).has('OPENAI_KEY')).toBe(true);
     });
@@ -72,6 +102,10 @@ describe('buildExclusionSet', () => {
 
     it('should exclude ANTHROPIC_API_KEY', () => {
       expect(buildExclusionSet(config).has('ANTHROPIC_API_KEY')).toBe(true);
+    });
+
+    it('should exclude ANTHROPIC_AUTH_TOKEN', () => {
+      expect(buildExclusionSet(config).has('ANTHROPIC_AUTH_TOKEN')).toBe(true);
     });
 
     it('should exclude CLAUDE_API_KEY', () => {
@@ -117,6 +151,10 @@ describe('buildExclusionSet', () => {
     it('should exclude GITHUB_PERSONAL_ACCESS_TOKEN (credential isolation)', () => {
       expect(buildExclusionSet(config).has('GITHUB_PERSONAL_ACCESS_TOKEN')).toBe(true);
     });
+
+    it('should exclude OPENAI_ENDPOINT_OVERRIDE (sidecar endpoint isolation)', () => {
+      expect(buildExclusionSet(config).has('OPENAI_ENDPOINT_OVERRIDE')).toBe(true);
+    });
   });
 
   describe('when enableApiProxy is false', () => {
@@ -128,6 +166,10 @@ describe('buildExclusionSet', () => {
 
     it('should NOT exclude ANTHROPIC_API_KEY', () => {
       expect(buildExclusionSet(config).has('ANTHROPIC_API_KEY')).toBe(false);
+    });
+
+    it('should NOT exclude ANTHROPIC_AUTH_TOKEN', () => {
+      expect(buildExclusionSet(config).has('ANTHROPIC_AUTH_TOKEN')).toBe(false);
     });
 
     it('should NOT exclude COPILOT_GITHUB_TOKEN', () => {
@@ -148,6 +190,22 @@ describe('buildExclusionSet', () => {
 
     it('should NOT exclude GITHUB_PERSONAL_ACCESS_TOKEN', () => {
       expect(buildExclusionSet(config).has('GITHUB_PERSONAL_ACCESS_TOKEN')).toBe(false);
+    });
+
+    it('should NOT exclude OPENAI_ENDPOINT_OVERRIDE', () => {
+      expect(buildExclusionSet(config).has('OPENAI_ENDPOINT_OVERRIDE')).toBe(false);
+    });
+  });
+
+  describe('when openaiBaseUrlEnv names a secret-backed endpoint', () => {
+    it('excludes the named variable from the agent environment', () => {
+      const config = makeConfig({ enableApiProxy: true, openaiBaseUrlEnv: 'CODEX_LB_BASE_URL' });
+      expect(buildExclusionSet(config).has('CODEX_LB_BASE_URL')).toBe(true);
+    });
+
+    it('excludes the named variable even when the API proxy is disabled', () => {
+      const config = makeConfig({ enableApiProxy: false, openaiBaseUrlEnv: ' CODEX_LB_BASE_URL ' });
+      expect(buildExclusionSet(config).has('CODEX_LB_BASE_URL')).toBe(true);
     });
   });
 
@@ -183,6 +241,53 @@ describe('buildExclusionSet', () => {
     });
   });
 
+  describe('when enclaves are enabled (repository credential isolation)', () => {
+    const enclaves = {
+      enabled: true,
+      privateRepos: [{ repo: 'octo/private', sensitivity: 'internal' as const }],
+      executors: {
+        script: { ...ENCLAVE_SCRIPT_EXECUTOR_DEFAULTS, enabled: true },
+        agent: ENCLAVE_AGENT_EXECUTOR_DEFAULTS,
+      },
+    };
+
+    it.each([
+      'GITHUB_TOKEN',
+      'GH_TOKEN',
+      'GITHUB_PERSONAL_ACCESS_TOKEN',
+      'COPILOT_GITHUB_TOKEN',
+      'GITHUB_API_TOKEN',
+      'GITHUB_PAT',
+      'GH_ACCESS_TOKEN',
+    ])(
+      'should exclude %s even without the API or DIFC proxies',
+      (name) => {
+        const config = makeConfig({ enclaves, enableApiProxy: false, difcProxyHost: undefined });
+        expect(buildExclusionSet(config).has(name)).toBe(true);
+      },
+    );
+
+    it.each([
+      'GITHUB_TOKEN',
+      'GH_TOKEN',
+      'GITHUB_PERSONAL_ACCESS_TOKEN',
+      'COPILOT_GITHUB_TOKEN',
+      'GITHUB_API_TOKEN',
+      'GITHUB_PAT',
+      'GH_ACCESS_TOKEN',
+    ])(
+      'should NOT exclude %s when enclaves are configured but disabled',
+      (name) => {
+        const config = makeConfig({
+          enclaves: { ...enclaves, enabled: false },
+          enableApiProxy: false,
+          difcProxyHost: undefined,
+        });
+        expect(buildExclusionSet(config).has(name)).toBe(false);
+      },
+    );
+  });
+
   describe('when excludeEnv is set', () => {
     it('should exclude all custom env vars', () => {
       const config = makeConfig({ excludeEnv: ['MY_SECRET', 'ANOTHER_VAR'] });
@@ -215,6 +320,7 @@ describe('buildExclusionSet', () => {
       });
       const set = buildExclusionSet(config);
       expect(set.has('ANTHROPIC_API_KEY')).toBe(true);
+      expect(set.has('ANTHROPIC_AUTH_TOKEN')).toBe(true);
       expect(set.has('GITHUB_TOKEN')).toBe(true);
       expect(set.has('CUSTOM_SECRET')).toBe(true);
       expect(set.has('PATH')).toBe(true);

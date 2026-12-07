@@ -17,27 +17,37 @@ permissions:
   contents: read
   security-events: write
 
+env:
+  NPM_CONFIG_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
+
 jobs:
   audit-main:
     name: Audit Main Package
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --no-audit --no-fund
 
       - name: Run npm audit (JSON output for SARIF)
-        run: npm audit --json > npm-audit-main.json || true
+        run: |
+          audit_args=(--package-lock-only --json --fetch-retries=0 --fetch-timeout=30000)
+          npm audit "${audit_args[@]}" > npm-audit-main.json || true
+          if jq -e '.error' npm-audit-main.json >/dev/null; then
+            echo "::warning::Configured npm audit endpoint failed; retrying against registry.npmjs.org"
+            npm audit "${audit_args[@]}" --registry=https://registry.npmjs.org \
+              > npm-audit-main.json || true
+          fi
 
       - name: Convert npm audit to SARIF
         if: always()
@@ -45,36 +55,54 @@ jobs:
 
       - name: Upload npm audit SARIF to GitHub Security tab
         if: always()
-        uses: github/codeql-action/upload-sarif@f68537f3d8a6955880f700730943f8a754454193 # v4
+        uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # v4
         with:
           sarif_file: npm-audit-main.sarif
           category: npm-audit-main
 
-      - name: Run npm audit (fail on high/critical)
-        run: npm audit --audit-level=high
+      - name: Enforce npm audit (fail on high/critical)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          npx --yes tsx@4.23.15 scripts/ci/enforce-npm-audit.ts \
+            --check-allowlist audit-allowlist.json
+          if jq -e '.error' npm-audit-main.json >/dev/null; then
+            echo "::warning::npm audit advisory service unavailable after retries"
+            test "$EVENT_NAME" = "pull_request"
+            exit
+          fi
+          npx --yes tsx@4.23.15 scripts/ci/enforce-npm-audit.ts \
+            npm-audit-main.json audit-allowlist.json
 
   audit-docs:
     name: Audit Docs Site Package
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: docs-site/package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --no-audit --no-fund
         working-directory: docs-site
 
       - name: Run npm audit (JSON output for SARIF)
-        run: npm audit --json > npm-audit-docs.json || true
+        run: |
+          audit_args=(--package-lock-only --json --fetch-retries=0 --fetch-timeout=30000)
+          npm audit "${audit_args[@]}" > npm-audit-docs.json || true
+          if jq -e '.error' npm-audit-docs.json >/dev/null; then
+            echo "::warning::Configured npm audit endpoint failed; retrying against registry.npmjs.org"
+            npm audit "${audit_args[@]}" --registry=https://registry.npmjs.org \
+              > npm-audit-docs.json || true
+          fi
         working-directory: docs-site
 
       - name: Convert npm audit to SARIF
@@ -83,11 +111,22 @@ jobs:
 
       - name: Upload npm audit SARIF to GitHub Security tab
         if: always()
-        uses: github/codeql-action/upload-sarif@f68537f3d8a6955880f700730943f8a754454193 # v4
+        uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # v4
         with:
           sarif_file: npm-audit-docs.sarif
           category: npm-audit-docs
 
-      - name: Run npm audit (fail on high/critical)
-        run: npm audit --audit-level=high
+      - name: Enforce npm audit (fail on high/critical)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          npx --yes tsx@4.23.15 ../scripts/ci/enforce-npm-audit.ts \
+            --check-allowlist audit-allowlist.json
+          if jq -e '.error' npm-audit-docs.json >/dev/null; then
+            echo "::warning::npm audit advisory service unavailable after retries"
+            test "$EVENT_NAME" = "pull_request"
+            exit
+          fi
+          npx --yes tsx@4.23.15 ../scripts/ci/enforce-npm-audit.ts \
+            npm-audit-docs.json audit-allowlist.json
         working-directory: docs-site

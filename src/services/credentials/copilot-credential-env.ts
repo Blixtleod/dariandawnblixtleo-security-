@@ -46,7 +46,7 @@ export function buildCopilotCredentialEnv(params: CopilotCredentialEnvParams): R
   // Reference: https://github.blog/changelog/2026-04-07-copilot-cli-now-supports-byok-and-local-models/
   const hasCopilotProviderApiKey = !!config.copilotProviderApiKey || !!getConfigEnvValue(config, 'COPILOT_PROVIDER_API_KEY');
   const hasCopilotProviderBaseUrl = !!config.copilotProviderBaseUrl || !!getConfigEnvValue(config, 'COPILOT_PROVIDER_BASE_URL');
-  const enabled = !!(config.copilotGithubToken || hasCopilotProviderApiKey || hasCopilotProviderBaseUrl);
+  const enabled = !!(config.copilotTokenBroker || config.copilotGithubToken || hasCopilotProviderApiKey || hasCopilotProviderBaseUrl);
 
   const env = buildProviderCredentialIsolationEnv({
     providerName: 'GitHub Copilot',
@@ -64,11 +64,20 @@ export function buildCopilotCredentialEnv(params: CopilotCredentialEnvParams): R
     // and talks directly to the sidecar without needing GitHub authentication for inference.
     extraEnv: {
       COPILOT_OFFLINE: 'true',
+      COPILOT_PROVIDER_VISION: getConfigEnvValue(config, 'COPILOT_PROVIDER_VISION') ?? 'true',
     },
   });
 
   if (!enabled) {
     return env;
+  }
+
+  if (config.allowedDomains?.length) {
+    logger.warn(
+      'Copilot API proxy mode sets COPILOT_OFFLINE=true: native web_fetch and web_search tools are unavailable, ' +
+      'even for allowlisted domains. Use shell curl with --allow-url <host> (or --allow-all-urls); ' +
+      'AWF still enforces the domain allowlist. See docs/troubleshooting.md#copilot-web-tools-unavailable-in-api-proxy-mode'
+    );
   }
 
   // Credential-isolation placeholders for the BYOK auth variables. These MUST be
@@ -87,16 +96,16 @@ export function buildCopilotCredentialEnv(params: CopilotCredentialEnvParams): R
   // Only mask COPILOT_PROVIDER_API_KEY when the user actually supplied one. If
   // there is nothing to mask, omit it rather than injecting a placeholder that
   // would misleadingly tell Copilot CLI "a key is configured".
-  if (hasCopilotProviderApiKey) {
+  if (hasCopilotProviderApiKey || config.copilotTokenBroker) {
     env.COPILOT_PROVIDER_API_KEY = COPILOT_PLACEHOLDER_TOKEN;
     logger.debug('COPILOT_PROVIDER_API_KEY set to placeholder value for credential isolation');
   }
 
-  // Set the wire API based solely on the model, regardless of which auth path is active.
-  // GPT-5-family models must use the /responses endpoint; setting this here ensures the
-  // Copilot CLI uses the correct endpoint in both BYOK modes.
+  // Preserve an explicitly selected wire API (for example, a routed model selection)
+  // before falling back to the main model's default.
+  const configuredWireApi = getConfigEnvValue(config, 'COPILOT_PROVIDER_WIRE_API');
   const copilotModel = getConfigEnvValue(config, 'COPILOT_MODEL');
-  if (copilotModel && requiresResponsesWireApi(copilotModel)) {
+  if (!configuredWireApi && copilotModel && requiresResponsesWireApi(copilotModel)) {
     env.COPILOT_PROVIDER_WIRE_API = 'responses';
     logger.debug(`COPILOT_PROVIDER_WIRE_API set to responses for model: ${copilotModel}`);
   }

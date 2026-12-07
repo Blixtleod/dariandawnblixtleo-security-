@@ -6,9 +6,24 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "enclaveDebugPublic": {
+      "type": "boolean",
+      "description": "Retain bounded redacted host-only diagnostics for verified static public-only Docker or Cloud Hypervisor enclaves. False disables automatic capture."
+    },
     "$schema": {
       "type": "string",
       "description": "JSON Schema URL for IDE validation and autocomplete."
+    },
+    "experimental": {
+      "type": "object",
+      "description": "Explicit opt-ins for experimental AWF features.",
+      "additionalProperties": false,
+      "properties": {
+        "modelRouting": {
+          "type": "boolean",
+          "description": "Experimental opt-in for task-level model routing. Must be true when apiProxy.routing is configured; without apiProxy.routing, routing remains inactive."
+        }
+      }
     },
     "network": {
       "type": "object",
@@ -36,6 +51,11 @@
           },
           "description": "DNS servers to use inside the container. Defaults to Google DNS (8.8.8.8, 8.8.4.4). Accepts IPv4 and IPv6 addresses."
         },
+        "subnet": {
+          "type": "string",
+          "description": "IPv4 CIDR for the awf-net Docker network (default 172.30.0.0/24). Use this when the default collides with the host or cluster network, e.g. the OpenShift service CIDR 172.30.0.0/16 whose CoreDNS ClusterIP 172.30.0.10 is the address AWF assigns to Squid. Accepted prefix lengths are /16 to /26. Maps to --network-subnet.",
+          "pattern": "^(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(\\.(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}/(1[6-9]|2[0-6])$"
+        },
         "upstreamProxy": {
           "type": "string",
           "description": "Upstream HTTP proxy URL (e.g. \"http://proxy.corp.example.com:8080\"). When set, the AWF Squid proxy forwards traffic through this proxy."
@@ -43,6 +63,10 @@
         "isolation": {
           "type": "boolean",
           "description": "Experimental: enforce egress via Docker network topology (an internal network with no internet route plus a dual-homed Squid proxy) instead of host iptables. Requires no sudo/NET_ADMIN, so it works inside ARC/Kubernetes DinD runners. Not yet supported together with dnsOverHttps or enableHostAccess. Maps to the --network-isolation CLI flag."
+        },
+        "verifySbxEgress": {
+          "type": "boolean",
+          "description": "Fail before agent startup unless Docker sbx blocks a direct request made with all proxy environment variables removed. Intended for orchestrators that start the sbx daemon with DOCKER_SANDBOXES_PROXY chained to AWF Squid. Maps to --verify-sbx-egress."
         },
         "topologyAttach": {
           "type": "array",
@@ -72,19 +96,69 @@
         }
       ]
     },
+    "filesystem": {
+      "type": "object",
+      "description": "Host filesystem write-boundary configuration for the agent sandbox.",
+      "additionalProperties": false,
+      "properties": {
+        "privateHostSocketDirs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^/"
+          },
+          "description": "Existing trusted host socket directories that must not overlap any final agent mount, including read-only binds and aliases. Maps to repeated --private-host-socket-dir. Supported only by local Linux Docker/runc without Docker-in-Docker or host-path translation; other topologies fail closed. Protects the AWF agent boundary, not other same-UID host processes."
+        },
+        "allowWrite": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^/(?!\\.\\.(?:/|$))(?!.*(?:/)\\.\\.(?:/|$))[^*?\\[\\]{}]*$"
+          },
+          "description": "Guest-visible absolute paths that may be writable. When present, existing writable host bind mounts are made read-only outside these paths. An empty array makes all non-internal host bind mounts read-only. Paths must exist and cannot use glob patterns. This option is supported by the Docker and gVisor compose runtimes and by the Cloud Hypervisor microVM runtime; it is rejected with the sbx runtime and with Docker-in-Docker agent execution."
+        }
+      }
+    },
     "apiProxy": {
       "type": "object",
       "description": "API proxy sidecar configuration. The sidecar injects real API credentials so the agent never has direct access to them.",
       "additionalProperties": false,
       "properties": {
+        "copilotTokenBroker": {
+          "type": "boolean",
+          "description": "Explicitly use host GitHub Actions OIDC and the runtime token broker for Copilot credentials."
+        },
         "enabled": {
           "type": "boolean",
           "deprecated": true,
           "description": "[DEPRECATED] The API proxy sidecar is always enabled; this field is ignored. Source credentials (OPENAI_API_KEY, ANTHROPIC_API_KEY, COPILOT_GITHUB_TOKEN, COPILOT_PROVIDER_API_KEY, GEMINI_API_KEY) are always held exclusively in the sidecar and excluded from the agent environment. The negated CLI form --no-enable-api-proxy is rejected at runtime. See docs/awf-config-spec.md §9.3 for details."
         },
+        "caCert": {
+          "type": "string",
+          "description": "Host path to an additional CA certificate for api-proxy upstream TLS verification. The file is bind-mounted read-only into the sidecar and exposed via NODE_EXTRA_CA_CERTS."
+        },
         "enableTokenSteering": {
           "type": "boolean",
-          "description": "Enable effective token budget steering. When true, the proxy injects budget-warning system messages at 80%, 90%, 95%, and 99% usage to nudge the agent to wrap up. Requires maxEffectiveTokens. Default: false."
+          "description": "Alias for apiProxy.steering.budget. Enables advisory AI-credit and time budget notices. Setting both fields to different values is a configuration error. Default: true; set to false to turn budget notices off."
+        },
+        "steering": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Steering notices the API proxy injects into agent requests. Each kind of steering has its own key.",
+          "properties": {
+            "budget": {
+              "type": "boolean",
+              "description": "Enable advisory AI-credit and time budget notices. Credit notices use apiProxy.maxAiCredits (or the AI-credit hard cap when unset); time notices use container.agentTimeout. Notices are queued at 80%, 90%, 95%, and 99% of the limit and injected into the next eligible agent request; they do not interrupt running work or guarantee completion. Thresholds, triggers, wording, and placement are fixed. Alias: apiProxy.enableTokenSteering (CLI: --steering-budget / --no-steering-budget, alias --enable-token-steering). Default: true; set to false (CLI: --no-steering-budget) to turn budget notices off."
+            },
+            "deadlineMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991,
+              "description": "Optional absolute Unix timestamp in milliseconds for advisory time notices, for example an earlier GitHub Actions step deadline. Uses the earlier of this deadline and container.agentTimeout's host deadline. Works without agentTimeout and never changes AWF's hard-stop duration. Config-only."
+            }
+          }
         },
         "anthropicAutoCache": {
           "type": "boolean",
@@ -98,19 +172,142 @@
           ],
           "description": "TTL for Anthropic cache tail optimization. Only applies when anthropicAutoCache is enabled. Allowed values: \"5m\" or \"1h\"."
         },
-        "maxEffectiveTokens": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "Maximum cumulative effective tokens allowed for a run. When reached, the API proxy rejects subsequent requests with HTTP 403 and error type 'effective_tokens_limit_exceeded'. Tokens are weighted: input ×1, cache-read ×0.1, output ×4, reasoning ×4. See spec §10."
+        "hostedWeb": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Policy for provider-hosted web tools that execute outside the AWF network boundary. Squid cannot observe these destinations, so the trusted api-proxy sidecar enforces policy before upstream dispatch. Config-only (no CLI flag or environment alias). An omitted provider policy disables hosted retrieval on that provider route, regardless of agent engine or BYOK credentials. Hosted-web domains must be explicit and are never copied from network.allowDomains or network.sensitiveAllowDomains.",
+          "properties": {
+            "claude": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "enabled"
+              ],
+              "description": "Claude (Anthropic Messages API) hosted web search/fetch policy. Applies to every versioned web_search_YYYYMMDD and web_fetch_YYYYMMDD server tool in a request. The configured policy is an immutable upper bound: request-provided tool filters may narrow it but can never broaden, replace, or remove it. Precedence: (1) enabled:false rejects any matching tool; (2) allowlist mode injects allowedDomains when the request omits them, otherwise intersects, rejecting an empty intersection, and rejects a request that carries blocked_domains; (3) blocklist mode injects blockedDomains when the request omits them, otherwise unions, and rejects a request that carries allowed_domains; (4) a request carrying both allowed_domains and blocked_domains is rejected; (5) maxUses is an upper bound and the effective value is min(configured, requested). Conflicts fail closed with an api-proxy error rather than silently dropping either restriction. Requests without a matching hosted tool are forwarded unchanged. Identical behaviour for JSON/YAML config files and JSON/YAML supplied via `--config -` (stdin); validation errors are reported against the stdin source before any container starts. Sensitive, secret-derived allowlist entries (e.g. the host derived from apiProxy.targets.openai.baseUrlEnv, see §9.7) are never disclosed to or authorized for provider-hosted retrieval; the hosted-web list must be stated explicitly and is never copied from network.allowDomains.",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Required when the policy object is present. When false, every matching hosted retrieval tool causes the request to be rejected before upstream dispatch. Omitting the provider policy has the same disabled behavior. When true, exactly one of allowedDomains or blockedDomains must be present and non-empty; there is no unrestricted mode. Provider surfaces that cannot enforce the configured bound are rejected."
+                },
+                "allowedDomains": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "description": "Provider allowlist upper bound sent to Anthropic as allowed_domains. Mutually exclusive with blockedDomains (Anthropic rejects both on one tool definition). Values are lowercase DNS hostnames with at least two labels: no scheme, path, query, fragment, credentials, port, wildcard, CIDR, raw IP address, or localhost/Docker service alias. Duplicates are removed after normalization. A parent domain also covers its subdomains, matching Anthropic's semantics.",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 253,
+                    "pattern": "^(?![0-9.]+$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+                  }
+                },
+                "blockedDomains": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "description": "Provider blocklist lower bound sent to Anthropic as blocked_domains. Mutually exclusive with allowedDomains (Anthropic rejects both on one tool definition). Same domain syntax as allowedDomains. A request may add further blocked domains (union) but can never remove a configured one.",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 253,
+                    "pattern": "^(?![0-9.]+$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+                  }
+                },
+                "maxUses": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Maximum uses AWF permits per matching hosted tool (sent as max_uses). Injected when the request omits max_uses; otherwise the effective value is min(configured, requested), so a request can only reduce the limit. Malformed, zero, negative, or non-integer request values are rejected."
+                }
+              },
+              "not": {
+                "required": [
+                  "allowedDomains",
+                  "blockedDomains"
+                ]
+              },
+              "anyOf": [
+                {
+                  "properties": {
+                    "enabled": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "enabled"
+                  ],
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "allowedDomains"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "blockedDomains"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "properties": {
+                    "enabled": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "enabled",
+                    "allowedDomains"
+                  ]
+                },
+                {
+                  "properties": {
+                    "enabled": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "enabled",
+                    "blockedDomains"
+                  ]
+                }
+              ]
+            },
+            "codex": {
+              "$ref": "#/properties/apiProxy/properties/hostedWeb/properties/claude",
+              "description": "Codex/OpenAI hosted web policy. Uses the same closed config contract, normalization, source precedence, and immutable-upper-bound rule as claude. Applies to Responses API hosted web-search tools and the standalone /v1/alpha/search route, including request filters, every per-query domains scope, and literal URL operations. enabled:false or omission rejects hosted-search intent. Request filters may only narrow policy: same-mode allowlists intersect and blocklists union; cross-mode filters are combined because OpenAI can represent both simultaneously. maxUses is enforced as max_uses on Responses tools; standalone search rejects a configured maxUses because it cannot enforce the cap. Chat hosted search, opaque file-backed batches, and unknown hosted-search shapes fail closed. Requests without a hosted-web surface are unchanged. JSON/YAML files and JSON/YAML via --config - behave identically; stdin errors identify stdin before containers start. Hosted-web domains are explicit and are never copied from network.allowDomains or network.sensitiveAllowDomains."
+            },
+            "gemini": {
+              "$ref": "#/properties/apiProxy/properties/hostedWeb/properties/claude",
+              "description": "Gemini and Vertex AI hosted retrieval policy. Uses the same closed config shape as claude. Omission or enabled:false disables recognized and candidate hosted retrieval tools, including url_context, google_search, google_search_retrieval and their camelCase aliases. These tools currently have no supported provider-enforced domain bound in AWF, so enabled allow/block policies also reject retrieval rather than ignoring their restrictions or maxUses. In particular, Gemini Developer API Google Search does not support excludeDomains. Interactions retrieval, opaque cached-content references and batch submissions, and unknown tool shapes fail closed. Function declarations and ordinary requests without hosted retrieval remain unchanged. No network allowlist fallback or unrestricted mode."
+            }
+          }
         },
         "maxAiCredits": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "description": "Maximum cumulative AI credits allowed for a run. When reached, the API proxy rejects subsequent requests with HTTP 403 and error type 'ai_credits_limit_exceeded'. AWF also enforces a non-overridable hard cap of 10,000 AI credits; values above 10,000 are effectively clamped."
+          "anyOf": [
+            {
+              "type": "number",
+              "anyOf": [
+                {
+                  "enum": [
+                    -1,
+                    0
+                  ]
+                },
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*(?=[0-9]*[1-9])[0-9]+[kKmM]\\s*$"
+            }
+          ],
+          "description": "Maximum cumulative accounted AI credits allowed for a run. Positive whole-number strings may use a case-insensitive K (×1,000) or M (×1,000,000) suffix and are normalized to numbers. Set to -1 or 0 to disable the configured budget (the hard cap still applies). When reached, the API proxy rejects subsequent requests with HTTP 403 and error type 'ai_credits_limit_exceeded'. With apiProxy.steering.budget, advisory notices are queued at 80%, 90%, 95%, and 99% of the effective limit. AWF always enforces an operator-controlled hard cap, defaulting to 10,000 accounted AI credits. Set AWF_AI_CREDITS_HARD_CAP in the host environment or api-proxy container to a positive finite number to lower or raise it; unset, empty, invalid, nonpositive, or non-finite values retain the default. Values above the hard cap are effectively clamped, and the agent cannot raise or disable it. Models without resolvable pricing are allowed with a warning and unpriced usage is excluded from totals, so actual spending may exceed these limits."
         },
         "defaultAiCreditsPricing": {
           "type": "object",
-          "description": "Fallback per-token pricing ($/1M tokens) for models not in the built-in pricing table. When maxAiCredits is active and a model is unrecognized, this rate is used. If not set, unrecognized models are rejected with HTTP 400 (type: unknown_model_ai_credits).",
+          "description": "Fallback per-token pricing ($/1M tokens) for models without resolvable catalog pricing. If not set, unpriced models are allowed with a warning and their unpriced usage is excluded from AI-credit totals, so budget enforcement may undercount spending.",
           "required": [
             "input",
             "output"
@@ -138,13 +335,202 @@
               ],
               "minimum": 0,
               "description": "Cache write token price per 1M tokens. Null means cache writes are free."
+            },
+            "reasoning": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Reasoning token price per 1M tokens. Defaults to output when omitted."
             }
           },
           "additionalProperties": false
         },
+        "modelCatalogue": {
+          "type": "object",
+          "description": "Deterministic reviewed runtime catalogue. Does not authorize network egress or model availability.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": true
+            },
+            "offline": {
+              "type": "boolean",
+              "default": false
+            },
+            "source": {
+              "type": "string",
+              "pattern": "^(github|https://[^\\s]+)$",
+              "default": "github"
+            },
+            "trustSource": {
+              "type": "boolean",
+              "default": false
+            },
+            "localSnapshot": {
+              "type": "object"
+            },
+            "maxAgeSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 31536000,
+              "default": 2592000
+            },
+            "refreshSeconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 86400,
+              "default": 3600
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 30000,
+              "default": 5000
+            },
+            "cacheDirectory": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "modelPricingCatalog": {
+          "type": "object",
+          "description": "Versioned, provider-scoped model prices supplied by a compiler or other authoritative catalog. Rates are USD per million tokens and are used offline; the catalog version is recorded with AI-credit usage.",
+          "required": [
+            "schemaVersion",
+            "unit",
+            "catalogId",
+            "version",
+            "providers"
+          ],
+          "properties": {
+            "schemaVersion": {
+              "type": "integer",
+              "const": 1
+            },
+            "unit": {
+              "type": "string",
+              "const": "USD_PER_1M_TOKENS"
+            },
+            "catalogId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "providers": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "models"
+                ],
+                "properties": {
+                  "models": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": {
+                      "type": "object",
+                      "required": [
+                        "input",
+                        "output",
+                        "cachedInput",
+                        "cacheWrite",
+                        "reasoning"
+                      ],
+                      "properties": {
+                        "input": {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        "output": {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        "cachedInput": {
+                          "type": "number",
+                          "minimum": 0,
+                          "description": "Cached input token price per 1M tokens."
+                        },
+                        "cacheWrite": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "description": "Cache write token price per 1M tokens. Null means no separate cache-write charge."
+                        },
+                        "reasoning": {
+                          "type": "number",
+                          "minimum": 0,
+                          "description": "Reasoning token price per 1M tokens; set to output when no distinct reasoning rate applies."
+                        },
+                        "longContext": {
+                          "type": "object",
+                          "required": [
+                            "threshold",
+                            "input",
+                            "output",
+                            "cachedInput",
+                            "cacheWrite",
+                            "reasoning"
+                          ],
+                          "properties": {
+                            "threshold": {
+                              "type": "number",
+                              "exclusiveMinimum": 0,
+                              "description": "Prompt-token threshold above which this tier applies."
+                            },
+                            "input": {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            "output": {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            "cachedInput": {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            "cacheWrite": {
+                              "type": [
+                                "number",
+                                "null"
+                              ],
+                              "minimum": 0
+                            },
+                            "reasoning": {
+                              "type": "number",
+                              "minimum": 0
+                            }
+                          },
+                          "additionalProperties": false
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "providers": {
+          "type": "object",
+          "description": "Explicit per-provider model pricing overrides. These take precedence over modelPricingCatalog and all runtime or bundled pricing.",
+          "additionalProperties": true
+        },
         "modelMultipliers": {
           "type": "object",
-          "description": "Per-model multipliers for effective token accounting. Each model's weighted tokens are multiplied by this value before accumulation. Unlisted models use defaultModelMultiplier when set, otherwise the highest configured multiplier. See spec §10.2.",
+          "description": "Per-model multipliers used by maxModelMultiplierCap. Model multipliers are resolved by exact match, then longest hyphen-suffix prefix match; unlisted models use defaultModelMultiplier when set, otherwise 1.",
           "additionalProperties": {
             "type": "number",
             "exclusiveMinimum": 0
@@ -153,7 +539,7 @@
         "defaultModelMultiplier": {
           "type": "number",
           "exclusiveMinimum": 0,
-          "description": "Default multiplier applied when a model is not present in modelMultipliers. When omitted, AWF uses the highest configured model multiplier as a conservative fallback."
+          "description": "Default multiplier applied when a model is not present in modelMultipliers. When omitted, the model multiplier cap guard uses 1."
         },
         "maxModelMultiplierCap": {
           "type": "number",
@@ -186,28 +572,38 @@
         },
         "modelFallback": {
           "type": "object",
-          "description": "Model fallback policy for unresolved model selections. Enabled by default as a safety net.",
+          "description": "Automatic same-provider coding-tier runtime recovery policy when no explicit fallbackModels chain is configured. Enabled by default.",
           "additionalProperties": false,
           "properties": {
             "enabled": {
               "type": "boolean",
-              "description": "Enable or disable middle-power fallback when model resolution fails."
+              "description": "Enable or disable automatic same-provider coding-tier runtime recovery when a requested model is retired or unavailable."
             },
             "strategy": {
               "type": "string",
               "enum": [
                 "middle_power"
               ],
-              "description": "Fallback selection strategy. Currently only 'middle_power' is supported."
+              "deprecated": true,
+              "description": "Deprecated no-op accepted for backward compatibility with existing compiled lockfiles. Legacy middle_power fallback has been removed; automatic runtime recovery always uses coding-tier ordering."
             },
             "excludeEngines": {
               "type": "array",
               "items": {
                 "type": "string"
               },
-              "description": "List of engine/provider names for which middle-power fallback is suppressed. Use this to let specific providers handle model-unavailable errors natively instead of rewriting to a fallback model."
+              "description": "List of engine/provider names for which automatic runtime recovery is suppressed. Excluded providers fail closed on unavailable models instead of recovering automatically."
             }
           }
+        },
+        "fallbackModels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Ordered list of concrete model IDs to retry with when the requested model fails with a model-specific error: upstream 5xx, a connection error/timeout before any response, or a 400/404 reporting the model as unsupported, not found, or not accessible. 401, 403, and 429 responses never trigger a fallback. The API proxy rewrites the request's model (body 'model' field, or the Gemini '/models/<model>:' path segment), and records the model that actually served the request in token-usage logs ('model' plus a 'model_fallback' object). A redundant '<provider>/' prefix is stripped. An entry qualified with another configured provider ('openai/<model>', 'anthropic/<model>', 'copilot/<model>') switches the upstream provider as well, using that provider's endpoint and credentials and translating the request/response protocol (including streaming and tool calls) so the agent's live session is preserved; the proxy refuses to start when such a provider has no credentials. Each fallback model must pass the same model-policy and budget guards as the requested model, evaluated for its target provider."
         },
         "modelRouter": {
           "type": "object",
@@ -224,17 +620,134 @@
             }
           }
         },
+        "routing": {
+          "type": "object",
+          "description": "Task-level model routing request prepared by a trusted workflow compiler. Requires experimental.modelRouting: true.",
+          "additionalProperties": false,
+          "required": [
+            "objective",
+            "task"
+          ],
+          "properties": {
+            "provider": {
+              "type": "string",
+              "enum": [
+                "copilot",
+                "openai",
+                "anthropic"
+              ],
+              "default": "copilot",
+              "description": "Provider slot whose native model catalogue is routed. Defaults to Copilot."
+            },
+            "candidateModels": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Optional model-pattern allowlist for router/classifier candidates. Candidates are still intersected with apiProxy.allowedModels and apiProxy.disallowedModels for policy enforcement. When omitted, apiProxy.allowedModels continues to supply the routing candidates."
+            },
+            "endpoints": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "/responses",
+                  "/chat/completions",
+                  "/v1/messages"
+                ]
+              },
+              "description": "Optional unordered list of inference endpoints the workflow's engine speaks. When set, AWF keeps only choices served on one of these endpoints in the candidate pool and chooses each candidate's protocol from this list. Omit to keep the default provider protocol behavior."
+            },
+            "supportedEfforts": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "minimal",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              },
+              "description": "Optional unordered list of reasoning effort values the workflow's engine driver supports. When set, AWF keeps only reasoning choices whose effort is in this list while still permitting naturally effort-free models unless allowNoEffort is false. Omit to keep all provider-supported efforts."
+            },
+            "allowNoEffort": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether naturally effort-free models remain eligible in the routing candidate pool. Defaults to true; set to false when the engine driver cannot omit reasoning effort."
+            },
+            "topK": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32,
+              "description": "Request up to this many distinct eligible primary models in the private options summary. Omit to keep the ordinary selection format."
+            },
+            "adaptiveSummaryFile": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Host path to gh-aw's evidence summary for adaptive selection, read once before the agent starts. It must not be in an agent-visible path. Omit to route ordinarily without a selection receipt."
+            },
+            "objective": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "goal",
+                "mode"
+              ],
+              "properties": {
+                "goal": {
+                  "type": "string",
+                  "enum": [
+                    "cost"
+                  ]
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "economy",
+                    "balanced",
+                    "robust",
+                    "auto"
+                  ]
+                }
+              }
+            },
+            "task": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "conversationFile"
+              ],
+              "properties": {
+                "conversationFile": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        },
         "targets": {
           "type": "object",
           "description": "Override upstream API endpoints for each provider.",
           "additionalProperties": false,
           "properties": {
             "openai": {
-              "$ref": "#/$defs/providerTarget",
+              "$ref": "#/$defs/openaiTarget",
               "description": "OpenAI API target override."
             },
             "anthropic": {
-              "$ref": "#/$defs/providerTarget",
+              "$ref": "#/$defs/anthropicTarget",
               "description": "Anthropic API target override."
             },
             "copilot": {
@@ -297,7 +810,8 @@
                 "azure",
                 "aws",
                 "gcp",
-                "anthropic"
+                "anthropic",
+                "databricks"
               ],
               "description": "Cloud provider for OIDC token exchange. Determines which token exchange protocol is used. Maps to AWF_AUTH_PROVIDER.",
               "default": "azure"
@@ -354,6 +868,15 @@
               "type": "string",
               "description": "OAuth2 scope for GCP token. Maps to AWF_AUTH_GCP_SCOPE.",
               "default": "https://www.googleapis.com/auth/cloud-platform"
+            },
+            "databricksHost": {
+              "type": "string",
+              "pattern": "^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::(?!0{1,5}(?:/|(?![\\s\\S])))(?:[0-5]?[0-9]{1,4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?/?(?![\\s\\S])",
+              "description": "HTTPS Databricks workspace origin without credentials, path, query or fragment. Required for Databricks OIDC. Maps to AWF_AUTH_DATABRICKS_HOST."
+            },
+            "databricksClientId": {
+              "type": "string",
+              "description": "Optional Databricks service principal client ID. Maps to AWF_AUTH_DATABRICKS_CLIENT_ID."
             },
             "anthropicFederationRuleId": {
               "type": "string",
@@ -431,10 +954,34 @@
                 ]
               },
               "else": {
-                "required": [
-                  "azureTenantId",
-                  "azureClientId"
-                ]
+                "if": {
+                  "properties": {
+                    "provider": {
+                      "const": "databricks"
+                    }
+                  },
+                  "required": [
+                    "provider"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "databricksHost",
+                    "oidcAudience"
+                  ],
+                  "properties": {
+                    "oidcAudience": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  }
+                },
+                "else": {
+                  "required": [
+                    "azureTenantId",
+                    "azureClientId"
+                  ]
+                }
               }
             }
           }
@@ -573,10 +1120,16 @@
           "type": "string",
           "description": "Docker memory limit for the agent container (e.g. \"4g\", \"512m\"). Uses Docker memory limit syntax."
         },
+        "pidsLimit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Process/thread ceiling (Docker pids_limit) for the agent container. Increase for JVM-heavy builds that spawn many threads. Defaults to 1000."
+        },
         "agentTimeout": {
           "type": "integer",
           "minimum": 1,
-          "description": "Maximum time (in minutes) the agent command is allowed to run."
+          "description": "Maximum time (in minutes) the agent command is allowed to run. With apiProxy.steering.budget, advisory notices are queued at 80%, 90%, 95%, and 99% of the runtime deadline."
         },
         "enableDind": {
           "type": "boolean",
@@ -589,6 +1142,46 @@
         "containerWorkDir": {
           "type": "string",
           "description": "Working directory inside the agent container."
+        },
+        "images": {
+          "type": "object",
+          "description": "Closed manifest of complete digest-pinned infrastructure image references. This compiler-authorized form cannot be combined with imageRegistry, imageTag, agentImage, sysrootImage, security.sslBump, per-enclave image overrides, dind.stagingImage, or buildLocal.",
+          "additionalProperties": false,
+          "properties": {
+            "squid": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "agent": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "apiProxy": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "router": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "cliProxy": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "buildTools": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "dohProxy": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "enclaveScript": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "enclaveAgent": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "enclaveMcpServer": {
+              "$ref": "#/$defs/digestPinnedImage"
+            },
+            "dindStaging": {
+              "$ref": "#/$defs/digestPinnedImage"
+            }
+          }
         },
         "imageRegistry": {
           "type": "string",
@@ -638,9 +1231,223 @@
           "type": "string",
           "enum": [
             "gvisor",
-            "sbx"
+            "sbx",
+            "cloud-hypervisor",
+            "nvx"
           ],
-          "description": "Container runtime for the agent container. \"gvisor\" runs the agent under gVisor's runsc runtime (OCI runtime, compose-based). \"sbx\" runs the agent inside a Docker sbx microVM with hypervisor isolation; infrastructure containers (squid-proxy, api-proxy) stay in Docker Compose on the host and the sbx proxy chains upstream through AWF's Squid for domain filtering. Only the agent uses the custom runtime; infrastructure containers always use the default runc runtime."
+          "description": "Runtime for the primary agent. \"gvisor\" uses runsc in Docker Compose. \"sbx\" uses a Docker sbx microVM. \"cloud-hypervisor\" selects the explicit Linux/KVM Cloud Hypervisor v53.0 workload preview (GitHub-hosted Ubuntu x86_64 KVM runners only). \"nvx\" selects the explicit Linux x86_64 KVM NVX one-shot microVM preview. Infrastructure containers always use the default runc runtime."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "images"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "imageRegistry"
+                  ]
+                },
+                {
+                  "required": [
+                    "imageTag"
+                  ]
+                },
+                {
+                  "required": [
+                    "agentImage"
+                  ]
+                },
+                {
+                  "required": [
+                    "buildLocal"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "cloudHypervisor": {
+      "type": "object",
+      "description": "Cloud Hypervisor v53.0 microVM preview configuration. Requires either container.containerRuntime: \"cloud-hypervisor\" or enclaves[].runtime: \"cloud-hypervisor\", plus previewEnabled, to execute workloads; supported only on GitHub-hosted Ubuntu x86_64 KVM runners.",
+      "additionalProperties": false,
+      "properties": {
+        "previewEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the Cloud Hypervisor v53.0 workload-execution preview. Requires either container.containerRuntime: \"cloud-hypervisor\" or enclaves[].runtime: \"cloud-hypervisor\", plus a GitHub-hosted Ubuntu x86_64 KVM runner."
+        },
+        "mountPolicy": {
+          "type": "string",
+          "enum": [
+            "workspace-only",
+            "workspace-and-tool-cache"
+          ],
+          "default": "workspace-only",
+          "description": "Host directory exposure policy. \"workspace-only\" is the secure default and exports the workspace plus only narrow gh-aw runtime directories when present. \"workspace-and-tool-cache\" additionally requires and mounts RUNNER_TOOL_CACHE or AGENT_TOOLSDIRECTORY read-only with host-enforced staging."
+        },
+        "cloudHypervisorBinary": {
+          "type": "string",
+          "description": "Absolute path to the Cloud Hypervisor v53.0 binary. Defaults to /usr/local/bin/cloud-hypervisor."
+        },
+        "kernelPath": {
+          "type": "string",
+          "description": "Absolute path to the trusted PCI-capable guest Linux kernel image."
+        },
+        "rootfsPath": {
+          "type": "string",
+          "description": "Absolute path to the trusted guest root filesystem image."
+        },
+        "supervisorPath": {
+          "type": "string",
+          "description": "Absolute path to the built AWF guest supervisor."
+        },
+        "artifactManifestPath": {
+          "type": "string",
+          "description": "Absolute path to the release-pinned Cloud Hypervisor artifact manifest."
+        },
+        "artifactManifestBundlePath": {
+          "type": "string",
+          "description": "Absolute path to the manifest GitHub artifact-attestation Sigstore bundle used for offline verification."
+        },
+        "artifactReleaseTag": {
+          "type": "string",
+          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$",
+          "description": "Expected AWF release tag recorded in the attested artifact manifest."
+        },
+        "developmentAllowUnattestedArtifacts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Development-only legacy bypass. Also requires AWF_CLOUD_HYPERVISOR_DEVELOPMENT_ALLOW_UNATTESTED_ARTIFACTS=1 and complete sha256 pins."
+        },
+        "vcpuCount": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 2,
+          "description": "Number of guest virtual CPUs."
+        },
+        "memoryMib": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 512,
+          "description": "Guest memory in MiB."
+        },
+        "enclaveDebugPublic": {
+          "type": "boolean",
+          "description": "Retain bounded enclave logs in protected host-only artifacts. Defaults on for attested, static public-only Cloud Hypervisor enclaves after unauthenticated GitHub visibility verification. Set false to opt out. Explicit true rejects dynamic/private scopes and unattested artifacts."
+        },
+        "scratchMib": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Optional primary guest /tmp tmpfs capacity in MiB; omitted preserves rootfs storage. Enclave scratch limits remain fixed."
+        },
+        "apiTimeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5000,
+          "description": "Bounded timeout in milliseconds for Cloud Hypervisor API socket readiness and requests."
+        },
+        "sha256": {
+          "type": "object",
+          "description": "Development-only legacy SHA-256 pins. Release use derives all hashes from the verified artifact manifest.",
+          "additionalProperties": false,
+          "properties": {
+            "cloudHypervisor": {
+              "$ref": "#/$defs/sha256Digest"
+            },
+            "virtiofsd": {
+              "$ref": "#/$defs/sha256Digest"
+            },
+            "kernel": {
+              "$ref": "#/$defs/sha256Digest"
+            },
+            "rootfs": {
+              "$ref": "#/$defs/sha256Digest"
+            },
+            "supervisor": {
+              "$ref": "#/$defs/sha256Digest"
+            }
+          }
+        }
+      }
+    },
+    "nvx": {
+      "type": "object",
+      "description": "NVX preview one-shot microVM configuration. Requires container.containerRuntime: \"nvx\" plus previewEnabled to execute workloads; supported only on Linux x86_64 KVM hosts.",
+      "additionalProperties": false,
+      "properties": {
+        "previewEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the NVX workload-execution preview. Requires container.containerRuntime: \"nvx\" plus a Linux x86_64 KVM host."
+        },
+        "mountPolicy": {
+          "type": "string",
+          "enum": [
+            "workspace-only",
+            "workspace-and-tool-cache"
+          ],
+          "default": "workspace-only",
+          "description": "Host directory exposure policy for the live guest workspace export. \"workspace-only\" is the secure default and exports only the workspace read-write. \"workspace-and-tool-cache\" additionally requires and exports RUNNER_TOOL_CACHE or AGENT_TOOLSDIRECTORY read-only."
+        },
+        "layerPath": {
+          "type": "string",
+          "description": "Absolute path to the prebuilt guest distro layer directory used as the NVX filesystem base layer."
+        },
+        "artifactManifestPath": {
+          "type": "string",
+          "description": "Absolute path to the release-pinned NVX artifact manifest."
+        },
+        "artifactManifestBundlePath": {
+          "type": "string",
+          "description": "Absolute path to the manifest GitHub artifact-attestation Sigstore bundle used for offline verification."
+        },
+        "signerWorkflow": {
+          "type": "string",
+          "description": "Expected GitHub Actions workflow identity that signed the artifact manifest. Defaults to the AWF release workflow."
+        },
+        "openvmmPath": {
+          "type": "string",
+          "description": "Absolute path to the trusted, attested OpenVMM binary."
+        },
+        "kernelPath": {
+          "type": "string",
+          "description": "Absolute path to the trusted, attested guest Linux kernel image."
+        },
+        "initramfsPath": {
+          "type": "string",
+          "description": "Absolute path to the trusted, attested guest initramfs image."
+        },
+        "memoryMib": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 512,
+          "description": "Guest memory in MiB."
+        },
+        "memoryMaxBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 536870912,
+          "description": "Guest cgroup memory ceiling in bytes."
+        },
+        "pidsMax": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 128,
+          "description": "Guest cgroup pids ceiling."
+        },
+        "scratchBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Bounded per-run guest-writable scratch overlay size in bytes."
         }
       }
     },
@@ -651,7 +1458,7 @@
       "properties": {
         "binariesSourcePath": {
           "type": "string",
-          "description": "Optional runner-side directory to overlay at /usr/local/bin inside chroot mode (for split-filesystem ARC/DinD runners)."
+          "description": "Optional runner-side directory mounted at /tmp/awf-runner-bin inside chroot mode and prepended to PATH (for split-filesystem ARC/DinD runners)."
         },
         "identity": {
           "type": "object",
@@ -792,6 +1599,21 @@
           "type": "integer",
           "minimum": 1,
           "description": "Maximum number of bytes transferred per minute."
+        },
+        "maxGithubApiPointsRest": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum GitHub REST API secondary-rate-limit points allowed per AWF run. Requires security.difcProxy.host."
+        },
+        "maxGithubApiPointsGraphql": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum GitHub GraphQL API secondary-rate-limit points allowed per AWF run. Requires security.difcProxy.host."
+        },
+        "maxNumToolCalls": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum number of enclave tool calls (enclave_run_script, enclave_run_agent) allowed per AWF run. Every attempted call counts; further calls are denied in-band. Requires enclaves. Omit for unlimited."
         }
       }
     },
@@ -830,9 +1652,510 @@
           "description": "Container image providing system-level build tools (gcc, make, libraries) for the agent's chroot base. Used as an init container that copies its filesystem into a named volume mounted at /host. Only used when runner.topology is 'arc-dind'. Defaults to 'ghcr.io/github/gh-aw-firewall/build-tools:<imageTag>'."
         }
       }
+    },
+    "enclaves": {
+      "type": "array",
+      "description": "Unified private-repository enclaves, expressed as the same keyed array the gh-aw compiler emits. Every entry declares exactly one \"script\" or \"agent\" executor, its shared \"repos\" list, and an optional entry-level \"timeout\". Repositories and sensitivities are shared by both executors, every invocation debits one live per-repository information budget regardless of executor kind, and AWF exposes configured executors only through an AWF-owned MCP server plus the compiler-launched trusted mcpg gateway.",
+      "minItems": 1,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One executor entry. Common runtime, image, resource, and disclosure controls are entry-level; executor-specific controls are nested under the discriminator. All are trusted AWF configuration and must never be accepted from an invocation request.",
+        "oneOf": [
+          {
+            "required": [
+              "script"
+            ]
+          },
+          {
+            "required": [
+              "agent"
+            ]
+          }
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "repos"
+            ]
+          },
+          {
+            "required": [
+              "dynamic"
+            ]
+          }
+        ],
+        "not": {
+          "required": [
+            "repos",
+            "dynamic"
+          ]
+        },
+        "if": {
+          "required": [
+            "dynamic"
+          ]
+        },
+        "then": {
+          "required": [
+            "agent"
+          ]
+        },
+        "properties": {
+          "script": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Script executor. An empty object selects AWF's pinned defaults.",
+            "properties": {
+              "maxScriptBytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65536,
+                "default": 65536
+              }
+            }
+          },
+          "agent": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Agent executor. \"model\" is required.",
+            "required": [
+              "model"
+            ],
+            "properties": {
+              "engine": {
+                "type": "string",
+                "enum": [
+                  "copilot",
+                  "claude",
+                  "codex",
+                  "gemini"
+                ],
+                "default": "copilot"
+              },
+              "profile": {
+                "type": "string",
+                "enum": [
+                  "openai",
+                  "anthropic"
+                ],
+                "default": "openai"
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,199}$"
+              },
+              "maxTaskBytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65536,
+                "default": 4096
+              },
+              "maxModelRequests": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000,
+                "description": "Maximum model requests permitted for one agent invocation."
+              },
+              "maxModelTokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000000,
+                "description": "Maximum model tokens permitted for one agent invocation."
+              },
+              "github": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Deprecated legacy credential-isolated GitHub access marker for the single-use agent enclave. Use \"tools.github\" instead; the two shapes are mutually exclusive.",
+                "required": [
+                  "cli"
+                ],
+                "properties": {
+                  "cli": {
+                    "type": "string",
+                    "enum": [
+                      "issues-read-v1"
+                    ],
+                    "description": "Closed REST-only issue-read CLI profile."
+                  }
+                }
+              },
+              "tools": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Closed, fail-closed tool contracts for the single-use agent enclave. Mutually exclusive with the legacy \"github\" marker.",
+                "properties": {
+                  "github": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Credential-isolated GitHub MCP gateway access. Repository and integrity restrictions are enforced by the compiler-created, enclave-specific MCP gateway identity; AWF only validates and wires the connection.",
+                    "required": [
+                      "allowed",
+                      "allowedRepos"
+                    ],
+                    "properties": {
+                      "allowed": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": true,
+                        "description": "Non-empty subset of the supported GitHub MCP tools.",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "list_issues",
+                            "issue_read"
+                          ]
+                        }
+                      },
+                      "allowedRepos": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Exact \"owner/repository\" slugs. Every entry must also be present in the enclosing enclave entry's \"repos\" list.",
+                        "items": {
+                          "type": "string",
+                          "maxLength": 140,
+                          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\\.\\.?$)(?!.*\\.\\.)[A-Za-z0-9._-]{1,100}$"
+                        }
+                      },
+                      "minIntegrity": {
+                        "type": "string",
+                        "enum": [
+                          "none",
+                          "unapproved",
+                          "approved",
+                          "merged"
+                        ],
+                        "description": "Minimum required integrity level enforced by the compiler-created MCP gateway identity."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "repos": {
+            "type": "array",
+            "minItems": 1,
+            "description": "Private repositories reachable from this entry. Repositories shared with the other executor entry MUST declare the same sensitivity: sensitivity fixes one shared per-run information budget for the repository across script and agent calls. Mutually exclusive with \"dynamic\".",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "repo",
+                "sensitivity"
+              ],
+              "properties": {
+                "repo": {
+                  "type": "string",
+                  "maxLength": 140,
+                  "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\\.\\.?$)(?!.*\\.\\.)[A-Za-z0-9._-]{1,100}$"
+                },
+                "sensitivity": {
+                  "type": "string",
+                  "enum": [
+                    "trusted",
+                    "public",
+                    "internal",
+                    "confidential",
+                    "sealed"
+                  ]
+                }
+              }
+            }
+          },
+          "dynamic": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Agent-only dynamic GitHub-MCP-backed repository policy (ADR 0001, docs/adr/0001-agent-enclaves.md). Structurally identical to the compiler-emitted envelope: the compiler owns every bound and the invocation selector may only choose within this closed envelope. Mutually exclusive with \"repos\". AWF validates this envelope and custodies the compiler-minted delegation-control capability, but does not execute dynamic admissions in this release; see docs/awf-config-spec.md §14.1a.",
+            "required": [
+              "allowedOwners",
+              "allowedRepositories",
+              "sensitivity",
+              "executor",
+              "githubPolicy",
+              "maxRepositories",
+              "limits",
+              "quotas",
+              "auditLabels",
+              "expiresAt"
+            ],
+            "properties": {
+              "allowedOwners": {
+                "type": "array",
+                "maxItems": 256,
+                "description": "Canonical lowercase owner scopes admitted for this envelope. No trimming, case folding, Unicode normalization, or URL decoding is applied before matching.",
+                "items": {
+                  "type": "string",
+                  "maxLength": 39,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38})$"
+                }
+              },
+              "allowedRepositories": {
+                "type": "array",
+                "maxItems": 256,
+                "description": "Canonical lowercase \"owner/repository\" selectors admitted for this envelope.",
+                "items": {
+                  "type": "string",
+                  "maxLength": 140,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38})/(?!\\.\\.?$)(?!.*\\.\\.)[a-z0-9._-]{1,100}$"
+                }
+              },
+              "sensitivity": {
+                "type": "string",
+                "enum": [
+                  "trusted",
+                  "public",
+                  "internal",
+                  "confidential",
+                  "sealed"
+                ]
+              },
+              "executor": {
+                "type": "string",
+                "enum": [
+                  "agent"
+                ],
+                "description": "Dynamic admission is agent-only."
+              },
+              "githubPolicy": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Closed repository-scopable read-only GitHub tool policy.",
+                "required": [
+                  "version",
+                  "tools"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "string",
+                    "enum": [
+                      "github-repository-read-v1"
+                    ]
+                  },
+                  "tools": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "uniqueItems": true,
+                    "description": "Exactly the closed v1 tool set.",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "list_issues",
+                        "issue_read"
+                      ]
+                    }
+                  }
+                }
+              },
+              "maxRepositories": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000,
+                "description": "Maximum distinct repositories this envelope may admit for the workflow run."
+              },
+              "limits": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Per-invocation trusted bounds; the same resource and response controls the static agent executor declares at entry level. Every field is required because a dynamic agent entry cannot compile without them.",
+                "required": [
+                  "timeoutSeconds",
+                  "memoryLimit",
+                  "cpuLimit",
+                  "pidsLimit",
+                  "tmpfsLimit",
+                  "maxOutputBytes",
+                  "maxTaskBytes",
+                  "maxModelRequests",
+                  "maxModelTokens"
+                ],
+                "properties": {
+                  "timeoutSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4740,
+                    "description": "Per-invocation wall-clock budget in whole seconds. AWF forwards this value unchanged as the delegation requested_ttl."
+                  },
+                  "memoryLimit": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]*[bkmgBKMG]$"
+                  },
+                  "cpuLimit": {
+                    "type": "string",
+                    "pattern": "^(?:[0-9]{1,2})(?:\\.[0-9]{1,3})?$"
+                  },
+                  "pidsLimit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4096
+                  },
+                  "tmpfsLimit": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]*[bkmgBKMG]$"
+                  },
+                  "maxOutputBytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8192
+                  },
+                  "maxTaskBytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65536
+                  },
+                  "maxModelRequests": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64
+                  },
+                  "maxModelTokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32768
+                  }
+                }
+              },
+              "quotas": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Total, run-wide quotas debited across every dynamic admission for this envelope.",
+                "required": [
+                  "maxInvocations",
+                  "maxOutputBytes",
+                  "maxExecutionSeconds"
+                ],
+                "properties": {
+                  "maxInvocations": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10000
+                  },
+                  "maxOutputBytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1048576
+                  },
+                  "maxExecutionSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 86400
+                  }
+                }
+              },
+              "auditLabels": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 32,
+                "uniqueItems": true,
+                "description": "Opaque audit labels AWF and mcpg reconcile all dynamic state against during shutdown. Never repository names or credentials.",
+                "items": {
+                  "type": "string",
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+                }
+              },
+              "expiresAt": {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$",
+                "description": "Absolute ISO-8601 expiry, never later than the workflow job lifetime."
+              }
+            }
+          },
+          "timeout": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4740,
+            "description": "Per-invocation wall-clock timeout in seconds. Defaults to 30 for \"script\" entries and 120 for \"agent\" entries."
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "docker",
+              "gvisor",
+              "sbx",
+              "cloud-hypervisor"
+            ],
+            "description": "Trusted enclave executor runtime. Omission inherits the primary sandbox backend (Docker when container.containerRuntime is absent). Explicit selections must match the primary backend; mixed-backend runs are rejected without fallback. Cloud Hypervisor primary-with-enclave execution remains gated, and NVX enclaves are not implemented."
+          },
+          "image": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "Trusted image override. Omission uses AWF's pinned executor image."
+          },
+          "memoryLimit": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*[bkmgBKMG]$",
+            "default": "512m"
+          },
+          "cpuLimit": {
+            "type": "string",
+            "pattern": "^(?:[0-9]{1,2})(?:\\.[0-9]{1,3})?$",
+            "default": "1"
+          },
+          "pidsLimit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096,
+            "default": 128
+          },
+          "tmpfsLimit": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*[bkmgBKMG]$",
+            "default": "64m"
+          },
+          "maxOutputBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8192,
+            "default": 8192
+          },
+          "maxInvocations": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "default": 32
+          }
+        }
+      },
+      "allOf": [
+        {
+          "contains": {
+            "type": "object",
+            "required": [
+              "script"
+            ]
+          },
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "type": "object",
+            "required": [
+              "agent"
+            ]
+          },
+          "minContains": 0,
+          "maxContains": 1
+        }
+      ]
     }
   },
   "$defs": {
+    "digestPinnedImage": {
+      "type": "string",
+      "pattern": "^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+(?::[0-9]{1,5})?|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?:[0-9]{1,5}|localhost)/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}@sha256:[a-f0-9]{64}$",
+      "description": "Literal, registry-qualified OCI image reference pinned to both a tag and a lowercase sha256 digest."
+    },
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^[A-Fa-f0-9]{64}$",
+      "description": "A SHA-256 digest encoded as exactly 64 hexadecimal characters."
+    },
     "providerTarget": {
       "type": "object",
       "description": "API provider target override.",
@@ -851,6 +2174,143 @@
           "description": "Override the auth header name used for API requests. For OpenAI, replaces 'Authorization: Bearer <key>' with '<authHeader>: <key>' (raw key, no Bearer prefix). For Anthropic, replaces 'x-api-key'. Not applicable to Copilot or Gemini."
         }
       }
+    },
+    "trustedService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "endpoint",
+        "secretHeaders"
+      ],
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "pattern": "^https://[A-Za-z0-9.-]+(:443)?(/[A-Za-z0-9/_~-]*)?(?![\\s\\S])",
+          "description": "Fixed caller-managed remote HTTPS service on port 443, supported only with the ordinary Docker runtime. Optional base-path prefix; no credentials, query, fragment, traversal or redirects. Uses source-scoped Squid target rules without adding agent destinations, and verified TLS including apiProxy.caCert when configured."
+        },
+        "secretHeaders": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z][A-Za-z0-9-]*(?![\\s\\S])"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])"
+          },
+          "description": "Supplemental header names mapped to runner environment variable NAMES, never literal secret values. Reserved auth, routing, framing and hop-by-hop headers, duplicates and runtime-sensitive source variable names are rejected. Values are resolved only in the trusted sidecar; missing/empty/invalid values fail closed."
+        }
+      }
+    },
+    "anthropicTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "basePath": {
+          "type": "string"
+        },
+        "authHeader": {
+          "type": "string"
+        },
+        "authScheme": {
+          "$ref": "#/$defs/httpAuthScheme"
+        },
+        "trustedService": {
+          "$ref": "#/$defs/trustedService"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "trustedService"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "host"
+                  ]
+                },
+                {
+                  "required": [
+                    "basePath"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "openaiTarget": {
+      "type": "object",
+      "description": "OpenAI API target override, optionally resolved from a runner environment variable at runtime.",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "trustedService"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "host"
+                  ]
+                },
+                {
+                  "required": [
+                    "basePath"
+                  ]
+                },
+                {
+                  "required": [
+                    "baseUrlEnv"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "properties": {
+        "trustedService": {
+          "$ref": "#/$defs/trustedService"
+        },
+        "host": {
+          "type": "string",
+          "description": "Override the OpenAI API host."
+        },
+        "basePath": {
+          "type": "string",
+          "description": "Override the OpenAI API base path."
+        },
+        "authHeader": {
+          "type": "string",
+          "description": "Override the auth header name used for API requests. Replaces 'Authorization: ******' with '<authHeader>: <key>'."
+        },
+        "authScheme": {
+          "$ref": "#/$defs/httpAuthScheme"
+        },
+        "baseUrlEnv": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Name of a runner environment variable (typically bound to a secret) holding the OpenAI-compatible base URL. AWF resolves and validates it before containers start, derives the host for network policy, keeps it out of the agent environment, and redacts it from logs and artifacts. Takes precedence over host/basePath."
+        }
+      }
+    },
+    "httpAuthScheme": {
+      "type": "string",
+      "pattern": "^[!#$%&'*+.^_`|~A-Za-z0-9-]+(?![\\s\\S])",
+      "description": "Optional HTTP authentication scheme token, e.g. Bearer, prepended to the credential. Omission preserves the adapter's existing header behavior."
     },
     "providerHostOnlyTarget": {
       "type": "object",
@@ -892,5 +2352,83 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "container"
+        ],
+        "properties": {
+          "container": {
+            "type": "object",
+            "required": [
+              "images"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "security": {
+            "type": "object",
+            "not": {
+              "required": [
+                "sslBump"
+              ]
+            }
+          },
+          "runner": {
+            "type": "object",
+            "not": {
+              "required": [
+                "sysrootImage"
+              ]
+            }
+          },
+          "dind": {
+            "type": "object",
+            "not": {
+              "required": [
+                "stagingImage"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "apiProxy"
+        ],
+        "properties": {
+          "apiProxy": {
+            "type": "object",
+            "required": [
+              "routing"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "experimental"
+        ],
+        "properties": {
+          "experimental": {
+            "type": "object",
+            "required": [
+              "modelRouting"
+            ],
+            "properties": {
+              "modelRouting": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

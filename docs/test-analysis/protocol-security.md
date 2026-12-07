@@ -98,7 +98,7 @@ GitHub Actions runners may have IPv6 enabled. The firewall must handle IPv6 DNS 
 | Gap | Impact | Recommendation |
 |-----|--------|----------------|
 | **No test for actual IPv6 traffic through proxy** | Only tests DNS config and curl -6 blocking. Doesn't verify IPv6 traffic flows correctly through Squid when allowed. | Add conditional test (when IPv6 available) that makes successful IPv6 request to allowed domain. |
-| **Invalid IPv6 address rejection not tested** | The test for "Invalid IPv6 address rejected at CLI level" actually uses a valid IPv6 address (`::1`). | Add test with genuinely invalid IPv6 like `not:an:ipv6` and verify CLI error. |
+| **Invalid IPv6 address rejection not tested end-to-end** | The test for "Invalid IPv6 address rejected at CLI level" actually uses a valid IPv6 address (`::1`). | Unit-level rejection of malformed IPv6 in `parseDnsServers` (`src/parsers/dns-parsers.test.ts`) is now covered with exact error messages. The integration test still uses a valid address and needs a real CLI invocation to verify end-to-end rejection. |
 | **No test for IPv6-only environment** | All tests either have IPv4 or mixed. What if IPv4 is unavailable? | Add conditional test for IPv6-only DNS configuration. |
 | **Link-local test doesn't actually test link-local** | Uses IPv4 DNS "to avoid link-local issues" - doesn't actually test `fe80::` handling. | Add test with `fe80::1%eth0` to verify proper rejection or handling. |
 | **ip6tables cleanup not strongly verified** | Checks for presence of log keywords but doesn't verify rules are actually removed. | After cleanup, run `ip6tables -L` and verify no AWF rules remain. |
@@ -239,8 +239,7 @@ The entrypoint.sh runs the agent in the background, waits 5 seconds for initiali
 | Gap | Impact | Recommendation |
 |-----|--------|----------------|
 | **Fixed 7s sleep is fragile** | If agent startup takes longer (or shorter), tests may be flaky. | Use a more robust synchronization mechanism (e.g., signal file). |
-| **No test for COPILOT_GITHUB_TOKEN** | Listed in `unset_sensitive_tokens()` but not tested here. | Add test for `COPILOT_GITHUB_TOKEN`. |
-| **No test for all tokens in sensitive list** | `unset_sensitive_tokens()` lists 12+ tokens. Only 3 are tested. | Add tests for `GH_TOKEN`, `GITHUB_API_TOKEN`, `GITHUB_PAT`, `CLAUDE_API_KEY`, etc. |
+| **Incomplete container coverage for sensitive tokens** | `unset_sensitive_tokens()` lists 15 tokens. `tests/entrypoint-phase-functions.test.sh` exercises the function for all 15, including `COPILOT_GITHUB_TOKEN`, but does not check container `/proc` behavior. | Add container `/proc` coverage for the remaining tokens, such as `GH_TOKEN`, `GITHUB_API_TOKEN`, `GITHUB_PAT`, and `CLAUDE_API_KEY`. |
 | **No test for /proc/self/environ** | Tests check `/proc/1/environ` (PID 1) but not `/proc/self/environ` of child processes. | Add test reading `/proc/self/environ` from a child process. |
 | **No test for timing race** | What if agent reads `/proc/1/environ` before the 5s unsetting delay? | Add test that reads immediately (before sleep) and after, showing the transition. |
 | **No test for token values in /proc/*/cmdline** | Tokens passed via `--env` might appear in cmdline. | Verify token values don't appear in `/proc/*/cmdline`. |

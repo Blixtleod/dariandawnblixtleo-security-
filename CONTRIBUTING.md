@@ -28,7 +28,7 @@ Thank you for your interest in contributing! We welcome contributions from the c
 
 ### Prerequisites
 - **Docker**: Must be running for integration tests
-- **Node.js**: v20.19.0+ and npm
+- **Node.js**: v22.0.0+ and npm for AWF; Node 22.22.2+ on the Node 22 line for Markdown lint tooling
 - **Root/Sudo Access**: Required for testing iptables functionality
 - **Git**: For version control
 
@@ -39,7 +39,27 @@ Thank you for your interest in contributing! We welcome contributions from the c
 - `npm test` - Run tests
 - `npm test:watch` - Run tests in watch mode
 - `npm run lint` - Lint TypeScript files
+- `npm run lint:md` - Lint Markdown with `markdownlint-cli`, including hidden workflow files, using `.markdownlint.json`; excludes dependency directories, `.specify`, and `.claude`
 - `npm run clean` - Clean build artifacts
+
+### npm Package Feed
+
+All repository packages use the Microsoft-approved npm feed,
+`https://packagefeedproxy.microsoft.io/npm/`. Each package root has a `.npmrc`
+because npm does not inherit the repository root configuration when installing
+from an independent nested package. Lockfiles use the same feed without changing
+package versions or integrity hashes.
+
+CI and npm-capable container images also set `NPM_CONFIG_REGISTRY` so global
+installs and scratch-directory installs use the approved feed. Agentic workflow
+post-processing preserves this environment setting and permits the feed in
+sandboxes that already allow npm package downloads. After recompiling workflows,
+run `npx tsx scripts/ci/postprocess-smoke-workflows.ts` as usual.
+
+Keep package installs and `npm outdated` on this feed. The dependency audit may
+query `registry.npmjs.org` for advisory data only; it is not an install fallback.
+Do not override the registry to bypass feed failures. Report the failing package
+and feed response instead.
 
 ## 📝 How to Contribute
 
@@ -89,6 +109,15 @@ logger.success('Operation completed successfully');
 - Update documentation for any new features
 - Add examples where helpful
 - Ensure documentation is clear and concise
+
+### Interactive Visualizations
+
+Use the [cracktro skill](.github/skills/cracktro/SKILL.md) to create interactive
+AWF visualizations, animated architecture diagrams, and talk decks. It links to
+the maintained [upstream gh-aw skill](https://github.com/github/gh-aw/tree/main/.github/skills/cracktro)
+and documents how to install its helpers when needed. On first use, follow its
+setup guide to discover and confirm this repository's deck layout; gh-aw's deck
+paths are examples, not AWF defaults.
 
 ### Testing
 - Write unit tests for new functionality

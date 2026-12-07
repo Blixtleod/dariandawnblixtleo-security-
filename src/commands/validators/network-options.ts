@@ -6,6 +6,7 @@ import {
 } from '../../option-parsers';
 import { resolveAllowedDomains, resolveBlockedDomains } from '../preflight';
 import { resolveNetworkConfig } from '../network-setup';
+import { assertNetworkSubnetUsable, parseNetworkSubnet, resolveNetworkAddressing } from '../../network-subnet';
 
 /**
  * The result produced by {@link validateNetworkOptions}.
@@ -14,13 +15,55 @@ export interface NetworkOptionsResult {
   dockerHostCheck: ReturnType<typeof checkDockerHost>;
   dockerHostPathPrefixResolution: ReturnType<typeof resolveDockerHostPathPrefix>;
   allowedDomains: string[];
+  sensitiveAllowedDomains: string[];
   blockedDomains: string[];
   localhostResult: ReturnType<typeof resolveAllowedDomains>['localhostResult'];
   resolvedCopilotApiTarget: string | undefined;
   resolvedCopilotApiBasePath: string | undefined;
   upstreamProxy: UpstreamProxyConfig | undefined;
   dnsServers: string[];
+  /** True when DNS servers were supplied explicitly; false when auto-detected. */
+  dnsServersExplicit: boolean;
   dnsOverHttps: string | undefined;
+  /** Canonical `awf-net` CIDR when overridden with --network-subnet. */
+  networkSubnet: string | undefined;
+}
+
+/**
+ * Validates `--network-subnet` and fails loudly when the effective `awf-net`
+ * subnet (override or default) collides with the host/pod network.
+ *
+ * A collision with a DNS resolver or an existing host route silently breaks
+ * Squid's name resolution (every CONNECT ends in `503 HIER_NONE`), so it is
+ * reported as a startup error with the `--network-subnet` remedy rather than
+ * being discovered at request time.
+ */
+function resolveNetworkSubnet(
+  options: Record<string, unknown>,
+  dnsServers: string[],
+): string | undefined {
+  const requested = options.networkSubnet as string | undefined;
+  let networkSubnet: string | undefined;
+  if (requested) {
+    try {
+      networkSubnet = parseNetworkSubnet(requested);
+    } catch (error) {
+      logger.error(`Invalid --network-subnet: ${error instanceof Error ? error.message : error}`);
+      process.exit(1);
+    }
+  }
+
+  const addressing = resolveNetworkAddressing(networkSubnet);
+  try {
+    assertNetworkSubnetUsable(addressing.subnet, { dnsServers });
+  } catch (error) {
+    logger.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+  if (networkSubnet) {
+    logger.info(`Using awf-net subnet ${addressing.subnet} (squid: ${addressing.squidIp}, agent: ${addressing.agentIp})`);
+  }
+  return networkSubnet;
 }
 
 /**
@@ -95,6 +138,7 @@ export function validateNetworkOptions(options: Record<string, unknown>): Networ
   // Resolve allowed and blocked domains (parse, merge, validate)
   const {
     allowedDomains,
+    sensitiveAllowedDomains,
     localhostResult,
     resolvedCopilotApiTarget,
     resolvedCopilotApiBasePath,
@@ -105,18 +149,23 @@ export function validateNetworkOptions(options: Record<string, unknown>): Networ
   // --- Network configuration -----------------------------------------------
 
   // Resolve network configuration (upstream proxy, DNS servers, DNS-over-HTTPS)
-  const { upstreamProxy, dnsServers, dnsOverHttps } = resolveNetworkConfig(options);
+  const { upstreamProxy, dnsServers, dnsServersExplicit, dnsOverHttps } = resolveNetworkConfig(options);
+
+  const networkSubnet = resolveNetworkSubnet(options, dnsServers);
 
   return {
     dockerHostCheck,
     dockerHostPathPrefixResolution,
     allowedDomains,
+    sensitiveAllowedDomains,
     blockedDomains,
     localhostResult,
     resolvedCopilotApiTarget,
     resolvedCopilotApiBasePath,
     upstreamProxy,
     dnsServers,
+    dnsServersExplicit,
     dnsOverHttps,
+    networkSubnet,
   };
 }

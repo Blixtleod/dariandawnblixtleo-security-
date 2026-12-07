@@ -4,14 +4,16 @@ import execa from 'execa';
 import * as yaml from 'js-yaml';
 import { getLocalDockerEnv } from './docker-host';
 import { logger } from './logger';
+import { NETWORK_NAME } from './config/network-policy';
 
 /**
  * Deterministic name of the internal Docker network used by network-isolation
  * (topology) mode. Pinned via `name:` in the generated compose file so that
  * externally-launched trusted containers (mcp-gateway, DIFC proxy) can be
  * attached to it with a stable `docker network connect <TOPOLOGY_NETWORK_NAME>`.
+ * Centralized in src/config/sandbox-network-policy.json.
  */
-export const TOPOLOGY_NETWORK_NAME = 'awf-net';
+export const TOPOLOGY_NETWORK_NAME = NETWORK_NAME;
 
 const DAEMON_PING_TIMEOUT_MS = 5000;
 const DAEMON_PING_RETRIES = 3;
@@ -135,7 +137,75 @@ export async function connectTopologyContainers(
   }
 }
 
+/**
+ * Detaches externally-owned peers before Compose removes the topology network.
+ * Best-effort so missing peers or partial startup cannot prevent teardown.
+ */
+export async function disconnectTopologyContainers(
+  networkName: string,
+  containerNames: string[],
+  log: TopologyLogger = logger,
+): Promise<void> {
+  for (const name of containerNames) {
+    try {
+      const result = await execa(
+        'docker',
+        ['network', 'disconnect', '-f', networkName, name],
+        { env: getLocalDockerEnv(), reject: false },
+      );
+      if (result.exitCode !== 0) {
+        log.warn(`Could not disconnect topology peer "${name}" from "${networkName}": ${result.stderr || result.exitCode}`);
+      }
+    } catch (error) {
+      log.warn(`Failed to disconnect topology peer "${name}" from "${networkName}": ${error}`);
+    }
+  }
+}
+
+/**
+ * Reclaims an empty topology network left behind by Compose. Never disconnects
+ * remaining endpoints; Docker also refuses removal if an endpoint races us.
+ */
+export async function removeEmptyTopologyNetwork(
+  networkName: string,
+  log: TopologyLogger = logger,
+): Promise<void> {
+  try {
+    const inspection = await execa(
+      'docker',
+      ['network', 'inspect', networkName, '--format', '{{len .Containers}}'],
+      { env: getLocalDockerEnv(), reject: false },
+    );
+    if (inspection.exitCode !== 0 || inspection.stdout.trim() !== '0') {
+      return;
+    }
+    const removal = await execa(
+      'docker',
+      ['network', 'rm', networkName],
+      { env: getLocalDockerEnv(), reject: false },
+    );
+    if (removal.exitCode !== 0) {
+      log.warn(`Could not remove empty topology network "${networkName}": ${removal.stderr || removal.exitCode}`);
+    }
+  } catch (error) {
+    log.warn(`Failed to clean up topology network "${networkName}": ${error}`);
+  }
+}
+
 const IPV4_REGEX = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
+
+interface ComposeServiceWithHosts {
+  extra_hosts?: Record<string, string>;
+}
+
+function mergePeerHosts(service: ComposeServiceWithHosts, peerIps: Map<string, string>): void {
+  if (!service.extra_hosts) {
+    service.extra_hosts = {};
+  }
+  for (const [name, ip] of peerIps) {
+    service.extra_hosts[name] = ip;
+  }
+}
 
 /**
  * Inspects the IP addresses of topology-attached containers on the specified
@@ -179,8 +249,10 @@ export async function getTopologyContainerIps(
 
 /**
  * Patches docker-compose.yml to add /etc/hosts entries for topology-attached
- * containers in the agent service. This bypasses Docker's embedded DNS
- * (127.0.0.11) for runtimes whose network stack cannot reach it (e.g. gVisor).
+ * containers in AWF services that resolve topology peers. This bypasses Docker's
+ * embedded DNS (127.0.0.11) for runtimes whose network stack cannot reach it
+ * (e.g. gVisor) and for DinD resolver configurations whose inherited search
+ * domains can make single-label peer lookups fail on internal Docker networks.
  *
  * Must be called AFTER topology containers are connected to the network
  * (so their IPs are known) and BEFORE the full `docker compose up` that
@@ -201,11 +273,32 @@ export function patchComposeWithTopologyHosts(
     return;
   }
 
-  if (!agentService.extra_hosts) {
-    agentService.extra_hosts = {};
+  mergePeerHosts(agentService, peerIps);
+
+  // Also give the squid-proxy container the same name→IP mappings. Squid resolves
+  // proxied destinations via its external `dns_nameservers`, which cannot resolve
+  // Docker-only peer hostnames (e.g. `awmg-mcpg`). Squid reads `/etc/hosts`
+  // (hosts_file directive) before falling back to DNS, so extra_hosts lets it
+  // resolve these peers. Without this, a NO_PROXY-ignoring client's request
+  // passes the domain ACL but fails when Squid tries to resolve the peer name.
+  // The phased startup patches this before the full `docker compose up`, which
+  // recreates squid-proxy to pick up the new extra_hosts.
+  const squidService = compose?.services?.['squid-proxy'];
+  if (squidService) {
+    mergePeerHosts(squidService, peerIps);
+  } else {
+    log.warn('Could not find squid-proxy service in docker-compose.yml; skipping Squid topology DNS patch');
   }
-  for (const [name, ip] of peerIps) {
-    agentService.extra_hosts[name] = ip;
+
+  // The cli-proxy dials AWF_DIFC_PROXY_HOST (for example `awmg-cli-proxy`)
+  // before the agent runs. Give it the same static host mappings so inherited
+  // Kubernetes search domains / ndots settings from ARC DinD cannot make musl
+  // return EAI_AGAIN before Docker's bare service name can resolve.
+  const cliProxyService = compose?.services?.['cli-proxy'];
+  if (cliProxyService) {
+    mergePeerHosts(cliProxyService, peerIps);
+  } else {
+    log.info('cli-proxy not enabled; no topology DNS patch needed');
   }
 
   fs.writeFileSync(composePath, yaml.dump(compose, { lineWidth: -1 }), { mode: 0o600 });

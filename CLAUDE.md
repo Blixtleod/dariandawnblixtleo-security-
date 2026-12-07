@@ -1,4 +1,4 @@
-# AGENTS.md
+# CLAUDE.md
 
 This file provides guidance to coding agent when working with code in this repository.
 
@@ -6,9 +6,9 @@ This file provides guidance to coding agent when working with code in this repos
 
 `awf` (Agentic Workflow Firewall, package `@github/awf`) is a CLI that wraps any command in a sandboxed Docker network. It provides L7 (HTTP/HTTPS) egress control using Squid proxy, restricting network access to a whitelist of approved domains while giving the agent access to the host workspace and selected system paths via chroot and selective bind mounts.
 
-### Three Container Components
+### Core and Optional Container Components
 
-The system is orchestrated by `src/cli.ts` and managed by `src/docker-manager.ts`. There are three containers, two of which are always required and one optional:
+The system is orchestrated by `src/cli.ts` and managed by `src/docker-manager.ts`. Squid, the primary agent, and the general API proxy are the baseline services; private-repository enclaves add AWF-owned optional services on top:
 
 **1. Squid Proxy (always required)** — `containers/squid/`, IP `172.30.0.10`
 - Enforces domain ACL filtering for all HTTP/HTTPS traffic
@@ -19,7 +19,7 @@ The system is orchestrated by `src/cli.ts` and managed by `src/docker-manager.ts
 - Runs the user's command (e.g., `claude`, `copilot`, `curl`)
 - An iptables-init init container (`awf-iptables-init`) shares the agent's network namespace and runs `setup-iptables.sh` to redirect all port 80/443 traffic via DNAT to Squid before the user command starts
 - `entrypoint.sh` handles UID/GID mapping, DNS config, chroot to `/host`, and capability drop (`SYS_CHROOT`, `SYS_ADMIN` dropped before user code runs)
-- **Selective bind mounts** (not a blanket host FS mount): system binaries (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/sys`, `/dev`) read-only; workspace and `/tmp` read-write; empty home volume with only whitelisted `$HOME` subdirs (`.cache`, `.config`, `.local`, `.anthropic`, `.claude`, `.cargo`, `.rustup`, `.npm`, `.copilot`); select `/etc` files (SSL certs, `passwd`, `group`, `nsswitch.conf`, `ld.so.cache`, `alternatives`, `hosts` — not `/etc/shadow`)
+- **Selective bind mounts** (not a blanket host FS mount): system binaries (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/sys`, `/dev`) read-only; workspace read-write; private tmpfs at `/tmp` and `/host/tmp` (the host `/tmp` is never mounted); empty home volume with only whitelisted `$HOME` subdirs (`.cache`, `.config`, `.local`, `.anthropic`, `.claude`, `.cargo`, `.rustup`, `.npm`, `.copilot`); select `/etc` files (SSL certs, `passwd`, `group`, `nsswitch.conf`, `ld.so.cache`, `alternatives`, `hosts` — not `/etc/shadow`)
 - Sensitive API keys are NOT present in the agent environment when `--enable-api-proxy` is active
 
 **3. API Proxy Sidecar (optional)** — `containers/api-proxy/`, IP `172.30.0.30`
@@ -27,6 +27,17 @@ The system is orchestrated by `src/cli.ts` and managed by `src/docker-manager.ts
 - Injects real API credentials (OpenAI, Anthropic, Copilot) that the agent never sees
 - Agent calls the sidecar with no auth (e.g., `http://172.30.0.30:10001` for Anthropic); sidecar injects the real key and forwards via Squid
 - Ports: 10000 (OpenAI), 10001 (Anthropic), 10002 (Copilot), 10003 (Gemini) — these are discrete ports, not a contiguous range
+
+**4. Unified Enclaves (optional)** — `containers/enclave/`
+- Enabled by declaring `enclaves` entries in the AWF config file
+- One AWF-owned MCP server (`enclave-mcp-server`) exposes enabled enclave executors only through compiler-launched `gh-aw-mcpg`; the primary agent gets no direct enclave socket, wrapper binary, capability, or private transport
+- `enclave_run_script` launches a no-network, read-only, single-use Python enclave and returns one canonical JSON result
+- `enclave_run_agent` launches a single-use Copilot enclave on the dedicated `internal` `awf-enclave-agent` network. Its mandatory peer is the dedicated API proxy; when GitHub access is configured (static `agent.tools.github` / legacy `issues-read-v1`, or a dynamic entry), compiler-owned shared mcpg is also attached at `172.31.0.40` under alias `awf-enclave-github-mcp`. Squid, the primary agent, the general API proxy, safe outputs, and `enclave-mcp-server` itself are excluded, and AWF asserts the exact membership set before launch
+- Script and agent executors are configured as a top-level `enclaves` array of `script`/`agent` entries whose merged `repos` lists form one trusted repository catalog, sharing one per-run information ledger and one AWF-owned admission lane
+- **Dynamic repository enclaves** additionally admit repositories at runtime through mcpg's `github-repository-delegation-v1` controller. AWF's control client runs in the **host process** (the control endpoint is published to host loopback only) and `enclave-mcp-server` reaches it over a `0700` AWF-private file channel, not a network. That control listener is guarded by capability authentication alone — see `github/gh-aw#59268`, closed as not planned
+- Rollout depends on the compiler handoff contract in `github/gh-aw#50920` and late backend rediscovery in `github/gh-aw-mcpg#10784`, which requires MCP Gateway spec 1.15.0 and the first mcpg release after v0.4.8 containing it. That floor covers static entries; **dynamic repository admission requires mcpg v0.4.18 or newer**, whose `internal/delegation/wire.go` encodes delegation durations as whole seconds (v0.4.17 read the same fields as `time.Duration` nanoseconds)
+- While the gateway backend is still coming up, AWF retries retryable HTTP `503 backend_unavailable` responses within `AWF_ENCLAVE_MCP_READINESS_TIMEOUT_MS`
+- See [docs/enclaves-architecture.md](docs/enclaves-architecture.md) and [docs/awf-config-spec.md](docs/awf-config-spec.md) §14
 
 ### Documentation Files
 
@@ -36,6 +47,10 @@ The system is orchestrated by `src/cli.ts` and managed by `src/docker-manager.ts
 - **[docs/logging_quickref.md](docs/logging_quickref.md)** - Quick reference for log queries and monitoring
 - **[docs/releasing.md](docs/releasing.md)** - Release process and versioning instructions
 - **[docs/INTEGRATION-TESTS.md](docs/INTEGRATION-TESTS.md)** - Integration test coverage guide with gap analysis
+- **[docs/diagnostics/README.md](docs/diagnostics/README.md)** - Canonical diagnosis registry: machine-readable findings, the `diagnose-awf` skill entry point, and the `scripts/diagnostics/` validate/search/render/check-sync primitives
+- **[docs/enclaves-architecture.md](docs/enclaves-architecture.md)** - Unified enclave architecture, MCP gateway handoff, and coverage notes
+- **[docs/cloud-hypervisor-foundation.md](docs/cloud-hypervisor-foundation.md)** - Cloud Hypervisor v53.0 microVM backend (preview): REST API client, secure launcher (network-namespace join + privilege drop + Landlock/seccomp in place of a jailer), manager/backend, GitHub-hosted Ubuntu x86_64 KVM runners only
+- **[.github/skills/sandbox-filesystem-access/SKILL.md](.github/skills/sandbox-filesystem-access/SKILL.md)** - Agent guidance for configuring and verifying file access, mounts, and host ACLs across sandbox runtimes
 
 ## Development Workflow
 
@@ -141,10 +156,10 @@ The codebase follows a modular architecture with clear separation of concerns:
 
 **Agent Execution Container** (`containers/agent/`)
 - Based on `ubuntu:22.04`; can also use GitHub Actions parity image (`act` preset)
-- Selective bind mounts under `/host/`: system binaries `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/sys`, `/dev` (ro); workspace and `/tmp` (rw); whitelisted `$HOME` subdirs (rw); select `/etc` files — NOT a blanket host FS mount; `/etc/shadow`, unwhitelisted home dirs, and most of `/etc` are excluded
+- Selective bind mounts under `/host/`: system binaries `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/sys`, `/dev` (ro); workspace (rw); private tmpfs at `/tmp` and `/host/tmp`; whitelisted `$HOME` subdirs (rw); select `/etc` files — NOT a blanket host FS mount; host `/tmp`, `/etc/shadow`, unwhitelisted home dirs, and most of `/etc` are excluded
 - `entrypoint.sh` handles: UID/GID remapping → DNS config → SSL CA import → chroot to `/host` → capability drop → run user command as host user
 - **procfs mount**: A container-scoped procfs is mounted at `/host/proc` with `hidepid=2` to support runtimes that read `/proc/self/exe` (Java, .NET) while preventing the agent from reading other processes' `/proc/[pid]/environ` (credential isolation)
-- **iptables init container** (`awf-iptables-init`): separate container sharing agent's network namespace via `network_mode: service:agent`. Runs `setup-iptables.sh` to configure NAT rules before user command starts. Agent waits for `/tmp/awf-init/ready` signal file.
+- **iptables init container** (`awf-iptables-init`): separate container sharing agent's network namespace via `network_mode: service:agent`. Runs `setup-iptables.sh` to configure NAT rules before user command starts. Agent waits for `/run/awf-init/ready` signal file (also accepting the legacy `/tmp/awf-init/ready` so an older pinned agent image still works).
 - Key iptables rules (in `setup-iptables.sh`):
   - Allow localhost (for stdio MCP servers) and DNS
   - Allow traffic to Squid proxy itself

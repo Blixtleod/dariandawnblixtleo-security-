@@ -9,6 +9,11 @@
  * modules that own them, eliminating the previous duplication.
  */
 
+import * as path from 'path';
+import * as fs from 'fs';
+import * as os from 'os';
+import { spawnSync } from 'child_process';
+import * as yaml from 'js-yaml';
 import {
   installStepRegex,
   duplicateSetupNodeRegex,
@@ -21,14 +26,79 @@ import {
   CODEX_PROXY_ENV_KEY_REGEX,
   SESSION_STATE_DIR,
   sessionStateDirInjectionRegex,
+  sessionStateDirConfigInjectionRegex,
   legacyApiProxyLogsDirRegex,
-  copySessionStateStepRegex,
+  copilotCliDaemonCopyStepRegex,
+  copilotCliDaemonCopyStepSentinel,
   copilotModelOverrideRegex,
   issueDuplicationConclusionConcurrencyRegex,
   issueDuplicationConclusionConcurrencySentinel,
+  ripgrepInstallStepRegex,
+  patchLocalBuildCloudHypervisorArtifacts,
+  assertCloudHypervisorSmokePrimaryRuntime,
+  removeCopilotGithubCliPermission,
 } from './workflow-patch-patterns';
-import { buildCopySessionStateStep } from './workflow-step-builders';
-import { injectBunJitDisableFlagForGvisorAwf } from './gvisor-claude-bun-jit';
+import { buildCopilotCliDaemonCopyStep } from './workflow-step-builders';
+import { applyCodexWorkflowPatches } from './apply-codex-workflow-patches';
+import { applyGeneralWorkflowPatches } from './apply-general-workflow-patches';
+
+describe('runner doctor recovery roots', () => {
+  it('removes broad generated roots while preserving specific recovery files', () => {
+    const input =
+      "          GH_AW_RECOVERY_ADDITIONAL_ROOTS: " +
+      "'[\"/tmp/gh-aw/agent_output.json\",\"/tmp/gh-aw/proxy-logs/\",\"/tmp/gh-aw\"," +
+      "\"/tmp/gh-aw/awf-config.json\"]'\n";
+    const workflowPath = path.join(
+      '.github/workflows',
+      'self-hosted-runner-doctor-updater.lock.yml',
+    );
+
+    const output = applyGeneralWorkflowPatches(input, workflowPath).content;
+
+    expect(output).toContain('/tmp/gh-aw/agent_output.json');
+    expect(output).toContain('/tmp/gh-aw/awf-config.json');
+    expect(output).not.toContain('"/tmp/gh-aw/proxy-logs/"');
+    expect(output).not.toContain('"/tmp/gh-aw"');
+    expect(applyGeneralWorkflowPatches(output, workflowPath).content).toBe(output);
+  });
+});
+
+describe('assertCloudHypervisorSmokePrimaryRuntime', () => {
+  it('preserves the explicit Cloud Hypervisor primary runtime', () => {
+    const input =
+      String.raw`awf --container-runtime cloud-hypervisor --config config.json ` +
+      String.raw`"enclaves":[{"runtime":"cloud-hypervisor"}]`;
+
+    expect(assertCloudHypervisorSmokePrimaryRuntime(input)).toBe(input);
+  });
+
+  it('rejects missing or non-Cloud-Hypervisor primary runtime selection', () => {
+    expect(() => assertCloudHypervisorSmokePrimaryRuntime(
+      String.raw`awf --container-runtime gvisor --config config.json`,
+    )).toThrow('Cloud Hypervisor enclave smoke must select the Cloud Hypervisor primary runtime');
+    expect(() => assertCloudHypervisorSmokePrimaryRuntime(
+      String.raw`\"container\":{\"containerRuntime\":\"docker\"}`,
+    )).toThrow('Cloud Hypervisor enclave smoke must select the Cloud Hypervisor primary runtime');
+    expect(() => assertCloudHypervisorSmokePrimaryRuntime(
+      String.raw`\"container\":{\"imageTag\":\"0.28.51\"}`,
+    )).toThrow('Cloud Hypervisor enclave smoke must select the Cloud Hypervisor primary runtime');
+    expect(() => assertCloudHypervisorSmokePrimaryRuntime(
+      String.raw`awf --container-runtime docker --config config.json`,
+    )).toThrow('Cloud Hypervisor enclave smoke must select the Cloud Hypervisor primary runtime');
+  });
+});
+
+describe('removeCopilotGithubCliPermission', () => {
+  it('removes the broad GitHub CLI route but preserves the explicit MCP tool', () => {
+    const input = String.raw`--allow-tool '\''github(list_pull_requests)'\'' --allow-tool '\''shell(github:*)'\'' --allow-tool '\''shell(cat)'\''`;
+    const result = removeCopilotGithubCliPermission(input);
+
+    expect(result).toBe(
+      String.raw`--allow-tool '\''github(list_pull_requests)'\'' --allow-tool '\''shell(cat)'\''`,
+    );
+    expect(removeCopilotGithubCliPermission(result)).toBe(result);
+  });
+});
 
 describe('installStepRegex', () => {
   it('should match unquoted /opt/gh-aw path', () => {
@@ -73,6 +143,16 @@ describe('installStepRegex', () => {
     expect(installStepRegex.test(input)).toBe(true);
   });
 
+  it('should match a generated environment block before the install command', () => {
+    const input =
+      '      - name: Install AWF binary\n' +
+      '        env:\n' +
+      '          GH_TOKEN: ${{ github.token }}\n' +
+      '          GH_HOST: github.com\n' +
+      '        run: bash "${RUNNER_TEMP}/gh-aw/actions/install_awf_binary.sh" v0.29.7 --rootless\n';
+    expect(installStepRegex.test(input)).toBe(true);
+  });
+
   it('should not match step with wrong name', () => {
     const input =
       '      - name: Install something else\n' +
@@ -90,39 +170,70 @@ describe('installStepRegex', () => {
   });
 });
 
-describe('injectBunJitDisableFlagForGvisorAwf', () => {
-  it('injects BUN_JSC_useJIT=0 for a gVisor AWF command that uses sudo', () => {
+describe('ripgrepInstallStepRegex', () => {
+  it('matches the generated installer before a timeout is added', () => {
     const input =
-      'containerRuntime\\":\\"gvisor\\"\n' +
-      'sudo -E awf --config "${RUNNER_TEMP}/gh-aw/awf-config.json" --tty\n';
+      '      - name: Install ripgrep\n' +
+      '        run: bash "${RUNNER_TEMP}/gh-aw/actions/install_ripgrep.sh"\n';
 
-    const result = injectBunJitDisableFlagForGvisorAwf(input);
-
-    expect(result).toContain('sudo -E awf --env BUN_JSC_useJIT=0 --config');
+    expect(ripgrepInstallStepRegex.test(input)).toBe(true);
+    ripgrepInstallStepRegex.lastIndex = 0;
   });
 
-  it('injects BUN_JSC_useJIT=0 for a gVisor AWF command without sudo', () => {
-    const input =
-      'containerRuntime\\":\\"gvisor\\"\n' +
-      'awf --config "${RUNNER_TEMP}/gh-aw/awf-config.json" --tty\n';
+  describe('patchLocalBuildCloudHypervisorArtifacts', () => {
+    it('enables the development bypass with all five artifact digests', () => {
+      const input =
+        '        env:\n' +
+        '          AWF_REFLECT_ENABLED: 1\n' +
+        '          sudo awf --cloud-hypervisor-supervisor "${GH_AW_CLOUD_HYPERVISOR_SUPERVISOR}" ' +
+        '--cloud-hypervisor-artifact-manifest "$MANIFEST" --cloud-hypervisor-preview --build-local\n';
 
-    const result = injectBunJitDisableFlagForGvisorAwf(input);
+      const output = patchLocalBuildCloudHypervisorArtifacts(input);
 
-    expect(result).toContain('awf --env BUN_JSC_useJIT=0 --config');
+      expect(output).toContain('--cloud-hypervisor-artifact-manifest "$MANIFEST"');
+      expect(output).toContain('--cloud-hypervisor-mount-policy workspace-and-tool-cache');
+      expect(output).toContain('AWF_CLOUD_HYPERVISOR_DEVELOPMENT_ALLOW_UNATTESTED_ARTIFACTS: "1"');
+      expect(output).toContain('--cloud-hypervisor-development-allow-unattested-artifacts');
+      for (const artifact of ['binary', 'virtiofsd', 'kernel', 'rootfs', 'supervisor']) {
+        expect(output).toContain(`--cloud-hypervisor-${artifact}-sha256`);
+      }
+      for (const manifestKey of ['cloudHypervisor', 'virtiofsd', 'kernel', 'rootfs', 'supervisor']) {
+        expect(output).toContain(`.artifacts.${manifestKey}.sha256`);
+      }
+    });
+
+    it('is idempotent when the local-build workflow is already patched', () => {
+      const input =
+        '        env:\n' +
+        '          AWF_CLOUD_HYPERVISOR_DEVELOPMENT_ALLOW_UNATTESTED_ARTIFACTS: "1"\n' +
+        '          AWF_REFLECT_ENABLED: 1\n' +
+        'sudo awf --cloud-hypervisor-supervisor "${GH_AW_CLOUD_HYPERVISOR_SUPERVISOR}" ' +
+        '--cloud-hypervisor-binary-sha256 "$DIGEST" --cloud-hypervisor-preview ' +
+        '--cloud-hypervisor-development-allow-unattested-artifacts ' +
+        '--cloud-hypervisor-mount-policy workspace-and-tool-cache --build-local\n';
+
+      expect(patchLocalBuildCloudHypervisorArtifacts(input)).toBe(input);
+    });
   });
 
-  it('does not inject outside gVisor workflows', () => {
-    const input = 'awf --config "${RUNNER_TEMP}/gh-aw/awf-config.json" --tty\n';
+  it('matches an installer that already has a step timeout', () => {
+    const input =
+      '      - name: Install ripgrep\n' +
+      '        timeout-minutes: 5\n' +
+      '        run: bash "${RUNNER_TEMP}/gh-aw/actions/install_ripgrep.sh"\n';
 
-    expect(injectBunJitDisableFlagForGvisorAwf(input)).toBe(input);
+    expect(ripgrepInstallStepRegex.test(input)).toBe(true);
+    ripgrepInstallStepRegex.lastIndex = 0;
   });
 
-  it('is idempotent when the Bun JIT flag is already present', () => {
+  it('matches the fully bounded installer for idempotent replacement', () => {
     const input =
-      'containerRuntime\\":\\"gvisor\\"\n' +
-      'awf --env BUN_JSC_useJIT=0 --config "${RUNNER_TEMP}/gh-aw/awf-config.json" --tty\n';
+      '      - name: Install ripgrep\n' +
+      '        timeout-minutes: 5\n' +
+      '        run: timeout --foreground --kill-after=10s 4m bash "${RUNNER_TEMP}/gh-aw/actions/install_ripgrep.sh"\n';
 
-    expect(injectBunJitDisableFlagForGvisorAwf(input)).toBe(input);
+    expect(ripgrepInstallStepRegex.test(input)).toBe(true);
+    ripgrepInstallStepRegex.lastIndex = 0;
   });
 });
 
@@ -348,9 +459,23 @@ describe('codexConfigTomlHeredocRegex + CODEX_PROXY_ENV_KEY_REGEX', () => {
     expect(result).not.toContain('env_key = "OPENAI_API_KEY"');
     expect(result).toContain('supports_websockets = false');
   });
+
+  it('removes the v0.91.6 JSON env_key from only the openai-proxy provider', () => {
+    const input =
+      "          GH_AW_CODEX_CONFIG_JSON: '" +
+      '{"model_providers":{"openai-proxy":{"base_url":"http://172.30.0.30:10000",' +
+      '"env_key":"CODEX_API_KEY","supports_websockets":false},' +
+      '"other":{"env_key":"OTHER_API_KEY"}}}' +
+      "'\n";
+
+    const result = applyCodexWorkflowPatches(input).content;
+
+    expect(result).not.toContain('"env_key":"CODEX_API_KEY"');
+    expect(result).toContain('"env_key":"OTHER_API_KEY"');
+  });
 });
 
-// ── Session state dir injection and Copy step replacement tests ──────────────
+// ── Session state directory injection tests ─────────────────────────────────
 
 describe('sessionStateDirInjectionRegex', () => {
   beforeEach(() => {
@@ -397,6 +522,48 @@ describe('sessionStateDirInjectionRegex', () => {
   });
 });
 
+describe('sessionStateDirConfigInjectionRegex', () => {
+  const awfConfigInvocation =
+    '            awf --config "${RUNNER_TEMP}/gh-aw/awf-config.json" --container-workdir "${GITHUB_WORKSPACE}" --build-local';
+
+  beforeEach(() => {
+    sessionStateDirConfigInjectionRegex.lastIndex = 0;
+  });
+
+  it('should match the config-file based awf invocation', () => {
+    expect(sessionStateDirConfigInjectionRegex.test(awfConfigInvocation)).toBe(true);
+  });
+
+  it('should NOT match when --session-state-dir is already injected (idempotent)', () => {
+    const input = awfConfigInvocation.replace(
+      'awf-config.json"',
+      `awf-config.json" --session-state-dir ${SESSION_STATE_DIR}`
+    );
+    expect(sessionStateDirConfigInjectionRegex.test(input)).toBe(false);
+  });
+
+  it('should inject --session-state-dir without disturbing other flags', () => {
+    const result = awfConfigInvocation.replace(
+      sessionStateDirConfigInjectionRegex,
+      (match) => `${match} --session-state-dir ${SESSION_STATE_DIR}`
+    );
+    expect(result).toContain(
+      `awf --config "\${RUNNER_TEMP}/gh-aw/awf-config.json" --session-state-dir ${SESSION_STATE_DIR}`
+    );
+    expect(result).toContain('--container-workdir "${GITHUB_WORKSPACE}"');
+    expect(result).toContain('--build-local');
+  });
+
+  it('should inject in all occurrences (global flag)', () => {
+    const input = `${awfConfigInvocation}\n${awfConfigInvocation}\n`;
+    const result = input.replace(
+      sessionStateDirConfigInjectionRegex,
+      (match) => `${match} --session-state-dir ${SESSION_STATE_DIR}`
+    );
+    expect((result.match(/--session-state-dir/g) || []).length).toBe(2);
+  });
+});
+
 describe('legacyApiProxyLogsDirRegex', () => {
   beforeEach(() => {
     legacyApiProxyLogsDirRegex.lastIndex = 0;
@@ -423,53 +590,124 @@ describe('legacyApiProxyLogsDirRegex', () => {
   });
 });
 
-describe('copySessionStateStepRegex', () => {
+describe('copilotCliDaemonCopyStepRegex', () => {
   const ORIGINAL_STEP =
-    '      - name: Copy Copilot session state files to logs\n' +
-    '        if: always()\n' +
-    '        continue-on-error: true\n' +
-    '        run: bash "${RUNNER_TEMP}/gh-aw/actions/copy_copilot_session_state.sh"\n';
+    '      - name: Copy Copilot CLI to daemon-visible path\n' +
+    '        run: |\n' +
+    '          mkdir -p "${RUNNER_TEMP}/gh-aw/bin"\n' +
+    '          COPILOT_SRC="$(command -v copilot)"\n' +
+    '          cp "$COPILOT_SRC" "${RUNNER_TEMP}/gh-aw/bin/copilot"\n' +
+    '          chmod +x "${RUNNER_TEMP}/gh-aw/bin/copilot"\n';
 
-  it('should match the original compiler-generated step', () => {
-    expect(copySessionStateStepRegex.test(ORIGINAL_STEP)).toBe(true);
+  beforeEach(() => {
+    copilotCliDaemonCopyStepRegex.lastIndex = 0;
+  });
+
+  it('should match the compiler-emitted arc-dind copy step', () => {
+    expect(copilotCliDaemonCopyStepRegex.test(ORIGINAL_STEP)).toBe(true);
   });
 
   it('should capture indentation', () => {
-    const match = ORIGINAL_STEP.match(copySessionStateStepRegex);
+    const match = copilotCliDaemonCopyStepRegex.exec(ORIGINAL_STEP);
     expect(match).not.toBeNull();
     expect(match![1]).toBe('      ');
   });
 
   it('should NOT match after replacement (sentinel check)', () => {
-    const replaced = buildCopySessionStateStep('      ');
-    expect(replaced).toContain('SESSION_STATE_SRC=');
-    expect(copySessionStateStepRegex.test(replaced)).toBe(false);
+    const replaced = buildCopilotCliDaemonCopyStep('      ', 'claude');
+    expect(replaced).toContain(copilotCliDaemonCopyStepSentinel);
+    expect(copilotCliDaemonCopyStepRegex.test(replaced)).toBe(false);
   });
 });
 
-describe('buildCopySessionStateStep', () => {
-  it('should emit inline script reading from AWF session-state path', () => {
-    const result = buildCopySessionStateStep('      ');
-    expect(result).toContain(`SESSION_STATE_SRC="${SESSION_STATE_DIR}"`);
-    expect(result).toContain('LOGS_DIR="/tmp/gh-aw/sandbox/agent/logs"');
-    expect(result).toContain('cp -rp "$SESSION_STATE_SRC/." "$LOGS_DIR/session-state/"');
+describe('buildCopilotCliDaemonCopyStep', () => {
+  it('should skip the copy for non-copilot engines', () => {
+    const result = buildCopilotCliDaemonCopyStep('      ', 'claude');
+    expect(result).toContain(
+      'echo "Skipping Copilot CLI binary copy for non-copilot engine: claude" >&2'
+    );
+    expect(result).not.toContain('command -v copilot');
+  });
+
+  it('should keep fail-fast copy behaviour for the copilot engine', () => {
+    const result = buildCopilotCliDaemonCopyStep('      ', 'copilot');
+    expect(result).toContain('COPILOT_SRC="$(command -v copilot 2>/dev/null || true)"');
+    expect(result).toContain('exit 127');
+    expect(result).toContain('cp "$COPILOT_SRC" "${RUNNER_TEMP}/gh-aw/bin/copilot"');
   });
 
   it('should use correct YAML indentation', () => {
-    const result = buildCopySessionStateStep('      ');
-    expect(result).toMatch(/^      - name: Copy Copilot session state files to logs\n/);
+    const result = buildCopilotCliDaemonCopyStep('      ', 'copilot');
+    expect(result).toMatch(/^      - name: Copy Copilot CLI to daemon-visible path\n/);
     expect(result).toContain('        run: |\n');
-    expect(result).toContain('          SESSION_STATE_SRC=');
   });
 
-  it('should be idempotent — sentinel is present in output', () => {
-    const result = buildCopySessionStateStep('      ');
-    expect(result).toContain('SESSION_STATE_SRC=');
+  describe('runtime behavior', () => {
+    let tempDir: string;
+
+    beforeEach(() => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot staging-'));
+    });
+
+    afterEach(() => {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    function runCopy(sourceDir: string) {
+      const [step] = yaml.load(buildCopilotCliDaemonCopyStep('', 'copilot')) as Array<{ run: string }>;
+      return spawnSync('/bin/bash', ['--noprofile', '--norc', '-euo', 'pipefail', '-c', step.run], {
+        env: { RUNNER_TEMP: tempDir, PATH: `${sourceDir}:/usr/bin:/bin` },
+        encoding: 'utf8',
+        timeout: 5000,
+      });
+    }
+
+    it.each([
+      'identical path', 'hard link', 'source symlink', 'destination symlink',
+      'missing destination', 'distinct destination',
+    ])('stages successfully with a %s', kind => {
+      const dest = path.join(tempDir, 'gh-aw/bin/copilot');
+      const source = kind === 'identical path' ? dest : path.join(tempDir, 'bin/copilot');
+      const contents = '#!/bin/bash\nexit 0\n';
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.writeFileSync(source, contents, { mode: 0o755 });
+      if (kind !== 'missing destination') {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+      }
+      if (kind === 'hard link') fs.linkSync(source, dest);
+      if (kind === 'source symlink') {
+        fs.renameSync(source, dest);
+        fs.symlinkSync(dest, source);
+      }
+      if (kind === 'destination symlink') fs.symlinkSync(source, dest);
+      if (kind === 'distinct destination') fs.writeFileSync(dest, 'old binary', { mode: 0o644 });
+
+      const result = runCopy(path.dirname(source));
+
+      expect(result.error).toBeUndefined();
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(fs.readFileSync(dest, 'utf8')).toBe(contents);
+      expect(fs.statSync(dest).mode & 0o111).toBe(0o111);
+    });
+
+    it.each(['missing', 'non-executable'])('fails fast for a %s Copilot CLI', kind => {
+      const sourceDir = path.join(tempDir, 'bin');
+      fs.mkdirSync(sourceDir);
+      if (kind === 'non-executable') {
+        fs.writeFileSync(path.join(sourceDir, 'copilot'), 'not executable', { mode: 0o644 });
+      }
+
+      const result = runCopy(sourceDir);
+
+      expect(result.status).toBe(127);
+      expect(result.stderr).toContain('GitHub Copilot CLI executable not found on PATH after installation');
+      expect(fs.existsSync(path.join(tempDir, 'gh-aw/bin/copilot'))).toBe(false);
+    });
   });
 });
 
-describe('copilotModelOverrideRegex', () => {
-  beforeEach(() => {
+describe('copilotModelOverrideRegex', () => {  beforeEach(() => {
     copilotModelOverrideRegex.lastIndex = 0;
   });
 

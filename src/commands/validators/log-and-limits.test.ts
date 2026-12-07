@@ -48,6 +48,7 @@ function minimalOptions(overrides: Record<string, unknown> = {}): Record<string,
     buildLocal: false,
     agentImage: undefined,
     memoryLimit: '6g',
+    pidsLimit: '1000',
     ...overrides,
   };
 }
@@ -69,10 +70,12 @@ describe('validateLogAndLimits – success paths', () => {
   it('returns defaults for a minimal valid options object', () => {
     const result = validateLogAndLimits(minimalOptions());
     expect(result.logLevel).toBe('info');
-    expect(result.maxEffectiveTokens).toBeUndefined();
     expect(result.maxRuns).toBeUndefined();
     expect(result.maxCacheMisses).toBeUndefined();
+    expect(result.allowedModels).toBeUndefined();
+    expect(result.disallowedModels).toBeUndefined();
     expect(result.memoryLimit).toBe('6g');
+    expect(result.pidsLimit).toBe(1000);
     expect(result.agentImage).toBe('default');
   });
 
@@ -83,38 +86,60 @@ describe('validateLogAndLimits – success paths', () => {
     }
   });
 
-  it('returns valid maxEffectiveTokens as a number', () => {
-    const result = validateLogAndLimits(minimalOptions({ maxEffectiveTokens: '1000' }));
-    expect(result.maxEffectiveTokens).toBe(1000);
-  });
-
   it('returns valid maxRuns as a number', () => {
     const result = validateLogAndLimits(minimalOptions({ maxRuns: 5 }));
     expect(result.maxRuns).toBe(5);
   });
 
+  it.each([-1, '-1', 0, '0'])('normalizes disabled maxAiCredits %s to no cap', (maxAiCredits) => {
+    const exitSpy = spyExit();
+    const result = validateLogAndLimits(minimalOptions({ maxAiCredits }));
+    expect(result.maxAiCredits).toBeUndefined();
+    expect(exitSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([0.5, '0.5', 100, '100'])('preserves positive maxAiCredits %s', (maxAiCredits) => {
+    const result = validateLogAndLimits(minimalOptions({ maxAiCredits }));
+    expect(result.maxAiCredits).toBe(Number(maxAiCredits));
+  });
+
+  it.each([
+    ['20K', 20_000],
+    ['100M', 100_000_000],
+    ['20k', 20_000],
+    ['100m', 100_000_000],
+  ])('normalizes maxAiCredits suffix %s', (maxAiCredits, expected) => {
+    const result = validateLogAndLimits(minimalOptions({ maxAiCredits }));
+    expect(result.maxAiCredits).toBe(expected);
+  });
+
   it('merges configFile and CLI model multipliers, CLI takes precedence', () => {
     const result = validateLogAndLimits(minimalOptions({
-      effectiveTokenModelMultipliers: { 'gpt-4': 2 },
+      modelMultipliers: { 'gpt-4': 2 },
       maxModelMultiplier: 'claude-3:3',
     }));
-    expect(result.effectiveTokenModelMultipliers).toEqual({ 'gpt-4': 2, 'claude-3': 3 });
+    expect(result.modelMultipliers).toEqual({ 'gpt-4': 2, 'claude-3': 3 });
   });
 
   it('returns CLI-only multipliers when no config-file multipliers are present', () => {
     const result = validateLogAndLimits(minimalOptions({ maxModelMultiplier: 'gpt-4:1.5' }));
-    expect(result.effectiveTokenModelMultipliers).toEqual({ 'gpt-4': 1.5 });
+    expect(result.modelMultipliers).toEqual({ 'gpt-4': 1.5 });
   });
 
-  it('returns undefined effectiveTokenModelMultipliers when neither source is set', () => {
+  it('returns undefined modelMultipliers when neither source is set', () => {
     const result = validateLogAndLimits(minimalOptions());
-    expect(result.effectiveTokenModelMultipliers).toBeUndefined();
+    expect(result.modelMultipliers).toBeUndefined();
   });
 
   it('returns valid memoryLimit string', () => {
     (parseMemoryLimit as jest.Mock).mockReturnValue({ value: '2g' });
     const result = validateLogAndLimits(minimalOptions());
     expect(result.memoryLimit).toBe('2g');
+  });
+
+  it('returns valid pidsLimit number', () => {
+    const result = validateLogAndLimits(minimalOptions({ pidsLimit: '2000' }));
+    expect(result.pidsLimit).toBe(2000);
   });
 
   it('logs info message for custom agent image with buildLocal', () => {
@@ -145,26 +170,37 @@ describe('validateLogAndLimits – success paths', () => {
     const result = validateLogAndLimits(minimalOptions({ modelAliases: aliases }));
     expect(result.modelAliases).toEqual(aliases);
   });
+
+  it('passes allowedModels/disallowedModels through', () => {
+    const result = validateLogAndLimits(minimalOptions({
+      allowedModels: ['gpt-5.6-sol'],
+      disallowedModels: ['gpt-5.6-luna'],
+    }));
+    expect(result.allowedModels).toEqual(['gpt-5.6-sol']);
+    expect(result.disallowedModels).toEqual(['gpt-5.6-luna']);
+  });
 });
 
 describe('logAndLimitsTestHelpers', () => {
   it('validates model multiplier options in isolation', () => {
     const result = logAndLimitsTestHelpers.validateModelMultiplierOptions({
       modelAliases: { fast: ['gpt-4.1-mini'] },
-      maxEffectiveTokens: '1000',
+      allowedModels: ['gpt-5.6-sol'],
+      disallowedModels: ['gpt-5.6-luna'],
       maxAiCredits: '2.5',
-      effectiveTokenDefaultModelMultiplier: '1.25',
-      effectiveTokenModelMultipliers: { 'gpt-4': 2 },
+      defaultModelMultiplier: '1.25',
+      modelMultipliers: { 'gpt-4': 2 },
       maxModelMultiplier: 'gpt-4:3,claude-3:4',
       maxModelMultiplierCap: '5',
     });
 
     expect(result).toEqual({
       modelAliases: { fast: ['gpt-4.1-mini'] },
-      maxEffectiveTokens: 1000,
+      allowedModels: ['gpt-5.6-sol'],
+      disallowedModels: ['gpt-5.6-luna'],
       maxAiCredits: 2.5,
-      effectiveTokenModelMultipliers: { 'gpt-4': 3, 'claude-3': 4 },
-      effectiveTokenDefaultModelMultiplier: 1.25,
+      modelMultipliers: { 'gpt-4': 3, 'claude-3': 4 },
+      defaultModelMultiplier: 1.25,
       maxModelMultiplierCap: 5,
     });
   });
@@ -190,39 +226,38 @@ describe('validateLogAndLimits – validation failures', () => {
     expect(() => validateLogAndLimits(minimalOptions({ logLevel: 'verbose' }))).toThrow('process.exit called');
   });
 
-  it('exits when maxEffectiveTokens is not a positive integer (non-integer)', () => {
+  it.each([
+    -2,
+    '-2',
+    -0.5,
+    '-0.5',
+    'abc',
+    '',
+    ' ',
+    '20.5K',
+    '0K',
+    '10000000000000000M',
+    '1e309',
+    NaN,
+    Infinity,
+    'Infinity',
+    null,
+    true,
+  ])(
+    'exits when maxAiCredits is invalid (%s)', (maxAiCredits) => {
+      spyExit();
+      expect(() => validateLogAndLimits(minimalOptions({ maxAiCredits }))).toThrow('process.exit called');
+    },
+  );
+
+  it('exits when defaultModelMultiplier is zero', () => {
     spyExit();
-    expect(() => validateLogAndLimits(minimalOptions({ maxEffectiveTokens: '1.5' }))).toThrow('process.exit called');
+    expect(() => validateLogAndLimits(minimalOptions({ defaultModelMultiplier: 0 }))).toThrow('process.exit called');
   });
 
-  it('exits when maxEffectiveTokens is zero', () => {
+  it('exits when defaultModelMultiplier is negative', () => {
     spyExit();
-    expect(() => validateLogAndLimits(minimalOptions({ maxEffectiveTokens: 0 }))).toThrow('process.exit called');
-  });
-
-  it('exits when maxEffectiveTokens is negative', () => {
-    spyExit();
-    expect(() => validateLogAndLimits(minimalOptions({ maxEffectiveTokens: -1 }))).toThrow('process.exit called');
-  });
-
-  it('exits when maxAiCredits is zero', () => {
-    spyExit();
-    expect(() => validateLogAndLimits(minimalOptions({ maxAiCredits: 0 }))).toThrow('process.exit called');
-  });
-
-  it('exits when maxAiCredits is negative', () => {
-    spyExit();
-    expect(() => validateLogAndLimits(minimalOptions({ maxAiCredits: -5 }))).toThrow('process.exit called');
-  });
-
-  it('exits when effectiveTokenDefaultModelMultiplier is zero', () => {
-    spyExit();
-    expect(() => validateLogAndLimits(minimalOptions({ effectiveTokenDefaultModelMultiplier: 0 }))).toThrow('process.exit called');
-  });
-
-  it('exits when effectiveTokenDefaultModelMultiplier is negative', () => {
-    spyExit();
-    expect(() => validateLogAndLimits(minimalOptions({ effectiveTokenDefaultModelMultiplier: -1 }))).toThrow('process.exit called');
+    expect(() => validateLogAndLimits(minimalOptions({ defaultModelMultiplier: -1 }))).toThrow('process.exit called');
   });
 
   it('exits when maxModelMultiplierCap is zero', () => {
@@ -275,6 +310,11 @@ describe('validateLogAndLimits – validation failures', () => {
     spyExit();
     (parseMemoryLimit as jest.Mock).mockReturnValue({ error: 'Invalid --memory-limit value "invalid-memory".' });
     expect(() => validateLogAndLimits(minimalOptions())).toThrow('process.exit called');
+  });
+
+  it('exits when pidsLimit has an invalid format', () => {
+    spyExit();
+    expect(() => validateLogAndLimits(minimalOptions({ pidsLimit: 'invalid-pids' }))).toThrow('process.exit called');
   });
 
   it('exits when a custom agentImage is given without --build-local', () => {

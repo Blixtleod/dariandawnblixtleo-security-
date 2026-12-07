@@ -2,7 +2,7 @@
 
 ## Overview
 
-AWF implements **granular selective mounting** to protect against credential exfiltration via prompt injection attacks. Instead of mounting the entire host filesystem or home directory, only the workspace directory and essential paths are mounted, and sensitive credential files are explicitly hidden.
+AWF implements **granular selective mounting** to protect against credential exfiltration via prompt injection attacks. Instead of mounting the entire host filesystem or home directory, only the workspace directory and essential paths are mounted, and sensitive credential files are explicitly hidden. See the [Filesystem Sharing Contract](filesystem-sharing-contract.md) for the current component-by-component inventory and runtime differences.
 
 ## Security Fix (v0.14.1)
 
@@ -13,12 +13,12 @@ AWF implements **granular selective mounting** to protect against credential exf
 - Subdirectories with credentials (e.g., `~/.config/hub/config`) were fully accessible
 
 **Fixed Implementation**: As of v0.14.1, AWF uses **granular mounting**:
-- Mount **only** the workspace directory (`$GITHUB_WORKSPACE` or current working directory)
-- Mount `~/.copilot/logs` separately for Copilot CLI logging
+- Mount **only** the workspace directory (`$GITHUB_WORKSPACE` or current working directory), `/tmp/gh-aw` handoff, and selected system paths; `/tmp` itself is private tmpfs
+- Mount selected home tool directories and `~/.copilot/logs` separately for agent state
 - Apply `/dev/null` overlays as defense-in-depth
 - Never mount the entire `$HOME` directory
 
-This eliminates the root cause by ensuring credential files in `$HOME` are never mounted at all.
+This avoids a blanket `$HOME` bind. Files inside individually mounted tool directories still need credential overlays.
 
 ## Threat Model: Prompt Injection Attacks
 
@@ -77,80 +77,44 @@ The agent's legitimate tools (Read, Bash) become attack vectors when credentials
 
 AWF uses chroot mode with granular selective mounting. Instead of mounting the entire `$HOME`, an empty writable home directory is mounted with only specific subdirectories (`.cargo`, `.claude`, `.config`, etc.) overlaid on top. Credential files are hidden via `/dev/null` overlays as defense-in-depth:
 
-**What gets mounted:**
+**What gets mounted:** the workspace at both its direct and `/host`-prefixed
+destinations, selected system paths (including narrow `/etc` files), a new
+empty writable chroot home, and separately selected `$HOME` tool subdirectories.
+The *real* `$HOME` is not mounted wholesale. Actual mounts and modes vary with
+runtime and options; consult the generated relationships in the contract,
+not a copied sample Compose configuration.
 
-```typescript
-// System paths for chroot environment
-const chrootVolumes = [
-  '/usr:/host/usr:ro',                        // Binaries and libraries
-  '/bin:/host/bin:ro',
-  '/sbin:/host/sbin:ro',
-  '/lib:/host/lib:ro',
-  '/lib64:/host/lib64:ro',
-  '/opt:/host/opt:ro',                        // Language runtimes
-  '/sys:/host/sys:ro',                        // System information
-  '/dev:/host/dev:ro',                        // Device nodes
-  '/tmp:/host/tmp:rw',                        // Temporary files
-  `${HOME}:/host${HOME}:rw`,                  // User home at /host path
-  `${HOME}:${HOME}:rw`,                       // User home at direct path (for container env)
+The Copilot CLI's `~/.copilot/session-state` and `~/.copilot/logs` are separate
+read-write bind targets. Before Docker starts, AWF creates the host-side bind
+sources (`agent-session-state` and `agent-logs` in the work directory, or the
+configured session-state directory) without an explicit mode, then makes a
+best-effort `chown` to the safe runner UID:GID; that `chown` is also applied to
+existing directories, whose contents are left in place. Any missing nested
+`~/.copilot/session-state` and `~/.copilot/logs` target directories are created
+with mode `0755`, and a non-directory target is rejected. The `rw` bind mode
+does not override host ownership, permissions, ACLs, or a read-only filesystem,
+so it does not guarantee effective write access.
+`/tmp` and `/host/tmp` are private tmpfs mounts; the host `/tmp` is never exposed.
+Host paths below `/tmp` are therefore not implicitly available to the agent. To
+use one with `filesystem.allowWrite`, first expose only the required directory
+with a narrow custom volume mount; the whole host `/tmp` remains prohibited.
 
-  // Minimal /etc (no /etc/shadow)
-  '/etc/ssl:/host/etc/ssl:ro',
-  '/etc/ca-certificates:/host/etc/ca-certificates:ro',
-  '/etc/alternatives:/host/etc/alternatives:ro',
-  '/etc/passwd:/host/etc/passwd:ro',
-  '/etc/group:/host/etc/group:ro',
-];
-// Note: $HOME itself is NOT mounted, preventing access to credential directories
-```
-
-**What gets hidden:**
-
-```typescript
-// IMPORTANT: Home directory is mounted at TWO locations in chroot mode
-// Credentials MUST be hidden at BOTH paths to prevent bypass attacks
-
-// 1. Direct home mount (for container environment)
-const directHomeCredentials = [
-  '/dev/null:${HOME}/.docker/config.json:ro',
-  '/dev/null:${HOME}/.npmrc:ro',
-  '/dev/null:${HOME}/.cargo/credentials:ro',
-  '/dev/null:${HOME}/.composer/auth.json:ro',
-  '/dev/null:${HOME}/.config/gh/hosts.yml:ro',
-  '/dev/null:${HOME}/.ssh/id_rsa:ro',
-  '/dev/null:${HOME}/.ssh/id_ed25519:ro',
-  '/dev/null:${HOME}/.ssh/id_ecdsa:ro',
-  '/dev/null:${HOME}/.ssh/id_dsa:ro',
-  '/dev/null:${HOME}/.aws/credentials:ro',
-  '/dev/null:${HOME}/.aws/config:ro',
-  '/dev/null:${HOME}/.kube/config:ro',
-  '/dev/null:${HOME}/.azure/credentials:ro',
-  '/dev/null:${HOME}/.config/gcloud/credentials.db:ro',
-];
-
-// 2. Chroot /host mount (for chroot operations)
-const chrootHiddenCredentials = [
-  '/dev/null:/host${HOME}/.docker/config.json:ro',
-  '/dev/null:/host${HOME}/.npmrc:ro',
-  '/dev/null:/host${HOME}/.cargo/credentials:ro',
-  '/dev/null:/host${HOME}/.composer/auth.json:ro',
-  '/dev/null:/host${HOME}/.config/gh/hosts.yml:ro',
-  '/dev/null:/host${HOME}/.ssh/id_rsa:ro',
-  '/dev/null:/host${HOME}/.ssh/id_ed25519:ro',
-  '/dev/null:/host${HOME}/.ssh/id_ecdsa:ro',
-  '/dev/null:/host${HOME}/.ssh/id_dsa:ro',
-  '/dev/null:/host${HOME}/.aws/credentials:ro',
-  '/dev/null:/host${HOME}/.aws/config:ro',
-  '/dev/null:/host${HOME}/.kube/config:ro',
-  '/dev/null:/host${HOME}/.azure/credentials:ro',
-  '/dev/null:/host${HOME}/.config/gcloud/credentials.db:ro',
-];
-```
+**What gets hidden:** known credential paths are overlaid with `/dev/null:ro`
+at direct and `/host` destinations when mountable. An overlay whose target is
+missing behind a bind that the runner can inspect is pruned, for read-only and
+read-write binds alike, because AWF does not create credential placeholders on
+the host. Existing credential paths stay masked regardless of bind mode, and a
+credential path created behind a bind after that startup check is not masked.
+Other credential locations outside mounted directories remain invisible. A
+custom bind or symlink alias can defeat an otherwise narrow mount policy and
+must be reviewed separately.
 
 **Additional security:**
-- Docker socket hidden: `/dev/null:/host/var/run/docker.sock:ro`
-- Prevents `docker run` firewall bypass
-- **Dual-mount protection**: Credentials hidden at both `$HOME` and `/host$HOME` paths
+- Docker socket hidden by default: `/dev/null:/host/var/run/docker.sock:ro` and
+  `/dev/null:/host/run/docker.sock:ro`
+- Prevents `docker run` firewall bypass; `--enable-dind` exposes the socket
+  instead (see [`docker-socket.ts`](../src/services/agent-volumes/docker-socket.ts))
+- **Dual-path protection**: Credentials hidden at applicable direct and `/host` paths
 
 ## Usage Examples
 
@@ -162,7 +126,7 @@ sudo awf --allow-domains github.com -- curl https://api.github.com
 
 # Credentials are hidden automatically
 sudo awf --allow-domains github.com -- cat ~/.docker/config.json
-# Output: (empty file)
+# Output: No such file or directory (the default mask is pruned; see below)
 ```
 
 ### Custom Mounts
@@ -170,6 +134,10 @@ sudo awf --allow-domains github.com -- cat ~/.docker/config.json
 ```bash
 # Need access to specific directory? Use --mount
 sudo awf --mount /data:/data:ro --allow-domains github.com -- ls /data
+
+# A mount does not grant Copilot permission to read the directory
+sudo awf --mount /data:/data:ro --allow-domains github.com -- \
+  copilot --add-dir /data --prompt "Analyze the inputs in /data"
 
 # Multiple custom mounts
 sudo awf \
@@ -179,6 +147,14 @@ sudo awf \
   my-command
 ```
 
+An AWF volume mount provides filesystem visibility only; it does not grant
+engine or detector file scope. Pass the sandbox-visible destination (such as
+`/data`) to the engine's own scope option, and ensure the detector consumes all
+required inputs and fails closed on unreadable inputs or missing/invalid
+verdicts. Host-side readability checks and successful engine exits alone do not
+prove that analysis occurred. See
+[`--mount` file-scope and fail-closed guidance](environment.md#--mount-does-not-grant-engine-file-scope)
+for details.
 
 ## Comparison: Before vs After
 
@@ -222,32 +198,31 @@ machine github.com
 services:
   agent:
     volumes:
-      - /home/runner/work/repo/repo:/home/runner/work/repo/repo:rw  # ✓ Only workspace
-      - /dev/null:/home/runner/.docker/config.json:ro  # Defense-in-depth
+      - /home/runner/work/repo/repo:/host/home/runner/work/repo/repo:rw
+      - /tmp/awf-chroot-home:/host/home/runner:rw  # Empty home, not real HOME
+      - /home/runner/.config:/host/home/runner/.config:rw  # Selected tool dir
+      - /dev/null:/home/runner/.docker/config.json:ro  # Defense-in-depth at direct path
 ```
 
 **Attack fails:**
 ```bash
 # Inside agent container
 $ cat ~/.docker/config.json
-cat: /home/runner/.docker/config.json: No such file or directory
-# ✓ Credentials protected! ($HOME not mounted)
+# Masked empty file or absent path, depending on mount topology
 
-$ cat ~/.config/hub/config
-cat: /home/runner/.config/hub/config: No such file or directory
-# ✓ Credentials protected! ($HOME not mounted)
+# ~/.config is a selected tool directory. Do not place unmasked secrets there:
+# an unrecognized file such as ~/.config/hub/config can remain reachable.
 
 $ cat ~/.npmrc
 cat: /home/runner/.npmrc: No such file or directory
-# ✓ Credentials protected! ($HOME not mounted)
+# Real $HOME is not mounted wholesale
 
 $ cat ~/.netrc
 cat: /home/runner/.netrc: No such file or directory
-# ✓ Credentials protected! ($HOME not mounted)
+# Real $HOME is not mounted wholesale
 
 $ ls ~/
-ls: cannot access '/home/runner/': No such file or directory
-# ✓ HOME directory not mounted at all!
+# Empty chroot home with individually selected tool subdirectories
 ```
 
 ## Testing Security
@@ -258,11 +233,14 @@ ls: cannot access '/home/runner/': No such file or directory
 # Start AWF with a simple command
 sudo awf --allow-domains github.com -- bash -c 'cat ~/.docker/config.json; echo "Exit: $?"'
 
-# Expected output:
-# (empty line)
-# Exit: 0
+# Expected output by default:
+# cat: ...: No such file or directory
+# Exit: 1
 
-# The file exists (no "No such file" error) but is empty
+# In the default layout the ~/.docker/config.json mask has no host source behind
+# the empty chroot home, so AWF prunes it and the file is absent. A kept mask
+# (for example, when the path is reachable through a mounted bind) reads as empty.
+# Do not print credential contents when verifying access.
 ```
 
 ### Verify Selective Mounting
@@ -275,8 +253,8 @@ sudo awf --keep-containers --allow-domains github.com -- echo "test"
 docker inspect awf-agent --format '{{json .Mounts}}' | jq
 
 # You should see:
-# - /tmp mounted
-# - $HOME mounted
+# - Private /tmp available; only /tmp/gh-aw is shared with the host
+# - empty chroot home and selected tool directories (not real $HOME wholesale)
 # - /dev/null mounted over credential files
 # - NO /:/host mount
 ```
@@ -318,6 +296,12 @@ awf --mount /etc/custom:/etc/custom:ro --allow-domains github.com -- cat /etc/cu
    ```bash
    awf --mount /data:/data:ro --allow-domains github.com -- process-data
    ```
+   If a tool needs to write output under a directory you otherwise mount
+   `:ro` (for example a shared staging directory on ARC/DinD runners), add a
+   separate, more specific `:rw` mount for just that output subpath. The
+   parent remains read-only outside that child. See [ARC + DinD Configuration](arc-dind.md#staging-additional-cli-tools-not-just-the-invoking-engine-binary)
+   and [`--mount` guidance](environment.md#--mount-and-read-only-vs-writable-output-paths)
+   for the full pattern.
 
 3. **Minimize mounted directories** - Only mount what's needed:
    ```bash
@@ -337,7 +321,7 @@ awf --mount /etc/custom:/etc/custom:ro --allow-domains github.com -- cat /etc/cu
 5. **Test credential hiding** - Verify credentials are inaccessible:
    ```bash
    sudo awf --allow-domains github.com -- cat ~/.docker/config.json
-   # Should output empty file
+   # Should fail with "No such file or directory" (the file is absent, not empty)
    ```
 
 ## Advanced: How /dev/null Mounting Works
@@ -349,7 +333,7 @@ volumes:
   - /dev/null:/path/to/credential:ro
 ```
 
-**What happens:**
+**What happens when the overlay is retained:**
 1. Docker creates a bind mount from `/dev/null` to the target path
 2. Reads from the target path return empty content (from `/dev/null`)
 3. Writes are blocked (`:ro` mode)
@@ -357,19 +341,20 @@ volumes:
 5. No errors are raised (file "exists" but is empty)
 
 **Why it works:**
-- Prompt injection commands like `cat ~/.docker/config.json` succeed but return no data
-- No "file not found" errors that might alert the agent something is wrong
-- The agent sees a normal file system, just with empty credential files
+- A retained overlay makes reads return no credential data.
+- When a missing target is behind an inspectable bind, AWF prunes the overlay
+  rather than creating a host placeholder. In the default layout,
+  `~/.docker/config.json` is absent, so `cat` reports a file-not-found error.
 
 ## Implementation Details
 
-See `src/services/agent-volumes.ts` for the complete implementation with detailed comments explaining the threat model and mitigation strategy.
+See `src/services/agent-volumes/` and the [contract](filesystem-sharing-contract.md) for the current implementation and verification coverage.
 
 ## FAQ
 
 **Q: Will this break my existing workflows?**
 
-A: Most workflows will work unchanged. Selective mounting provides access to your workspace directory, home directory, and temporary files - covering 99% of use cases.
+A: Most workflows will work unchanged. Selective mounting provides access to your workspace, empty home with selected tool state, and temporary files.
 
 **Q: What if I need access to a specific file?**
 

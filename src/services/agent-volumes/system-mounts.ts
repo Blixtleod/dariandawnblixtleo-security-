@@ -1,3 +1,5 @@
+import { systemDirectories } from '../../config/mount-policy';
+
 function normalizeChrootBinariesSourcePath(chrootBinariesSourcePath?: string): string | undefined {
   if (!chrootBinariesSourcePath) {
     return undefined;
@@ -15,26 +17,15 @@ export function buildSystemMounts(
   chrootBinariesSourcePath?: string,
   useSysroot = false
 ): string[] {
+  // Read-only system directories come from the central mount policy. /sys and
+  // /dev are always ro; /dev/null is re-added rw so chrooted tools can write to
+  // it. The sysroot variant (arc-dind) omits /usr,/bin,/lib,… because the
+  // sysroot volume already provides them.
+  const systemDirMounts = systemDirectories(useSysroot).map((dir) => `${dir}:/host${dir}:ro`);
   const mounts = [
-    ...(useSysroot
-      ? [
-        '/sys:/host/sys:ro',
-        '/dev:/host/dev:ro',
-        '/dev/null:/host/dev/null:rw',
-      ]
-      : [
-        '/usr:/host/usr:ro',
-        '/bin:/host/bin:ro',
-        '/sbin:/host/sbin:ro',
-        '/lib:/host/lib:ro',
-        '/lib64:/host/lib64:ro',
-        '/opt:/host/opt:ro',
-        '/sys:/host/sys:ro',
-        '/dev:/host/dev:ro',
-        '/dev/null:/host/dev/null:rw',
-      ]),
+    ...systemDirMounts,
+    '/dev/null:/host/dev/null:rw',
     `${workspaceDir}:/host${workspaceDir}:rw`,
-    '/tmp:/host/tmp:rw',
   ];
 
   const normalizedBinariesPath = normalizeChrootBinariesSourcePath(chrootBinariesSourcePath);
@@ -43,8 +34,8 @@ export function buildSystemMounts(
     // always create the mount-point directory. /host/usr is mounted read-only, so
     // Docker cannot mkdir /host/usr/local/bin after that parent mount is applied —
     // which fails in DinD/ARC setups where the staged /usr tree lacks local/bin.
-    // /host/tmp is mounted read-write (/tmp:/host/tmp:rw), so subdirectory creation
-    // always succeeds regardless of the host's staged /tmp content.
+    // /host/tmp is a private writable tmpfs, so subdirectory creation does not
+    // depend on the host's staged /tmp content.
     // entrypoint.sh detects /host/tmp/awf-runner-bin and adds /tmp/awf-runner-bin
     // to the chroot PATH automatically.
     mounts.push(`${normalizedBinariesPath}:/host/tmp/awf-runner-bin:ro`);

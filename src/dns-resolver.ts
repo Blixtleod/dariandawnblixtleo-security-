@@ -1,11 +1,42 @@
 import * as fs from 'fs';
 import { isIP } from 'net';
 import { logger as defaultLogger } from './logger';
+import { DEFAULT_DNS_SERVERS } from './config/network-policy';
 
 type Logger = typeof defaultLogger;
 
-/** Fallback when no usable resolvers are detected on the host */
-export const DEFAULT_DNS_SERVERS = ['8.8.8.8', '8.8.4.4'];
+/**
+ * Fallback when no usable resolvers are detected on the host.
+ * Centralized in src/config/sandbox-network-policy.json and re-exported here so
+ * existing import sites keep working unchanged.
+ */
+export { DEFAULT_DNS_SERVERS };
+
+/**
+ * Preserves DNS servers for use in network-isolation (topology) mode.
+ *
+ * The runner's resolver list is an operator-controlled network setting. In
+ * enterprise and cloud environments those resolvers may be private,
+ * virtual-network-specific, or otherwise intentionally not globally routable.
+ * A resolver not being publicly portable does not make it invalid for the
+ * runner's Docker topology.
+ *
+ * Do not silently replace detected resolvers with public defaults here. Fallback
+ * to DEFAULT_DNS_SERVERS only belongs in host DNS detection when no resolver can
+ * be detected at all.
+ *
+ * @param servers - The resolved DNS server list (from --dns-servers or auto-detection).
+ * @param logger  - Optional logger for diagnostic output.
+ * @returns The DNS servers AWF should pass through to Squid and containers.
+ */
+export async function filterForNetworkIsolation(
+  servers: string[],
+  logger?: Logger
+): Promise<string[]> {
+  const log = logger ?? defaultLogger;
+  log.debug(`Network-isolation: preserving DNS server(s): ${servers.join(', ')}`);
+  return [...servers];
+}
 
 /**
  * Paths to try for resolv.conf, in priority order.

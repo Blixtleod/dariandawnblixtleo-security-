@@ -2,25 +2,45 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 const workflowsDir = path.resolve(__dirname, '../../.github/workflows');
-const smokeGvisorClaudeLockPath = path.join(workflowsDir, 'smoke-gvisor-claude.lock.yml');
+const smokeGvisorClaudeLockPath = path.resolve(__dirname, '../../.github/disabled-workflows/smoke-gvisor-claude.lock.yml');
 
-describe('smoke gVisor Claude workflow', () => {
-  it('disables Bun JIT in the gVisor Claude smoke workflow', () => {
+describe('disabled gVisor and Docker SBX workflows', () => {
+  it.each([
+    'sbx-gvisor-doc-updater',
+    'sbx-rollout-monitor',
+    'smoke-gvisor',
+    'smoke-gvisor-build-test',
+    'smoke-gvisor-claude',
+    'smoke-gvisor-codex',
+    'smoke-playwright-gvisor',
+  ])('keeps %s out of active workflows', workflow => {
+    expect(fs.existsSync(path.join(workflowsDir, `${workflow}.md`))).toBe(false);
+    expect(fs.existsSync(path.join(workflowsDir, `${workflow}.lock.yml`))).toBe(false);
+    expect(fs.existsSync(path.resolve(workflowsDir, `../disabled-workflows/${workflow}.md`))).toBe(true);
+    expect(fs.existsSync(path.resolve(workflowsDir, `../disabled-workflows/${workflow}.lock.yml`))).toBe(true);
+  });
+
+  it.each(['test-gvisor-compat', 'test-gvisor-firewall-comparison'])(
+    'keeps %s manual workflow out of active workflows',
+    workflow => {
+      expect(fs.existsSync(path.join(workflowsDir, `${workflow}.yml`))).toBe(false);
+      expect(fs.existsSync(path.resolve(workflowsDir, `../disabled-workflows/${workflow}.yml`))).toBe(true);
+    }
+  );
+
+  it('does not need --env BUN_JSC_useJIT=0 in the lock file (AWF injects it at runtime)', () => {
     const lock = fs.readFileSync(smokeGvisorClaudeLockPath, 'utf-8');
 
-    // BUN_JSC_useJIT=0 must be passed to the AWF command so JavaScriptCore runs
-    // in interpreter mode. This avoids the SIGSEGV/SIGABRT failures observed when
-    // Claude Code's Bun runtime enables JIT in this gVisor workflow.
-    // Reference for the option: https://github.com/oven-sh/bun/issues/22901
-    expect(lock).toContain('BUN_JSC_useJIT=0');
-    expect(lock).toContain('--env BUN_JSC_useJIT=0');
+    // BUN_JSC_useJIT=0 is now injected automatically by AWF when it detects
+    // Claude running under gVisor (see tool-specific-environment.ts).
+    // The lock file should NOT contain the flag — if it does, the postprocess
+    // workaround was not fully removed.
+    expect(lock).not.toContain('--env BUN_JSC_useJIT=0');
   });
 
   it('uses gVisor container runtime', () => {
     const lock = fs.readFileSync(smokeGvisorClaudeLockPath, 'utf-8');
 
-    // The awf-config.json is embedded in the lock file as escaped JSON in a YAML string.
-    // containerRuntime is set inside the container config object.
-    expect(lock).toContain('containerRuntime\\":\\"gvisor\\"');
+    expect(lock).toContain('awf --container-runtime gvisor --config');
   });
 });

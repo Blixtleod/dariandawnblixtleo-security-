@@ -4,13 +4,10 @@
  * AWF API Proxy — Model-to-API Endpoint Mapping
  *
  * Loads the model-api-mapping.json reference file and exposes it for
- * the /reflect management endpoint. This mapping documents which API
- * endpoints each model family supports (e.g. responses-only vs
- * chat/completions vs both).
+ * the /reflect management endpoint and the routing eligibility catalogue.
  *
- * The mapping is informational — it does not alter proxy routing behavior.
- * Consumers (e.g. SDK drivers, harness scripts) can query /reflect to
- * determine the correct endpoint for a given model.
+ * Maintained routing metadata informs model eligibility and candidate
+ * construction. Consumers can also query /reflect for model endpoint details.
  */
 
 const fs = require('fs');
@@ -85,20 +82,110 @@ function lookupModelEndpoints(model, provider) {
 
   for (const prov of providers) {
     if (!prov || !Array.isArray(prov.models)) continue;
+    // Exact reviewed protocols supplement legacy family mappings, never broaden them.
+    const protocols = provider && prov.modelProtocols && Object.hasOwn(prov.modelProtocols, model)
+      ? prov.modelProtocols[model] : undefined;
+    const supported = (protocols || []).filter(item => item.support.state === 'supported')
+      .map(item => item.protocol);
     for (const entry of prov.models) {
       if (!entry.patterns) continue;
       for (const pattern of entry.patterns) {
         if (matchesGlobPattern(model, pattern)) {
           return {
             family: entry.family,
-            endpoints: entry.endpoints,
+            endpoints: [...new Set([...entry.endpoints, ...supported])],
             notes: entry.notes || '',
+            ...(protocols ? { protocols } : {}),
           };
         }
       }
     }
+    if (protocols) return {
+      family: model, endpoints: supported, protocols, notes: 'Exact provider-qualified protocol evidence.',
+    };
   }
   return null;
+}
+
+function isNativeMaintainedEndpointScope(provider, scope) {
+  const channel = provider === 'copilot' ? 'copilot-api' : 'native-api';
+  return scope?.deployment === undefined && (scope?.channel === undefined || scope.channel === channel);
+}
+
+function lookupExactModelEndpoints(model, provider) {
+  if (!_mapping || !model || !provider) return null;
+  const prov = _mapping.providers?.[provider];
+  if (!prov || !prov.modelProtocols || !Object.hasOwn(prov.modelProtocols, model)) return null;
+  const protocols = prov.modelProtocols[model];
+  if (!Array.isArray(protocols)) return null;
+  const supported = protocols
+    .filter(item => item?.support?.state === 'supported')
+    .map(item => item.protocol);
+  const contextWindowTokens = prov.modelContextWindows?.[model];
+  return {
+    family: model,
+    endpoints: supported,
+    protocols,
+    ...(Number.isInteger(contextWindowTokens) ? { contextWindowTokens } : {}),
+    notes: 'Exact provider-qualified protocol evidence.',
+  };
+}
+
+function lookupExactModelProtocolToolCalls(model, provider, protocol) {
+  const exact = lookupExactModelEndpoints(model, provider);
+  if (!exact || !protocol) return 'unknown';
+  const mappingProtocol = protocol === 'chat-completions'
+    ? 'chat_completions'
+    : (protocol === 'generate-content' ? 'generate_content' : protocol);
+  const fact = exact.protocols.find(
+    item => item?.protocol === mappingProtocol && item?.support?.state === 'supported',
+  );
+  return fact?.features?.tool_calls?.state || 'unknown';
+}
+
+function lookupModelProtocol(model, provider, protocol) {
+  const records = _mapping?.providers?.[provider]?.modelProtocols;
+  const fact = records && Object.hasOwn(records, model)
+    ? records[model].find(item => item.protocol === protocol) : undefined;
+  return fact || { protocol, support: { state: 'unknown' } };
+}
+
+function lookupModelRoutingMetadata(model, provider) {
+  if (!_mapping || !model || !provider) return null;
+  const providerMapping = _mapping.providers?.[provider];
+  if (!providerMapping || !Array.isArray(providerMapping.models)) return null;
+
+  const matching = providerMapping.models
+    .filter(entry => entry.routing)
+    .flatMap(entry => (entry.routingPatterns || entry.patterns || [])
+      .filter(pattern => matchesGlobPattern(model, pattern))
+      .map(pattern => ({ entry, pattern })))
+    .sort((left, right) => right.pattern.length - left.pattern.length);
+  const entry = matching[0]?.entry;
+  const routing = entry?.routing;
+  if (!routing) return null;
+
+  return {
+    family: entry.family,
+    endpoints: [...entry.endpoints],
+    reasoningEfforts: [...routing.reasoningEfforts],
+    ...(routing.contextWindowTokens === undefined ? {} : { contextWindowTokens: routing.contextWindowTokens }),
+    ...(routing.reasoningMode === undefined ? {} : { reasoningMode: routing.reasoningMode }),
+    ...(routing.defaultEffort === undefined ? {} : { defaultEffort: routing.defaultEffort }),
+  };
+}
+
+const AGENT_MAPPING_ENDPOINTS = new Set(['chat_completions', 'responses', 'messages', 'generate_content']);
+
+function hasExactModelEndpointEvidence(model, provider) {
+  const exact = lookupExactModelEndpoints(model, provider);
+  return Array.isArray(exact?.endpoints) &&
+    exact.endpoints.some(endpoint => AGENT_MAPPING_ENDPOINTS.has(endpoint));
+}
+
+function isFamilyPatternOnlyEndpoint(model, provider) {
+  if (!model || !provider) return false;
+  return lookupModelEndpoints(model, provider) !== null && !hasExactModelEndpointEvidence(model, provider);
 }
 
 /**
@@ -139,7 +226,14 @@ function getModelApiMappingReflect() {
 module.exports = {
   getModelApiMapping,
   getModelApiMappingReflect,
+  hasExactModelEndpointEvidence,
+  isNativeMaintainedEndpointScope,
+  isFamilyPatternOnlyEndpoint,
+  lookupExactModelEndpoints,
+  lookupExactModelProtocolToolCalls,
   lookupModelEndpoints,
+  lookupModelProtocol,
+  lookupModelRoutingMetadata,
   loadMapping,
   matchesGlobPattern,
 };

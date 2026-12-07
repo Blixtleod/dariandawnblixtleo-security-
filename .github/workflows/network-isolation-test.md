@@ -3,10 +3,14 @@ description: Network Isolation Test - Minimal manual smoke test for the experime
 on:
   workflow_dispatch:
 permissions:
+  copilot-requests: write
   contents: read
+model: router
 engine:
   id: copilot
-  model: claude-haiku-4-5
+  args:
+    - --allow-url=api.github.com
+    - --allow-url=example.com
 network:
   allowed:
     - defaults
@@ -14,12 +18,6 @@ network:
 tools:
   bash:
     - "*"
-sandbox:
-  mcp:
-    version: v0.3.30
-  agent:
-    sudo: false
-    version: v0.27.10
 strict: false
 max-turns: 15
 timeout-minutes: 10

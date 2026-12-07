@@ -2,6 +2,58 @@
 
 const { buildProviderAdapter } = require('./adapter-factory');
 
+describe('adapter factory module boundaries', () => {
+  it.each([
+    './adapter-base',
+    './adapter-standard',
+    './adapter-oidc',
+    './adapter-factory',
+  ])('preserves the public exports when %s is loaded first', (entryPoint) => {
+    jest.isolateModules(() => {
+      require(entryPoint);
+      const factory = require('./adapter-factory');
+      expect(Object.keys(factory)).toEqual([
+        'createBaseAdapterConfig',
+        'createProviderAuthScaffold',
+        'createStandardProviderAdapter',
+        'createOidcAwareProviderAdapter',
+        'createAdapterMethods',
+        'buildProviderAdapter',
+      ]);
+      for (const modulePath of ['./adapter-base', './adapter-standard', './adapter-oidc']) {
+        for (const [name, implementation] of Object.entries(require(modulePath))) {
+          if (name !== 'buildUnconfiguredResponse') {
+            expect(factory[name]).toBe(implementation);
+          }
+        }
+      }
+
+      const bodyTransform = (body) => body;
+      const { createStandardProviderAdapter } = require('./adapter-standard');
+      const adapter = createStandardProviderAdapter({ MY_API_KEY: 'static-key' }, { bodyTransform }, {
+        envVars: {
+          keyEnvVar: 'MY_API_KEY',
+          targetEnvVar: 'MY_API_TARGET',
+          basePathEnvVar: 'MY_API_BASE_PATH',
+        },
+        name: 'test',
+        port: 10099,
+        defaultTarget: 'api.example.com',
+        createHeaderBuilders: ({ apiKey }) => ({
+          buildStaticHeaders: () => ({ 'x-api-key': apiKey }),
+          buildOidcHeaders: (token) => ({ 'x-api-key': token }),
+        }),
+        createAdapterMethodsOptions: { modelsPath: '/v1/models' },
+      });
+
+      expect(adapter.isEnabled()).toBe(true);
+      expect(adapter.getAuthHeaders()).toEqual({ 'x-api-key': 'static-key' });
+      expect(adapter.getBodyTransform()).toBe(bodyTransform);
+      expect(adapter.getModelsFetchConfig().url).toBe('https://api.example.com/v1/models');
+    });
+  });
+});
+
 describe('buildProviderAdapter', () => {
   function makeAdapterMethods(overrides = {}) {
     return {
@@ -199,13 +251,14 @@ describe('buildProviderAdapter', () => {
       });
 
       expect(adapter.getUnconfiguredResponse()).toEqual({
-        statusCode: 503,
+        statusCode: 403,
         body: {
           error: {
             message: 'TEST_API_KEY not configured',
             type: 'provider_not_configured',
             provider: 'test',
             port: 10099,
+            retryable: false,
           },
         },
       });
@@ -503,5 +556,156 @@ describe('createProviderAuthScaffold', () => {
   it('strips https:// protocol prefix from rawTarget', () => {
     const result = createProviderAuthScaffold({ MY_API_TARGET: 'https://custom.example.com' }, {}, envVars);
     expect(result.rawTarget).toBe('custom.example.com');
+  });
+});
+
+describe('createStandardProviderAdapter', () => {
+  const { createStandardProviderAdapter } = require('./adapter-factory');
+
+  it('wires the shared credential, validation, reflection, and adapter fields', () => {
+    const bodyTransform = (body) => body;
+    const adapter = createStandardProviderAdapter({
+      MY_API_KEY: 'static-key',
+      MY_API_TARGET: 'custom.example.com',
+      MY_API_BASE_PATH: '/v2',
+    }, { bodyTransform }, {
+      envVars: {
+        keyEnvVar: 'MY_API_KEY',
+        targetEnvVar: 'MY_API_TARGET',
+        basePathEnvVar: 'MY_API_BASE_PATH',
+      },
+      name: 'test',
+      port: 10099,
+      defaultTarget: 'api.example.com',
+      createHeaderBuilders: ({ apiKey }) => ({
+        buildOidcHeaders: (token) => ({ Authorization: ['Bearer', token].join(' ') }),
+        buildStaticHeaders: () => ({ 'x-api-key': apiKey }),
+      }),
+      createAdapterMethodsOptions: ({ buildStaticHeaders }) => ({
+        validationPath: '/v1/models',
+        validationHeaders: buildStaticHeaders,
+        modelsPath: '/v1/models',
+      }),
+      buildAdapterOptions: {
+        missingCredentialResponse: {
+          kind: 'plain_error',
+          statusCode: 503,
+          message: 'not configured',
+        },
+      },
+    });
+
+    expect(adapter.name).toBe('test');
+    expect(adapter.port).toBe(10099);
+    expect(adapter.isManagementPort).toBe(false);
+    expect(adapter.getAuthHeaders()).toEqual({ 'x-api-key': 'static-key' });
+    expect(adapter.getBodyTransform()).toBe(bodyTransform);
+    expect(adapter.getTargetHost()).toBe('custom.example.com');
+    expect(adapter.getBasePath()).toBe('/v2');
+    expect(adapter.getReflectionInfo()).toMatchObject({
+      provider: 'test',
+      port: 10099,
+      configured: true,
+    });
+    expect(adapter.getValidationProbe()).toEqual({
+      skip: true,
+      reason: 'Custom target; validation skipped',
+    });
+  });
+
+  it('lets provider hooks refine the scaffold and OIDC configuration', () => {
+    const oidcProvider = { isReady: () => true, getToken: () => 'oidc-token' };
+    const adapter = createStandardProviderAdapter({}, {}, {
+      envVars: {
+        keyEnvVar: 'MY_API_KEY',
+        targetEnvVar: 'MY_API_TARGET',
+        basePathEnvVar: 'MY_API_BASE_PATH',
+      },
+      name: 'test',
+      port: 10099,
+      defaultTarget: 'api.example.com',
+      prepareConfig: (config) => ({ ...config, basePath: '/prepared' }),
+      createOidcAuthOptions: () => ({ oidcProviderFactory: () => oidcProvider }),
+      createHeaderBuilders: () => ({
+        buildOidcHeaders: (token) => ({ Authorization: ['Bearer', token].join(' ') }),
+        buildStaticHeaders: () => ({}),
+      }),
+      createAdapterMethodsOptions: { modelsPath: null },
+      buildAdapterOptions: { isManagementPort: true },
+    });
+
+    expect(adapter.isManagementPort).toBe(true);
+    expect(adapter.getBasePath()).toBe('/prepared');
+    expect(adapter.getAuthHeaders()).toEqual({ Authorization: ['Bearer', 'oidc-token'].join(' ') });
+    expect(adapter.getReflectionInfo().configured).toBe(true);
+    expect(adapter.getOidcProvider()).toBe(oidcProvider);
+  });
+});
+
+describe('createOidcAwareProviderAdapter', () => {
+  const { createOidcAwareProviderAdapter } = require('./adapter-factory');
+
+  it('wires static auth headers and runtime methods into a provider adapter', () => {
+    const adapter = createOidcAwareProviderAdapter({
+      env: {},
+      oidcAuthOptions: { staticAuthToken: 'static-key' },
+      buildOidcHeaders: (token) => ({ Authorization: ['Bearer', token].join(' ') }),
+      buildStaticHeaders: () => ({ 'x-api-key': 'static-key' }),
+      createAdapterMethodsOptions: ({ validationSkip, skipModelsFetch }) => ({
+        apiKey: 'static-key',
+        rawTarget: 'api.example.com',
+        basePath: '',
+        provider: 'test',
+        port: 10099,
+        modelsPath: '/v1/models',
+        validationPath: '/v1/models',
+        validationHeaders: () => ({ 'x-api-key': 'static-key' }),
+        validationSkip,
+        skipModelsFetch,
+      }),
+      buildAdapterOptions: {
+        name: 'test',
+        port: 10099,
+        isManagementPort: false,
+      },
+    });
+
+    expect(adapter.isEnabled()).toBe(true);
+    expect(adapter.getAuthHeaders()).toEqual({ 'x-api-key': 'static-key' });
+    expect(adapter.getTargetHost()).toBe('api.example.com');
+  });
+
+  it('uses custom getAuthHeaders and exposes OIDC runtime methods when configured', () => {
+    const adapter = createOidcAwareProviderAdapter({
+      env: {},
+      oidcAuthOptions: {
+        oidcProviderFactory: () => ({ isReady: () => true, getToken: () => 'oidc-token' }),
+      },
+      buildOidcHeaders: (token) => ({ Authorization: ['Bearer', token].join(' ') }),
+      buildStaticHeaders: () => ({ 'x-api-key': 'static-key' }),
+      createAdapterMethodsOptions: ({ oidcConfigured }) => ({
+        apiKey: undefined,
+        rawTarget: 'api.example.com',
+        basePath: '',
+        provider: 'test',
+        port: 10099,
+        modelsPath: '/v1/models',
+        reflectionConfigured: oidcConfigured,
+      }),
+      buildAdapterOptions: {
+        name: 'test',
+        port: 10099,
+        isManagementPort: false,
+      },
+      getAuthHeaders: ({ resolveHeaders }) => ({
+        ...resolveHeaders(),
+        'x-extra': '1',
+      }),
+    });
+
+    expect(adapter.isEnabled()).toBe(true);
+    const headers = adapter.getAuthHeaders();
+    expect(headers['x-extra']).toBe('1');
+    expect(typeof headers.Authorization).toBe('string');
   });
 });

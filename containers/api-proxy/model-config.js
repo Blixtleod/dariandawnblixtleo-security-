@@ -1,15 +1,21 @@
 'use strict';
 
-const { parseModelAliases, filterResolvableAliases } = require('./model-resolver');
-const { rewriteModelInBody } = require('./model-body-rewriter');
+const {
+  parseModelAliases,
+  filterResolvableAliases,
+  filterAvailableModelsToConfiguredProviders,
+} = require('./model-resolver');
+const { createModelBodyTransformFactory } = require('./model-body-transform');
 const { sanitizeForLog, logRequest } = require('./logging');
-const { diag } = require('./token-persistence');
-const { getCopilotModelFallbackPolicy } = require('./providers/copilot-auth');
-const { ALLOWED_MODELS, DISALLOWED_MODELS } = require('./guards/model-policy-guard');
+const {
+  ALLOWED_MODELS,
+  DISALLOWED_MODELS,
+} = require('./guards/model-policy-guard');
+const { getFallbackModels } = require('./model-fallback-chain');
 
 const MODEL_ALIASES_RAW = (process.env.AWF_MODEL_ALIASES || '').trim() || undefined;
 const MODEL_ALIASES = parseModelAliases(MODEL_ALIASES_RAW);
-const DEFAULT_MODEL_FALLBACK = Object.freeze({ enabled: true, strategy: 'middle_power', excludeEngines: Object.freeze([]) });
+const DEFAULT_MODEL_FALLBACK = Object.freeze({ enabled: true, excludeEngines: Object.freeze([]) });
 
 /**
  * The effective model policy config used during alias resolution.
@@ -29,26 +35,35 @@ function parseExcludeEngines(value) {
   )];
 }
 
-function parseModelFallbackConfig(rawConfig) {
-  if (!rawConfig) return { ...DEFAULT_MODEL_FALLBACK, excludeEngines: [] };
+function parseModelFallbackRaw(rawConfig) {
+  const defaultConfig = { enabled: DEFAULT_MODEL_FALLBACK.enabled, excludeEngines: [] };
+  if (!rawConfig) return { config: defaultConfig, deprecatedStrategy: null };
   try {
     const parsed = JSON.parse(rawConfig);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ...DEFAULT_MODEL_FALLBACK, excludeEngines: [] };
+      return { config: defaultConfig, deprecatedStrategy: null };
     }
     const enabled = parsed.enabled === undefined ? true : Boolean(parsed.enabled);
-    const strategy = typeof parsed.strategy === 'string' && parsed.strategy.trim()
-      ? parsed.strategy.trim()
-      : DEFAULT_MODEL_FALLBACK.strategy;
     const excludeEngines = parseExcludeEngines(parsed.excludeEngines);
-    return { enabled, strategy, excludeEngines };
+    let deprecatedStrategy = null;
+    if (typeof parsed.strategy === 'string' && parsed.strategy.trim()) {
+      deprecatedStrategy = parsed.strategy.trim();
+    } else if (parsed.strategy !== undefined && parsed.strategy !== null) {
+      deprecatedStrategy = String(parsed.strategy);
+    }
+    return { config: { enabled, excludeEngines }, deprecatedStrategy };
   } catch {
-    return { ...DEFAULT_MODEL_FALLBACK, excludeEngines: [] };
+    return { config: defaultConfig, deprecatedStrategy: null };
   }
 }
 
+function parseModelFallbackConfig(rawConfig) {
+  return parseModelFallbackRaw(rawConfig).config;
+}
+
 const MODEL_FALLBACK_RAW = (process.env.AWF_MODEL_FALLBACK || '').trim() || undefined;
-const MODEL_FALLBACK = parseModelFallbackConfig(MODEL_FALLBACK_RAW);
+const { config: MODEL_FALLBACK, deprecatedStrategy: DEPRECATED_MODEL_FALLBACK_STRATEGY } =
+  parseModelFallbackRaw(MODEL_FALLBACK_RAW);
 
 if (MODEL_ALIASES) {
   logRequest('info', 'startup', {
@@ -62,12 +77,29 @@ if (MODEL_ALIASES) {
   });
 }
 
+if (DEPRECATED_MODEL_FALLBACK_STRATEGY !== null) {
+  logRequest('warn', 'model_fallback_strategy_deprecated', {
+    strategy: sanitizeForLog(DEPRECATED_MODEL_FALLBACK_STRATEGY),
+    message: 'apiProxy.modelFallback.strategy is deprecated and ignored; legacy middle_power fallback has been removed in favor of coding-tier runtime recovery controlled by apiProxy.modelFallback.enabled and excludeEngines.',
+  });
+}
+
 logRequest('info', 'startup', {
   message: 'Model fallback policy loaded',
   model_fallback: MODEL_FALLBACK,
 });
 
 function getModelFallbackPolicyForProvider(provider) {
+  if (!MODEL_FALLBACK.enabled) {
+    return { effective: MODEL_FALLBACK, suppressed: false };
+  }
+  if (getFallbackModels().length > 0) {
+    return {
+      effective: { ...MODEL_FALLBACK, enabled: false },
+      suppressed: true,
+      suppression_reason: 'explicit_fallback_chain',
+    };
+  }
   if (MODEL_FALLBACK.excludeEngines && MODEL_FALLBACK.excludeEngines.includes(provider.toLowerCase())) {
     return {
       effective: { ...MODEL_FALLBACK, enabled: false },
@@ -75,14 +107,7 @@ function getModelFallbackPolicyForProvider(provider) {
       suppression_reason: 'excluded_by_config',
     };
   }
-  if (provider !== 'copilot') {
-    return { effective: MODEL_FALLBACK, suppressed: false };
-  }
-  return getCopilotModelFallbackPolicy(MODEL_FALLBACK, process.env);
-}
-
-function getModelFallbackForProvider(provider) {
-  return getModelFallbackPolicyForProvider(provider).effective;
+  return { effective: MODEL_FALLBACK, suppressed: false };
 }
 
 function getEffectiveModelFallbackForReflect(adapters) {
@@ -98,74 +123,14 @@ function getEffectiveModelFallbackForReflect(adapters) {
   return effectiveByProvider;
 }
 
-function makeModelBodyTransform(provider, cachedModels, refreshProviderModelsForResolution) {
-  if (!MODEL_ALIASES) return null;
-  const providerModelFallback = getModelFallbackForProvider(provider);
-  return async (body, req) => {
-    let result = rewriteModelInBody(body, provider, MODEL_ALIASES.models, cachedModels, providerModelFallback, MODEL_POLICY_CONFIG);
-    if (!result || (result.fallback && result.fallback.activated)) {
-      await refreshProviderModelsForResolution(provider);
-      result = rewriteModelInBody(body, provider, MODEL_ALIASES.models, cachedModels, providerModelFallback, MODEL_POLICY_CONFIG);
-    }
-    if (!result) return null;
-    // Store ranked candidates on the request object so endpoint-blocked retry
-    // logic can fall back to the next candidate without re-resolving.
-    if (req && Array.isArray(result.candidates)) {
-      req.awfModelCandidates = result.candidates;
-    }
-    const originalModel = sanitizeForLog(result.originalModel) || '(none)';
-    const resolvedModel = sanitizeForLog(result.resolvedModel);
-    if (providerModelFallback.enabled && result.fallback) {
-      if (result.fallback.activated) {
-        logRequest('warn', 'model_fallback_activated', {
-          provider,
-          original_model: originalModel,
-          fallback_model: resolvedModel,
-          reason: result.fallback.reason,
-          available_models_count: result.fallback.available_models_count,
-          selection_method: result.fallback.selection_method,
-        });
-        logRequest('debug', 'model_fallback_candidates', {
-          provider,
-          original_model: originalModel,
-          candidates: result.fallback.candidates,
-          selection_method: result.fallback.selection_method,
-        });
-      } else {
-        logRequest('info', 'model_fallback_skipped', {
-          provider,
-          original_model: originalModel,
-          reason: result.fallback.reason,
-          selection_method: result.fallback.selection_method,
-        });
-      }
-    }
-    for (const line of result.log) {
-      logRequest('info', 'model_resolution', { message: line, provider });
-      diag('model_alias_resolution_step', {
-        provider,
-        original_model: originalModel,
-        resolved_model: resolvedModel,
-        step: line,
-      });
-    }
-    logRequest('info', 'model_rewrite', {
-      provider,
-      original_model: originalModel,
-      resolved_model: resolvedModel,
-    });
-    diag('model_alias_rewrite', {
-      provider,
-      original_model: originalModel,
-      resolved_model: resolvedModel,
-      resolution_steps: result.log,
-    });
-    return result.body;
-  };
-}
+const makeModelBodyTransform = createModelBodyTransformFactory({
+  modelAliases: MODEL_ALIASES,
+  modelPolicyConfig: MODEL_POLICY_CONFIG,
+});
 
 module.exports = {
   MODEL_ALIASES,
+  filterAvailableModelsToConfiguredProviders,
   MODEL_FALLBACK,
   MODEL_POLICY_CONFIG,
   parseModelFallbackConfig,

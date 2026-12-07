@@ -5,12 +5,14 @@ on:
     types: [published]
   workflow_dispatch:
 permissions:
+  copilot-requests: write
   contents: read
   issues: read
   pull-requests: read
 sandbox:
   agent:
     id: awf
+    runtime: cloud-hypervisor
 tools:
   github:
     toolsets: [default]

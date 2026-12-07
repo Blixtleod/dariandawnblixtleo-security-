@@ -1,8 +1,9 @@
 import { Command, Option } from 'commander';
-import * as path from 'path';
-import * as os from 'os';
 import { version } from '../package.json';
 import { collectRulesetFile, collectStringArray, formatItem } from './option-parsers';
+import {
+  CLOUD_HYPERVISOR_RELEASE_VERSION,
+} from './types/runtime-options';
 
 // Option group markers used by the custom help formatter to insert section headers.
 // Each key is the long flag name of the first option in a group.
@@ -10,6 +11,8 @@ const optionGroupHeaders: Record<string, string> = {
   'config': 'Configuration:',
   'allow-domains': 'Domain Filtering:',
   'build-local': 'Image Management:',
+  'cloud-hypervisor-preview': 'Cloud Hypervisor Preview (GitHub-hosted Ubuntu x86_64 KVM only):',
+  'nvx-preview': 'NVX Preview (Linux x86_64 KVM only):',
   'env': 'Container Configuration:',
   'dns-servers': 'Network & Security:',
   'upstream-proxy': 'Network & Security:',
@@ -77,7 +80,7 @@ program
 
   .option(
     '--config <path>',
-    'Path to AWF JSON/YAML config file (use "-" to read from stdin)'
+    'Path to AWF JSON/YAML config file (use "-" for stdin; overrides AWF_CONFIG JSON environment variable)'
   )
 
   // -- Domain Filtering --
@@ -174,10 +177,77 @@ program
    'Container runtime for the agent container.\n' +
    '                                       "gvisor" — OCI runtime via Docker Compose (translates to runsc).\n' +
    '                                       "sbx" — Docker sbx microVM with hypervisor isolation.\n' +
+   '                                       "cloud-hypervisor" — explicit GitHub-hosted Ubuntu x86_64 KVM\n' +
+   '                                       Cloud Hypervisor v53.0 preview.\n' +
+   '                                       "nvx" — explicit Linux x86_64 KVM NVX one-shot microVM preview.\n' +
    '                                       Unknown values are passed through as raw Docker runtime names.'
   )
+  // -- Cloud Hypervisor Preview --
+  .option(
+   '--cloud-hypervisor-preview',
+   `Enable the Cloud Hypervisor v${CLOUD_HYPERVISOR_RELEASE_VERSION} workload-execution preview.\n` +
+   '                                       GitHub-hosted Ubuntu x86_64 KVM runners only. Requires local Docker\n' +
+   '                                       and pinned guest artifacts.',
+   false
+  )
+  .option(
+    '--cloud-hypervisor-mount-policy <policy>',
+    'Host directory exposure policy: "workspace-only" (secure default; also keeps narrow gh-aw\n' +
+    '                                       runtime directories) or "workspace-and-tool-cache" (explicitly mounts\n' +
+    '                                       RUNNER_TOOL_CACHE/AGENT_TOOLSDIRECTORY read-only).',
+  )
+  .option('--cloud-hypervisor-binary <path>', `Path to the Cloud Hypervisor v${CLOUD_HYPERVISOR_RELEASE_VERSION} binary.`)
+  .option('--cloud-hypervisor-kernel <path>', 'Path to the PCI-capable guest Linux kernel image.')
+  .option('--cloud-hypervisor-rootfs <path>', 'Path to the guest root filesystem image.')
+  .option('--cloud-hypervisor-supervisor <path>', 'Path to the built AWF guest supervisor.')
+  .option('--cloud-hypervisor-artifact-manifest <path>', 'Path to the release-pinned Cloud Hypervisor artifact manifest.')
+  .option('--cloud-hypervisor-artifact-manifest-bundle <path>', 'Path to the manifest GitHub artifact-attestation bundle for offline verification.')
+  .option('--cloud-hypervisor-artifact-release-tag <tag>', 'Expected AWF release tag recorded by the attested artifact manifest.')
+  .option(
+    '--cloud-hypervisor-development-allow-unattested-artifacts',
+    'DEVELOPMENT ONLY: allow legacy caller-supplied hashes when the matching\n' +
+    '                                       AWF_CLOUD_HYPERVISOR_DEVELOPMENT_ALLOW_UNATTESTED_ARTIFACTS=1\n' +
+    '                                       environment variable is also set.',
+    false,
+  )
+  .option('--cloud-hypervisor-vcpus <count>', 'Guest virtual CPU count (default: 2).')
+  .option('--cloud-hypervisor-memory-mib <mib>', 'Guest memory in MiB (default: 512).')
+  .option('--cloud-hypervisor-scratch-mib <mib>', 'Primary guest /tmp tmpfs capacity in MiB (positive integer; default: unchanged rootfs storage).')
+  .option('--cloud-hypervisor-enclave-debug-public', 'Retain bounded enclave logs in protected host-only artifacts (default for eligible verified public-only enclaves).')
+  .option('--cloud-hypervisor-api-timeout-ms <ms>', 'Bounded API socket readiness timeout in milliseconds (default: 5000).')
+  .option('--cloud-hypervisor-binary-sha256 <digest>', 'Expected SHA-256 digest of the Cloud Hypervisor binary.')
+  .option('--cloud-hypervisor-virtiofsd-sha256 <digest>', 'Expected SHA-256 digest of the sibling virtiofsd binary.')
+  .option('--cloud-hypervisor-kernel-sha256 <digest>', 'Expected SHA-256 digest of the guest kernel.')
+  .option('--cloud-hypervisor-rootfs-sha256 <digest>', 'Expected SHA-256 digest of the guest rootfs.')
+  .option('--cloud-hypervisor-supervisor-sha256 <digest>', 'Expected SHA-256 digest of the AWF guest supervisor.')
+
+  // -- NVX Preview --
+  .option(
+   '--nvx-preview',
+   'Enable the NVX one-shot microVM workload-execution preview.\n' +
+   '                                       Linux x86_64 KVM hosts only. Requires pinned, attested guest artifacts.',
+   false
+  )
+  .option(
+    '--nvx-mount-policy <policy>',
+    'Host directory exposure policy for the live guest workspace export: "workspace-only"\n' +
+    '                                       (secure default) or "workspace-and-tool-cache" (additionally exports\n' +
+    '                                       RUNNER_TOOL_CACHE/AGENT_TOOLSDIRECTORY read-only).',
+  )
+  .option('--nvx-layer <path>', 'Path to the prebuilt guest distro layer directory used as the NVX filesystem base layer.')
+  .option('--nvx-artifact-manifest <path>', 'Path to the release-pinned NVX artifact manifest.')
+  .option('--nvx-artifact-manifest-bundle <path>', 'Path to the manifest GitHub artifact-attestation bundle for offline verification.')
+  .option('--nvx-signer-workflow <workflow>', 'Expected GitHub Actions workflow identity that signed the artifact manifest.')
+  .option('--nvx-openvmm <path>', 'Path to the trusted, attested OpenVMM binary.')
+  .option('--nvx-kernel <path>', 'Path to the trusted, attested guest Linux kernel image.')
+  .option('--nvx-initramfs <path>', 'Path to the trusted, attested guest initramfs image.')
+  .option('--nvx-memory-mib <mib>', 'Guest memory in MiB (default: 512).')
+  .option('--nvx-memory-max-bytes <bytes>', 'Guest cgroup memory ceiling in bytes (default: 536870912).')
+  .option('--nvx-pids-max <count>', 'Guest cgroup pids ceiling (default: 128).')
+  .option('--nvx-scratch-bytes <bytes>', 'Bounded per-run guest-writable scratch overlay size in bytes.')
 
   // -- Container Configuration --
+  .option('--copilot-token-broker', 'Use host GitHub Actions OIDC to obtain renewable Copilot credentials from the token broker')
   .option(
     '-e, --env <KEY=VALUE>',
     'Environment variable for the container (repeatable)',
@@ -206,6 +276,21 @@ program
     []
   )
   .option(
+    '--private-host-socket-dir <path>',
+    'Trusted host socket directory that must be isolated from the agent (repeatable; local Linux Docker/runc only)',
+    collectStringArray,
+    []
+  )
+  .option(
+    '--input-dir <path>',
+    'Require a non-empty, readable sandbox-visible input directory before running the command (repeatable; does not grant engine scope)',
+    collectStringArray
+  )
+  .option(
+    '--home <path>',
+    'Use an existing local job-scoped home instead of the runner home (Compose agents only)'
+  )
+  .option(
     '--container-workdir <dir>',
     'Working directory inside the container'
   )
@@ -215,9 +300,22 @@ program
     '6g'
   )
   .option(
+    '--pids-limit <limit>',
+    'Process/thread ceiling for the agent container (e.g., 1000, 2000). Default: 1000',
+    '1000'
+  )
+  .option(
     '--tty',
     'Allocate a pseudo-TTY (required for interactive tools like Claude Code)',
     false
+  )
+  .option(
+    '--capture-command-output <directory>',
+    'Capture raw stdout/stderr into protected host-only storage (non-TTY Compose runtimes only)',
+  )
+  .option(
+    '--capture-command-output-max-bytes <bytes>',
+    'Maximum total bytes retained across command output capture (default: 67108864; max: 67108864)',
   )
 
   // -- Network & Security --
@@ -244,12 +342,25 @@ program
     '--network-isolation',
     'Enforce egress via Docker network topology (internal network +\n' +
     '                                       dual-homed proxy) instead of iptables. Requires no sudo/NET_ADMIN.\n' +
-    '                                       Not yet supported with --dns-over-https or --enable-host-access.\n' +
+    '                                       Host HTTP(S) access uses Squid; no direct host route is provided.\n' +
+    '                                       Not yet supported with --dns-over-https.\n' +
     '                                       Enabled by default (strict security).'
   )
   .option(
     '--no-network-isolation',
     'Disable network-isolation mode (requires --legacy-security).'
+  )
+  .option(
+    '--network-subnet <cidr>',
+    'IPv4 CIDR for the awf-net Docker network (default: 172.30.0.0/24).\n' +
+    '                                       Use this when the default collides with the host or cluster\n' +
+    '                                       network (e.g. the OpenShift service CIDR 172.30.0.0/16).\n' +
+    '                                       Example: 10.88.0.0/24'
+  )
+  .option(
+    '--verify-sbx-egress',
+    'Fail before agent startup unless Docker sbx blocks direct non-proxy egress.',
+    false
   )
   .option(
     '--topology-attach <name>',
@@ -320,6 +431,10 @@ program
     'Target hostname for OpenAI API requests (default: api.openai.com)',
   )
   .option(
+    '--openai-base-url-env <name>',
+    'Name of a runner environment variable holding a secret OpenAI-compatible base URL',
+  )
+  .option(
     '--openai-api-base-path <path>',
     'Base path prefix for OpenAI API requests (e.g. /serving-endpoints for Databricks)',
   )
@@ -340,6 +455,14 @@ program
     'Custom auth header name for Anthropic requests (default: x-api-key)',
   )
   .option(
+    '--openai-api-auth-scheme <scheme>',
+    'HTTP auth scheme for OpenAI credentials (e.g. Bearer); omit to preserve default behavior',
+  )
+  .option(
+    '--anthropic-api-auth-scheme <scheme>',
+    'HTTP auth scheme for Anthropic credentials (e.g. Bearer); omit to preserve default behavior',
+  )
+  .option(
     '--gemini-api-target <host>',
     'Target hostname for Gemini API requests (default: generativelanguage.googleapis.com)',
   )
@@ -354,6 +477,10 @@ program
   .option(
     '--vertex-api-base-path <path>',
     'Base path prefix for Vertex API requests',
+  )
+  .option(
+    '--api-proxy-ca-cert <path>',
+    'Path to an additional CA certificate for api-proxy upstream TLS verification',
   )
   .option(
     '--anthropic-auto-cache',
@@ -384,8 +511,13 @@ program
     'Disable rate limiting in the API proxy (requires --enable-api-proxy)',
   )
   .option(
+    '--max-ai-credits <number>',
+    'Maximum cumulative AI credits per run; K/M suffixes are supported. -1 or 0 disables the configured budget.\n' +
+    '                                       The non-overridable 10,000-credit hard cap still applies.',
+  )
+  .option(
     '--max-model-multiplier <model:multiplier,...>',
-    'Per-model cost multipliers for effective token accounting (requires --enable-api-proxy).\n' +
+    'Per-model cost multipliers used by --max-model-multiplier-cap (requires --enable-api-proxy).\n' +
     '                                       Format: comma-separated model:multiplier pairs, e.g.\n' +
     '                                       claude-opus-4-5-1m:10,claude-opus-4-5-200k:2.5\n' +
     '                                       Multipliers must be positive numbers. Models without\n' +
@@ -414,11 +546,19 @@ program
     '                                       Must be a positive integer.',
   )
   .option(
+    '--steering-budget',
+    'Enable AI-credit and time budget notices in the API proxy (default: on).\n' +
+    '                                       Credit notices use --max-ai-credits (or the hard cap); time notices use --agent-timeout.\n' +
+    '                                       Injects advisory notices at 80%, 90%, 95%, and 99% of each limit into the next\n' +
+    '                                       eligible request; it does not interrupt work or guarantee completion.',
+  )
+  .option(
+    '--no-steering-budget',
+    'Disable AI-credit and time budget notices (they are on by default).',
+  )
+  .option(
     '--enable-token-steering',
-    'Enable effective token budget steering in the API proxy (requires --enable-api-proxy).\n' +
-    '                                       Injects budget-warning system messages at 80%, 90%, 95%, and 99%\n' +
-    '                                       usage to nudge the agent to wrap up before hitting the hard limit.',
-    false
+    'Alias for --steering-budget (config: apiProxy.enableTokenSteering).',
   )
 
   // -- CLI Proxy (external DIFC proxy) --
@@ -432,6 +572,22 @@ program
     '--difc-proxy-ca-cert <path>',
     'Path to TLS CA cert written by the external DIFC proxy.\n' +
     '                                       Recommended when --difc-proxy-host is set for TLS verification.',
+  )
+  .option(
+    '--max-github-api-points-rest <points>',
+    'Maximum GitHub REST API secondary-rate-limit points allowed per AWF run.\n' +
+    '                                       Requires --difc-proxy-host. Must be a positive integer.',
+  )
+  .option(
+    '--max-github-api-points-graphql <points>',
+    'Maximum GitHub GraphQL API secondary-rate-limit points allowed per AWF run.\n' +
+    '                                       Requires --difc-proxy-host. Must be a positive integer.',
+  )
+  .option(
+    '--max-num-tool-calls <n>',
+    'Maximum number of enclave tool calls (enclave_run_script, enclave_run_agent) allowed per AWF run.\n' +
+    '                                       Every attempted call counts; further calls are denied in-band.\n' +
+    '                                       Requires enclaves. Must be a positive integer. Default: unlimited.',
   )
   // -- Logging & Debug --
   .option(
@@ -450,8 +606,7 @@ program
   )
   .option(
     '--work-dir <dir>',
-    'Working directory for temporary files',
-    path.join(os.tmpdir(), `awf-${Date.now()}`)
+    'Working directory for temporary files'
   )
   .option(
     '--proxy-logs-dir <path>',
@@ -470,6 +625,11 @@ program
     'Collect container logs, exit state, and sanitized config on non-zero exit.\n' +
     '                                       Useful for debugging container startup failures (e.g. Squid crashes in DinD).\n' +
     '                                       Written to <workDir>/diagnostics/ (or <audit-dir>/diagnostics/ when set).',
+    false
+  )
+  .option(
+    '--reflect',
+    'Start AWF, query the API proxy /reflect endpoint, and print its JSON response',
     false
   )
   .argument('[args...]', 'Command and arguments to execute (use -- to separate from options)');

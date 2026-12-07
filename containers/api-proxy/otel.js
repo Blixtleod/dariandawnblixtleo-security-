@@ -9,6 +9,10 @@
  * GITHUB_AW_OTEL_PARENT_SPAN_ID so that end-to-end traces flow from the
  * GitHub Actions workflow through the api-proxy to the LLM provider.
  *
+ * Model-router calls made while planning (capabilities, classify, route) get
+ * their own CLIENT spans through `routerCallTracing`, which also supplies the
+ * W3C `traceparent`/`tracestate` headers sent to the router.
+ *
  * Activation (in priority order):
  *   - GH_AW_OTLP_ENDPOINTS (JSON array of {url, headers} objects): fan-out
  *     mode — spans are exported concurrently to all listed endpoints.
@@ -29,7 +33,7 @@
  */
 
 const { NodeTracerProvider, BatchSpanProcessor } = require('@opentelemetry/sdk-trace-node');
-const { Resource } = require('@opentelemetry/resources');
+const { resourceFromAttributes } = require('@opentelemetry/resources');
 const {
   ATTR_SERVICE_NAME,
   ATTR_HTTP_REQUEST_METHOD,
@@ -43,9 +47,11 @@ const {
   TraceFlags,
   context,
   INVALID_SPAN_CONTEXT,
+  isSpanContextValid,
 } = require('@opentelemetry/api');
 const { parseOtlpHeaders, buildResourceSpans } = require('./otel-serialization');
 const { ProxyAwareOtlpExporter, FileSpanExporter, FanOutSpanExporter } = require('./otel-exporters');
+const { createOtlpWorkloadIdentity } = require('./otel-workload-identity');
 
 // ── Environment variables ─────────────────────────────────────────────────────
 const OTLP_ENDPOINTS_JSON = (process.env.GH_AW_OTLP_ENDPOINTS || '').trim();
@@ -55,6 +61,7 @@ const SERVICE_NAME     = (process.env.OTEL_SERVICE_NAME               || 'awf-ap
 const PARENT_TRACE_ID  = (process.env.GITHUB_AW_OTEL_TRACE_ID        || '').trim();
 const PARENT_SPAN_ID   = (process.env.GITHUB_AW_OTEL_PARENT_SPAN_ID  || '').trim();
 const HTTPS_PROXY_URL  = process.env.HTTPS_PROXY || process.env.HTTP_PROXY;
+const OTLP_WORKLOAD_IDENTITY = (process.env.GH_AW_OTLP_WORKLOAD_IDENTITY || '').trim();
 
 const SCOPE_NAME     = 'awf-api-proxy';
 const OTEL_LOG_FILE  = '/var/log/api-proxy/otel.jsonl';
@@ -63,6 +70,7 @@ const OTEL_LOG_FILE  = '/var/log/api-proxy/otel.jsonl';
 let _provider = null;
 let _tracer   = null;
 let _enabled  = false;
+let _workloadIdentity = null;
 
 // ── SDK initialisation ────────────────────────────────────────────────────────
 
@@ -103,10 +111,21 @@ function _parseEndpoints() {
 }
 
 function _init() {
-  const resource = new Resource({ [ATTR_SERVICE_NAME]: SERVICE_NAME });
+  const resource = resourceFromAttributes({ [ATTR_SERVICE_NAME]: SERVICE_NAME });
+  _workloadIdentity = createOtlpWorkloadIdentity(OTLP_WORKLOAD_IDENTITY);
 
   let exporter;
   const endpoints = _parseEndpoints();
+  const configuredEndpointUrls = endpoints.length > 0
+    ? endpoints.map(endpoint => endpoint.url)
+    : (OTLP_ENDPOINT ? [OTLP_ENDPOINT] : []);
+  if (_workloadIdentity
+    && !configuredEndpointUrls.some(endpoint => _workloadIdentity.matchesEndpoint(endpoint))) {
+    throw new Error('OTLP workload identity endpoint does not match any configured OTLP endpoint');
+  }
+  const headerProviderFor = endpoint => (
+    _workloadIdentity?.matchesEndpoint(endpoint) ? _workloadIdentity : null
+  );
 
   if (endpoints.length > 1) {
     // Fan-out: send spans to all configured endpoints concurrently
@@ -115,6 +134,7 @@ function _init() {
       headers: ep.headers || {},
       httpsProxy: HTTPS_PROXY_URL || null,
       resource,
+      headerProvider: headerProviderFor(ep.url),
     }));
     exporter = new FanOutSpanExporter(exporters);
   } else if (endpoints.length === 1) {
@@ -123,6 +143,7 @@ function _init() {
       headers: endpoints[0].headers || {},
       httpsProxy: HTTPS_PROXY_URL || null,
       resource,
+      headerProvider: headerProviderFor(endpoints[0].url),
     });
   } else if (OTLP_ENDPOINT) {
     // Legacy single-endpoint fallback
@@ -131,16 +152,19 @@ function _init() {
       headers:    parseOtlpHeaders(OTLP_HEADERS_RAW),
       httpsProxy: HTTPS_PROXY_URL || null,
       resource,
+      headerProvider: headerProviderFor(OTLP_ENDPOINT),
     });
   } else {
     exporter = new FileSpanExporter(OTEL_LOG_FILE);
   }
 
-  _provider = new NodeTracerProvider({ resource });
-  _provider.addSpanProcessor(new BatchSpanProcessor(exporter));
+  _provider = new NodeTracerProvider({
+    resource,
+    spanProcessors: [new BatchSpanProcessor(exporter)],
+  });
   _provider.register();
   // Use _provider.getTracer() directly (not the global trace API) so that
-  // spans are always routed through _provider.activeSpanProcessor.  This
+  // spans are always routed through the provider's active span processor. This
   // avoids a subtle issue where a second call to _provider.register() is
   // silently rejected (duplicate global registration) and the global
   // trace.getTracer() would return a tracer bound to a stale provider.
@@ -211,6 +235,17 @@ function startRequestSpan({ provider, method, path, requestId }) {
 }
 
 /**
+ * Return only the W3C trace headers for a request span, never baggage.
+ * Missing and no-op spans have no headers.
+ * @param {import('@opentelemetry/api').Span|null} span
+ * @returns {Record<string, string>}
+ */
+function getRequestTraceHeaders(span) {
+  if (!_enabled || !span?.spanContext) return {};
+  return _traceHeaders(span.spanContext());
+}
+
+/**
  * Attach token-usage attributes and emit the `gen_ai.usage` span event.
  *
  * Called from the proxy-request.js `onUsage` callback so that token data
@@ -250,15 +285,13 @@ function setTokenAttributes(span, { provider, model, normalizedUsage, streaming 
 }
 
 /**
- * Attach AI-credits and effective-token budget attributes to the span.
+ * Attach AI-credit budget attributes to the span.
  *
  * Called from the onUsage callback after computeTokenBudgetUsage returns,
  * so that per-request AI credits are queryable in Sentry/Grafana.
  *
  * All values are emitted as strings following the awf.* convention
  * (Sentry drops unknown numeric attributes; see docs/otel-sentry.md).
- * Effective-token counts use the key prefix "model_units" to avoid Sentry's
- * PII scrubbing rule that redacts values for keys containing "token".
  *
  * @param {import('@opentelemetry/api').Span} span
  * @param {object|undefined} budgetResult - Output from computeTokenBudgetUsage
@@ -272,15 +305,6 @@ function setBudgetAttributes(span, budgetResult) {
     }
     if (budgetResult.ai_credits_total != null) {
       attrs['awf.ai_credits_total'] = String(budgetResult.ai_credits_total);
-    }
-    if (budgetResult.effective_tokens_this_response != null) {
-      attrs['awf.model_units'] = String(budgetResult.effective_tokens_this_response);
-    }
-    if (budgetResult.effective_tokens_total != null) {
-      attrs['awf.model_units_total'] = String(budgetResult.effective_tokens_total);
-    }
-    if (budgetResult.model_multiplier != null) {
-      attrs['awf.model_multiplier'] = String(budgetResult.model_multiplier);
     }
     if (Object.keys(attrs).length > 0) {
       span.setAttributes(attrs);
@@ -327,6 +351,120 @@ function endSpanError(span, err, statusCode) {
   } catch { /* best-effort */ }
 }
 
+// ── Model-router calls ────────────────────────────────────────────────────────
+
+const ROUTER_OPERATIONS = new Set(['capabilities', 'classify', 'route']);
+const ROUTER_METHODS = new Set(['GET', 'POST']);
+// Fixed codes raised by the router client or Node's socket layer. Anything else
+// is reported as _OTHER so raw error text never reaches a span.
+const ROUTER_ERROR_TYPES = new Set([
+  'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EPIPE', 'ETIMEDOUT',
+  'routing_cancelled', 'routing_contract_error',
+]);
+const ROUTER_OUTCOME_ATTRIBUTES = new Map([
+  ['gh_aw_router.goal', 'string'],
+  ['gh_aw_router.mode', 'string'],
+  ['gh_aw_router.classification.present', 'boolean'],
+  ['gh_aw_router.selected.model', 'string'],
+  ['gh_aw_router.selected.effort', 'string'],
+]);
+const MAX_ROUTER_ATTRIBUTE_LENGTH = 256;
+
+function _routerOutcomeAttributes(attributes) {
+  const allowed = {};
+  if (!attributes || typeof attributes !== 'object') return allowed;
+  for (const [key, type] of ROUTER_OUTCOME_ATTRIBUTES) {
+    const value = attributes[key];
+    if (typeof value !== type) continue;
+    if (type === 'string' && (value.length === 0 || value.length > MAX_ROUTER_ATTRIBUTE_LENGTH)) continue;
+    allowed[key] = value;
+  }
+  return allowed;
+}
+
+function _routerErrorType(error, statusCode) {
+  if (Number.isInteger(statusCode) && statusCode >= 400) return String(statusCode);
+  const code = error?.code;
+  return typeof code === 'string' && ROUTER_ERROR_TYPES.has(code) ? code : '_OTHER';
+}
+
+function _traceHeaders(spanContext) {
+  if (!isSpanContextValid(spanContext)) return {};
+  const flags = (spanContext.traceFlags & 0xff).toString(16).padStart(2, '0');
+  const headers = { traceparent: `00-${spanContext.traceId}-${spanContext.spanId}-${flags}` };
+  const traceState = spanContext.traceState?.serialize();
+  if (traceState) headers.tracestate = traceState;
+  return headers;
+}
+
+/**
+ * Start a CLIENT span for one model-router call and return its W3C trace
+ * headers. Health checks are not traced.
+ *
+ * The parent is `parentContext` when the caller owns one with a valid span,
+ * otherwise the workflow parent from GITHUB_AW_OTEL_*, otherwise a new root.
+ * Only `traceparent` and `tracestate` are returned; baggage is never sent.
+ *
+ * @param {object} opts
+ * @param {'capabilities'|'classify'|'route'} opts.operation
+ * @param {string} opts.method
+ * @param {string} opts.serverAddress - Configured router host
+ * @param {number} opts.serverPort    - Configured router port
+ * @param {import('@opentelemetry/api').Context} [opts.parentContext]
+ * @param {Record<string, string|boolean>} [opts.attributes] - Allowlisted gh_aw_router.* attributes
+ * @returns {{ headers: Record<string, string>, end: Function }|null}
+ */
+function startRouterCall({ operation, method, serverAddress, serverPort, parentContext, attributes } = {}) {
+  if (!_enabled || !ROUTER_OPERATIONS.has(operation)) return null;
+  const parent = parentContext && isSpanContextValid(trace.getSpanContext(parentContext) || INVALID_SPAN_CONTEXT)
+    ? parentContext
+    : (_isValidHex(PARENT_TRACE_ID, 32) && _isValidHex(PARENT_SPAN_ID, 16)
+      ? _buildParentContext()
+      : trace.deleteSpan(context.active()));
+  const span = _tracer.startSpan(
+    `api_proxy.router.${operation}`,
+    {
+      kind: SpanKind.CLIENT,
+      attributes: {
+        [ATTR_HTTP_REQUEST_METHOD]: ROUTER_METHODS.has(method) ? method : '_OTHER',
+        [ATTR_URL_PATH]: `/${operation}`,
+        ...(typeof serverAddress === 'string' && serverAddress ? { 'server.address': serverAddress } : {}),
+        ...(Number.isInteger(serverPort) ? { 'server.port': serverPort } : {}),
+        ..._routerOutcomeAttributes(attributes),
+      },
+    },
+    parent,
+  );
+
+  let ended = false;
+  return Object.freeze({
+    headers: Object.freeze(_traceHeaders(span.spanContext())),
+    /**
+     * End the span once. Later calls are ignored.
+     * @param {{ statusCode?: number, error?: unknown, attributes?: object }} [outcome]
+     */
+    end({ statusCode, error, attributes: resultAttributes } = {}) {
+      if (ended) return;
+      ended = true;
+      try {
+        if (Number.isInteger(statusCode)) span.setAttribute(ATTR_HTTP_RESPONSE_STATUS_CODE, statusCode);
+        if (error !== undefined) {
+          const errorType = _routerErrorType(error, statusCode);
+          span.setAttribute('error.type', errorType);
+          span.setStatus({ code: SpanStatusCode.ERROR, message: errorType });
+        } else {
+          span.setAttributes(_routerOutcomeAttributes(resultAttributes));
+          span.setStatus({ code: SpanStatusCode.OK });
+        }
+      } catch { /* best-effort */ }
+      try { span.end(); } catch { /* best-effort */ }
+    },
+  });
+}
+
+/** Tracing hook for createRoutingRouterClient. */
+const routerCallTracing = Object.freeze({ startCall: startRouterCall });
+
 /**
  * Flush pending spans and tear down the OTEL SDK.
  * Must be awaited during graceful shutdown to prevent span loss.
@@ -338,6 +476,7 @@ async function shutdown() {
   try {
     await _provider.shutdown();
   } catch { /* best-effort */ }
+  _workloadIdentity?.shutdown();
 }
 
 /**
@@ -347,10 +486,12 @@ function isEnabled() { return _enabled; }
 
 module.exports = {
   startRequestSpan,
+  getRequestTraceHeaders,
   setTokenAttributes,
   setBudgetAttributes,
   endSpan,
   endSpanError,
+  routerCallTracing,
   shutdown,
   isEnabled,
   // Exported for testing
@@ -361,4 +502,5 @@ module.exports = {
   _parseEndpoints,
   _parseOtlpHeaders: parseOtlpHeaders,
   _buildResourceSpans: buildResourceSpans,
+  _createOtlpWorkloadIdentity: createOtlpWorkloadIdentity,
 };

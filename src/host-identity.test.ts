@@ -1,5 +1,11 @@
 import * as fs from 'fs';
-import { getSafeHostUid, getSafeHostGid, getRealUserHome, ACT_PRESET_BASE_IMAGE } from './host-identity';
+import {
+  getSafeHostUid,
+  getSafeHostGid,
+  getRealUserHome,
+  isNativeRootWithoutSudo,
+  ACT_PRESET_BASE_IMAGE,
+} from './host-identity';
 
 jest.mock('fs');
 
@@ -67,6 +73,37 @@ describe('getSafeHostUid', () => {
   });
 });
 
+describe('isNativeRootWithoutSudo', () => {
+  const originalGetuid = process.getuid;
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+    delete process.env.SUDO_UID;
+  });
+
+  afterEach(() => {
+    Object.defineProperty(process, 'getuid', { value: originalGetuid, configurable: true });
+    process.env = originalEnv;
+  });
+
+  it('returns true for native root without SUDO_UID', () => {
+    Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+    expect(isNativeRootWithoutSudo()).toBe(true);
+  });
+
+  it('returns false for sudo root with SUDO_UID', () => {
+    Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+    process.env.SUDO_UID = '1234';
+    expect(isNativeRootWithoutSudo()).toBe(false);
+  });
+
+  it('returns false for regular users', () => {
+    Object.defineProperty(process, 'getuid', { value: () => 1000, configurable: true });
+    expect(isNativeRootWithoutSudo()).toBe(false);
+  });
+});
+
 describe('getSafeHostGid', () => {
   const originalGetgid = process.getgid;
   const originalEnv = process.env;
@@ -85,6 +122,29 @@ describe('getSafeHostGid', () => {
   it('returns the current GID when it is a regular group (≥1000)', () => {
     Object.defineProperty(process, 'getgid', { value: () => 2000, configurable: true });
     expect(getSafeHostGid()).toBe('2000');
+  });
+
+  it('preserves a regular unprivileged user’s primary system-range GID', () => {
+    const originalGetuid = process.getuid;
+    try {
+      Object.defineProperty(process, 'getuid', { value: () => 1001, configurable: true });
+      Object.defineProperty(process, 'getgid', { value: () => 986, configurable: true });
+      process.env.SUDO_GID = '1000';
+      expect(getSafeHostGid()).toBe('986');
+    } finally {
+      Object.defineProperty(process, 'getuid', { value: originalGetuid, configurable: true });
+    }
+  });
+
+  it('does not expose the root group to an unprivileged user', () => {
+    const originalGetuid = process.getuid;
+    try {
+      Object.defineProperty(process, 'getuid', { value: () => 1001, configurable: true });
+      Object.defineProperty(process, 'getgid', { value: () => 0, configurable: true });
+      expect(getSafeHostGid()).toBe('1000');
+    } finally {
+      Object.defineProperty(process, 'getuid', { value: originalGetuid, configurable: true });
+    }
   });
 
   it('returns "1000" when GID is 0 and no SUDO_GID', () => {

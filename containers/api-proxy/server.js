@@ -13,17 +13,24 @@
 'use strict';
 
 const { logRequest } = require('./logging');
+const { getCatalogueLoader } = require('./catalogue-loader');
 const {
   MODEL_ALIASES,
   MODEL_FALLBACK,
+  MODEL_POLICY_CONFIG,
   parseModelFallbackConfig,
   makeModelBodyTransform: makeModelBodyTransformForProvider,
   filterResolvableAliases,
+  filterAvailableModelsToConfiguredProviders,
   getEffectiveModelFallbackForReflect,
 } = require('./model-config');
 const {
   keyValidationResults,
   cachedModels,
+  getProviderDiscoveryState,
+  waitForProviderDiscovery,
+  getRuntimeModels,
+  getRuntimeCatalogSnapshot,
   configureKeyValidation,
   resetKeyValidationState,
   resetModelCacheState,
@@ -39,16 +46,19 @@ const {
 } = require('./key-validation');
 const { createProviderServer: createProviderServerFactory } = require('./server-factory');
 const { bootPrimary } = require('./startup');
+const { createProductionRoutingSession } = require('./routing-runtime');
+const { getFallbackModels, validateFallbackChain } = require('./model-fallback-chain');
 
 const {
+  configureFallbackProviders,
   proxyRequest,
   proxyWebSocket,
   checkRateLimit,
   limiter,
   HTTPS_PROXY,
   extractBillingHeaders,
-  getEffectiveTokenReflectState,
   getAiCreditsReflectState,
+  getTimeoutSteeringReflectState,
   getMaxRunsReflectState,
   getMaxCacheMissesReflectState,
   getPermissionDeniedReflectState,
@@ -63,6 +73,7 @@ const {
 } = require('./model-discovery');
 
 const { createManagementHandlers } = require('./management');
+const { createModelDecisionObservation } = require('./model-decision-observation');
 const {
   buildUpstreamPath,
   shouldStripHeader,
@@ -96,9 +107,42 @@ if (!HTTPS_PROXY) {
 }
 
 const { createAllAdapters } = require('./providers');
+const { isTokenBrokerEnabled } = require('./providers/token-broker');
+const {
+  resolveApiKey,
+  resolveCopilotAuthToken,
+  deriveCopilotApiTarget,
+  isGithubCopilotCatalogTarget,
+} = require('./providers/copilot-auth');
+
+/**
+ * Model cache keys of the provider slots that are actually configured for this
+ * run. Alias resolution must never steer a request to a provider that reports
+ * `configured: false` — every such call fails with `provider_not_configured`.
+ */
+function getConfiguredModelCacheKeys(adapters = registeredAdapters) {
+  const keys = new Set();
+  for (const adapter of adapters) {
+    const reflection = adapter.getReflectionInfo();
+    if (!reflection.configured) continue;
+    const cacheKey = reflection.models_cache_key;
+    if (cacheKey) keys.add(cacheKey);
+  }
+  return keys;
+}
 
 function makeModelBodyTransform(provider) {
-  return makeModelBodyTransformForProvider(provider, cachedModels, refreshProviderModelsForResolution);
+  return makeModelBodyTransformForProvider(
+    provider,
+    cachedModels,
+    refreshProviderModelsForResolution,
+    getConfiguredModelCacheKeys,
+    getRuntimeModels,
+    provider === 'copilot' &&
+      !resolveApiKey(process.env) &&
+      (isTokenBrokerEnabled(process.env) || Boolean(resolveCopilotAuthToken(process.env))) &&
+      isGithubCopilotCatalogTarget(deriveCopilotApiTarget(process.env)),
+  );
 }
 
 const registeredAdapters = createAllAdapters(process.env, {
@@ -107,57 +151,130 @@ const registeredAdapters = createAllAdapters(process.env, {
   copilotBodyTransform: makeModelBodyTransform('copilot'),
   geminiBodyTransform: makeModelBodyTransform('gemini'),
 });
+const getRegisteredAdapter = provider => registeredAdapters.find(adapter => adapter.name === provider);
+configureFallbackProviders({ getAdapter: getRegisteredAdapter });
+
+/**
+ * Validate provider-qualified apiProxy.fallbackModels entries against the
+ * configured adapters.
+ *
+ * @returns {string[]} Actionable configuration errors
+ */
+function validateFallbackModelsConfig(env = process.env) {
+  return validateFallbackChain(getFallbackModels(env), getRegisteredAdapter);
+}
+
+const routing = createProductionRoutingSession({
+  getAdapter: provider => registeredAdapters.find(adapter => adapter.name === provider),
+});
+const diagnosticsContext = process.env.AWF_ENCLAVE_AGENT_PROXY === '1' ||
+  process.env.AWF_ENCLAVE_AGENT_MODEL_BUDGET_SECRET ? 'dedicated-enclave' : 'primary-agent';
+const modelDecisionObservation = createModelDecisionObservation({
+  context: diagnosticsContext,
+  getModels: () => cachedModels,
+  modelPolicy: MODEL_POLICY_CONFIG,
+});
 
 configureKeyValidation({
   getRegisteredAdapters: () => registeredAdapters,
   getModelAliases: () => MODEL_ALIASES,
 });
 
+function getFilteredModelAliases() {
+  if (!MODEL_ALIASES) return null;
+  const configuredProviders = getConfiguredModelCacheKeys();
+  return {
+    models: filterResolvableAliases(
+      MODEL_ALIASES.models,
+      filterAvailableModelsToConfiguredProviders(cachedModels, configuredProviders),
+      configuredProviders,
+    ),
+  };
+}
+
+function buildModelsSnapshot() {
+  const filteredAliases = getFilteredModelAliases();
+  return {
+    filteredAliases,
+    modelsJson: _buildModelsJson(
+      registeredAdapters,
+      cachedModels,
+      filteredAliases,
+      getRuntimeCatalogSnapshot(),
+      {
+        routingModelMetadata: Object.fromEntries(
+          registeredAdapters.map(adapter => [adapter.name, getRuntimeModels(adapter.name) || []]),
+        ),
+        modelsFetchComplete: isModelFetchComplete(),
+        routingEndpointScope: routing?.getConfiguredEndpointScope?.() ?? null,
+      },
+    ),
+  };
+}
+
+let pricingCatalogueReady = null;
+
 const { healthResponse, reflectEndpoints, handleManagementEndpoint } = createManagementHandlers({
   getAdapters: () => registeredAdapters,
   getCachedModels: () => cachedModels,
+  getRuntimeModelMetadata: () => getRuntimeCatalogSnapshot(),
+  getRoutingModelMetadata: () => Object.fromEntries(
+    registeredAdapters.map(adapter => [adapter.name, getRuntimeModels(adapter.name) || []]),
+  ),
   isModelFetchComplete: () => isModelFetchComplete(),
+  getProviderDiscoveryState: provider => getProviderDiscoveryState(provider),
+  waitForProviderDiscovery: (provider, timeoutMs, signal) => waitForProviderDiscovery(provider, timeoutMs, signal),
+  waitForPricingCatalogue: () => pricingCatalogueReady,
   getKeyValidationState: () => ({ complete: isKeyValidationComplete(), results: keyValidationResults }),
   getLimiter: () => limiter,
   httpsProxy: HTTPS_PROXY,
-  getModelAliases: () => {
-    if (!MODEL_ALIASES) return null;
-    return { models: filterResolvableAliases(MODEL_ALIASES.models, cachedModels) };
-  },
+  getModelAliases: getFilteredModelAliases,
+  modelPolicy: MODEL_POLICY_CONFIG,
   getModelFallback: () => MODEL_FALLBACK,
   getEffectiveModelFallback: () => getEffectiveModelFallbackForReflect(registeredAdapters),
-  getEffectiveTokenUsage: () => getEffectiveTokenReflectState(),
   getAiCreditsUsage: () => getAiCreditsReflectState(),
+  getTimeoutSteeringUsage: () => getTimeoutSteeringReflectState(),
   getMaxRunsUsage: () => getMaxRunsReflectState(),
   getMaxCacheMissesUsage: () => getMaxCacheMissesReflectState(),
   getPermissionDeniedUsage: () => getPermissionDeniedReflectState(),
+  getRoutingState: () => routing?.getReflectState() ?? null,
+  getRoutingEndpointScope: () => routing?.getConfiguredEndpointScope?.() ?? null,
+  diagnosticsContext,
+  getRecentModelDecisions: () => modelDecisionObservation.getRecent(),
+  modelBudgetEnabled: Boolean(process.env.AWF_ENCLAVE_AGENT_MODEL_BUDGET_SECRET),
 });
 
 function buildModelsJson() {
-  const filteredAliases = MODEL_ALIASES
-    ? { models: filterResolvableAliases(MODEL_ALIASES.models, cachedModels) }
-    : null;
-  return _buildModelsJson(registeredAdapters, cachedModels, filteredAliases);
+  return buildModelsSnapshot().modelsJson;
 }
 
 function writeModelsJson(logDir) {
-  const filteredAliases = MODEL_ALIASES
-    ? { models: filterResolvableAliases(MODEL_ALIASES.models, cachedModels) }
-    : null;
-  return _writeModelsJson(registeredAdapters, cachedModels, filteredAliases, logDir);
+  const { filteredAliases, modelsJson } = buildModelsSnapshot();
+  return _writeModelsJson(registeredAdapters, cachedModels, filteredAliases, logDir, modelsJson);
 }
 
-function createProviderServer(adapter) {
+function createProviderServer(adapter, catalogueReady) {
+  if (catalogueReady && !pricingCatalogueReady) pricingCatalogueReady = catalogueReady;
   return createProviderServerFactory(adapter, {
     handleManagementEndpoint,
     reflectEndpoints,
     checkRateLimit,
-    proxyRequest,
+    proxyRequest: modelDecisionObservation.wrapProxyRequest(proxyRequest),
     proxyWebSocket,
+    routing,
+    modelBudgetEnabled: Boolean(process.env.AWF_ENCLAVE_AGENT_MODEL_BUDGET_SECRET),
+    catalogueReady,
   });
 }
 
 if (require.main === module) {
+  const fallbackModelErrors = validateFallbackModelsConfig();
+  if (fallbackModelErrors.length > 0) {
+    for (const message of fallbackModelErrors) {
+      logRequest('error', 'fallback_models_invalid', { message });
+    }
+    process.exit(1);
+  }
   bootPrimary({
     registeredAdapters,
     createProviderServer,
@@ -171,11 +288,14 @@ if (require.main === module) {
     otelShutdown,
     logRequest,
     HTTPS_PROXY,
+    routing,
+    catalogue: getCatalogueLoader(),
   });
 }
 
 module.exports = {
   proxyRequest,
+  validateFallbackModelsConfig,
   proxyWebSocket,
   buildUpstreamPath,
   shouldStripHeader,
@@ -199,6 +319,7 @@ module.exports = {
   healthResponse,
   buildModelsJson,
   writeModelsJson,
+  getConfiguredModelCacheKeys,
   extractBillingHeaders,
   createProviderServer,
 };

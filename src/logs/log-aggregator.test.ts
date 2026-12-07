@@ -147,6 +147,25 @@ describe('log-aggregator', () => {
       expectOnlyValidTunnelStats(stats);
     });
 
+    it('should filter out NONE_* Squid preflight entries', () => {
+      const [first, second] = validTunnelEntries();
+      const entries: ParsedLogEntry[] = [
+        first,
+        createLogEntry({
+          domain: 'allowed.example.com',
+          url: 'allowed.example.com:443',
+          decision: 'NONE_NONE:HIER_NONE',
+          statusCode: 0,
+          isAllowed: false,
+        }),
+        second,
+      ];
+
+      const stats = aggregateLogs(entries);
+
+      expectOnlyValidTunnelStats(stats);
+    });
+
     it('should handle multiple transaction-end-before-headers entries', () => {
       const [first, second] = validTunnelEntries();
       const entries: ParsedLogEntry[] = [
@@ -161,16 +180,42 @@ describe('log-aggregator', () => {
       expectOnlyValidTunnelStats(stats);
     });
 
+    it('should filter out ssl_bump step1 and other NONE decision entries', () => {
+      const [first, second] = validTunnelEntries();
+      const entries: ParsedLogEntry[] = [
+        first,
+        createLogEntry({
+          domain: 'github.com',
+          url: 'github.com:443',
+          decision: 'NONE_NONE:HIER_NONE',
+          statusCode: 0,
+          isAllowed: false,
+        }),
+        second,
+        createLogEntry({
+          domain: 'upstream-blocked.example',
+          url: 'error:transaction-end-before-headers',
+          decision: 'NONE_MISS:HIER_DIRECT',
+          statusCode: 0,
+          isAllowed: false,
+        }),
+      ];
+
+      const stats = aggregateLogs(entries);
+
+      expectOnlyValidTunnelStats(stats);
+    });
+
     it('should still count time range from all entries including filtered ones', () => {
       const entries: ParsedLogEntry[] = [
         createLogEntry({ 
-          timestamp: 1000.0,
+          timestamp: 1200.0,
           domain: 'github.com', 
           url: 'github.com:443',
           isAllowed: true 
         }),
         createLogEntry({ 
-          timestamp: 1500.0,
+          timestamp: 1000.0,
           domain: '-', 
           url: 'error:transaction-end-before-headers',
           decision: 'NONE_NONE:HIER_NONE',
@@ -178,11 +223,12 @@ describe('log-aggregator', () => {
           isAllowed: false 
         }),
         createLogEntry({ 
-          timestamp: 2000.0,
+          timestamp: 1800.0,
           domain: 'npmjs.org', 
           url: 'npmjs.org:443',
           isAllowed: true 
         }),
+        transactionEndEntry({ timestamp: 2000.0 }),
       ];
 
       const stats = aggregateLogs(entries);
@@ -192,6 +238,7 @@ describe('log-aggregator', () => {
         start: 1000.0,
         end: 2000.0,
       });
+      expectOnlyValidTunnelStats(stats);
     });
   });
 
@@ -355,6 +402,88 @@ describe('log-aggregator', () => {
     });
   });
 
+  describe('AWF-internal domain filtering', () => {
+    it('should filter denied entries for AWF Docker network IPs', () => {
+      const entries: ParsedLogEntry[] = [
+        createLogEntry({ domain: 'github.com', isAllowed: true }),
+        createLogEntry({ domain: '172.30.0.30', isAllowed: false, decision: 'TCP_DENIED:HIER_NONE', statusCode: 403 }),
+        createLogEntry({ domain: '172.30.0.1', isAllowed: false, decision: 'TCP_DENIED:HIER_NONE', statusCode: 403 }),
+      ];
+
+      const stats = aggregateLogs(entries);
+
+      expect(stats.totalRequests).toBe(1);
+      expect(stats.allowedRequests).toBe(1);
+      expect(stats.deniedRequests).toBe(0);
+      expect(stats.byDomain.has('172.30.0.30')).toBe(false);
+      expect(stats.byDomain.has('172.30.0.1')).toBe(false);
+    });
+
+    it('should filter denied entries for MCP Gateway hostname (awmgmcpg)', () => {
+      const entries: ParsedLogEntry[] = [
+        createLogEntry({ domain: 'github.com', isAllowed: true }),
+        createLogEntry({ domain: 'awmgmcpg', isAllowed: false, decision: 'TCP_DENIED:HIER_NONE', statusCode: 403 }),
+        createLogEntry({ domain: 'awmg-mcpg', isAllowed: false, decision: 'TCP_DENIED:HIER_NONE', statusCode: 403 }),
+        createLogEntry({ domain: 'evil.com', isAllowed: false, decision: 'TCP_DENIED:HIER_NONE', statusCode: 403 }),
+      ];
+
+      const stats = aggregateLogs(entries);
+
+      expect(stats.totalRequests).toBe(2); // github.com + evil.com
+      expect(stats.allowedRequests).toBe(1);
+      expect(stats.deniedRequests).toBe(1);
+      expect(stats.byDomain.has('awmgmcpg')).toBe(false);
+      expect(stats.byDomain.has('awmg-mcpg')).toBe(false);
+      expect(stats.byDomain.has('evil.com')).toBe(true);
+    });
+
+    it('should not filter ALLOWED entries for internal domains (explicit allowlist)', () => {
+      // When an operator explicitly adds a topology peer to the allowlist,
+      // allowed traffic to that peer should still appear in stats.
+      const entries: ParsedLogEntry[] = [
+        createLogEntry({ domain: 'awmg-mcpg', isAllowed: true }),
+      ];
+
+      const stats = aggregateLogs(entries);
+
+      // Allowed internal-domain traffic is NOT filtered — only denied entries are
+      expect(stats.totalRequests).toBe(1);
+      expect(stats.byDomain.has('awmg-mcpg')).toBe(true);
+    });
+
+    it('should still track time range from filtered internal-domain entries', () => {
+      const entries: ParsedLogEntry[] = [
+        createLogEntry({ timestamp: 1200.0, domain: 'github.com', isAllowed: true }),
+        createLogEntry({ timestamp: 1000.0, domain: 'awmgmcpg', isAllowed: false, decision: 'TCP_DENIED:HIER_NONE', statusCode: 403 }),
+        createLogEntry({ timestamp: 1800.0, domain: 'npmjs.org', isAllowed: true }),
+        createLogEntry({ timestamp: 2000.0, domain: 'awmgmcpg', isAllowed: false, decision: 'TCP_DENIED:HIER_NONE', statusCode: 403 }),
+      ];
+
+      const stats = aggregateLogs(entries);
+
+      // Time range includes all entries, even filtered ones
+      expect(stats.timeRange).toEqual({ start: 1000.0, end: 2000.0 });
+      // But filtered entries don't count toward requests
+      expect(stats.totalRequests).toBe(2);
+      expect(stats.allowedRequests).toBe(2);
+      expect(stats.deniedRequests).toBe(0);
+      expect(stats.byDomain.has('awmgmcpg')).toBe(false);
+    });
+
+    it('should produce zero deniedRequests when all blocked traffic is AWF-internal', () => {
+      const entries: ParsedLogEntry[] = [
+        createLogEntry({ domain: 'github.com', isAllowed: true }),
+        createLogEntry({ domain: 'awmgmcpg', isAllowed: false, decision: 'TCP_DENIED:HIER_NONE', statusCode: 403 }),
+        createLogEntry({ domain: '172.30.0.30', isAllowed: false, decision: 'TCP_DENIED:HIER_NONE', statusCode: 403 }),
+      ];
+
+      const stats = aggregateLogs(entries);
+
+      expect(stats.deniedRequests).toBe(0);
+      expect(stats.totalRequests).toBe(1);
+    });
+  });
+
   describe('loadAndAggregate', () => {
     it('should correctly detect blocked domains from real log lines', async () => {
       const mockLogContent = [
@@ -398,9 +527,10 @@ describe('log-aggregator', () => {
       expect(githubStats!.denied).toBe(0);
     });
 
-    it('should detect blocked HTTP domains from real log lines', async () => {
+    it('distinguishes upstream HTTP 403 responses from Squid policy denials', async () => {
       const mockLogContent = [
         '1761074374.646 172.30.0.20:39748 example.com:80 93.184.216.34:80 1.1 GET 200 TCP_MISS:HIER_DIRECT http://example.com/ "-"',
+        '1761074374.900 172.30.0.20:39748 example.com:80 93.184.216.34:80 1.1 GET 403 TCP_MISS:HIER_DIRECT http://example.com/private "-"',
         '1761074375.123 172.30.0.20:39749 blocked.com:80 -:- 1.1 GET 403 TCP_DENIED:HIER_NONE http://blocked.com/exfil "-"',
       ].join('\n');
 
@@ -414,14 +544,12 @@ describe('log-aggregator', () => {
 
       const stats = await loadAndAggregate(source);
 
-      expect(stats.totalRequests).toBe(2);
-      expect(stats.allowedRequests).toBe(1);
+      expect(stats.totalRequests).toBe(3);
+      expect(stats.allowedRequests).toBe(2);
       expect(stats.deniedRequests).toBe(1);
 
-      const blockedStats = stats.byDomain.get('blocked.com');
-      expect(blockedStats).toBeDefined();
-      expect(blockedStats!.denied).toBe(1);
-      expect(blockedStats!.allowed).toBe(0);
+      expect(stats.byDomain.get('example.com')).toEqual({ domain: 'example.com', allowed: 2, denied: 0, total: 2 });
+      expect(stats.byDomain.get('blocked.com')).toEqual({ domain: 'blocked.com', allowed: 0, denied: 1, total: 1 });
     });
 
     it('should load and aggregate logs in one call', async () => {
@@ -458,6 +586,30 @@ describe('log-aggregator', () => {
       expect(stats.allowedRequests).toBe(2);
       expect(stats.deniedRequests).toBe(1);
       expect(stats.uniqueDomains).toBe(2);
+    });
+
+    it('should include startup diagnostics when no access.log exists', async () => {
+      const source: LogSource = {
+        type: 'preserved',
+        path: '/tmp/squid-logs-startup',
+      };
+      mockedFs.existsSync.mockImplementation((p) => (
+        p === '/tmp/squid-logs-startup/awf-startup-error.json'
+      ));
+      mockedFs.readFileSync.mockReturnValue(JSON.stringify({
+        timestamp: '2026-09-02T12:45:57.000Z',
+        phase: 'startup',
+        message: 'Refusing to use symlink as bind mountpoint: /usr/local/bin/npm',
+      }));
+
+      const stats = await loadAndAggregate(source);
+
+      expect(stats.totalRequests).toBe(0);
+      expect(stats.startupDiagnostics).toEqual([{
+        timestamp: '2026-09-02T12:45:57.000Z',
+        phase: 'startup',
+        message: 'Refusing to use symlink as bind mountpoint: /usr/local/bin/npm',
+      }]);
     });
   });
 });

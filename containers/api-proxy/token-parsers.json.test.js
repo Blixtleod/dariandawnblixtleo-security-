@@ -10,6 +10,47 @@ const {
 // ── extractUsageFromJson ──────────────────────────────────────────────
 
 describe('extractUsageFromJson', () => {
+  test.each([true, false])('preserves explicit cache inclusion %s through extraction', flag => {
+    const result = extractUsageFromJson(Buffer.from(JSON.stringify({
+      usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 20 },
+        input_tokens_include_cache: flag },
+    })));
+    expect(normalizeUsage(result.usage).input_tokens_include_cache).toBe(flag);
+  });
+
+  test('extracts Decisions usage with cache reads, cache writes, and reasoning', () => {
+    const usage = {
+      input_tokens: 1000,
+      output_tokens: 50,
+      total_tokens: 1050,
+      input_tokens_details: { cached_tokens: 400, cache_write_tokens: 300 },
+      output_tokens_details: { reasoning_tokens: 20 },
+    };
+    const result = extractUsageFromJson(Buffer.from(JSON.stringify({
+      model: 'gpt-6-luna',
+      answers: [{ type: 'predicate', name: null, probability: 0.95 }],
+      usage,
+    })));
+    expect(result.model).toBe('gpt-6-luna');
+    const normalized = {
+      input_tokens: 1000,
+      output_tokens: 50,
+      cache_read_tokens: 400,
+      cache_write_tokens: 300,
+      reasoning_tokens: 20,
+      input_tokens_include_cache: true,
+    };
+    expect(normalizeUsage(result.usage)).toEqual(normalized);
+    expect(normalizeUsage(usage)).toEqual({ ...normalized, reasoning_tokens: 0 });
+  });
+
+  test('ignores malformed nested cache-write counts', () => {
+    const result = extractUsageFromJson(Buffer.from(JSON.stringify({
+      usage: { input_tokens: 100, input_tokens_details: { cache_write_tokens: '300' } },
+    })));
+    expect(normalizeUsage(result.usage).cache_write_tokens).toBe(0);
+  });
+
   test('extracts OpenAI usage format', () => {
     const body = Buffer.from(JSON.stringify({
       id: 'chatcmpl-123',
@@ -108,6 +149,7 @@ describe('extractUsageFromJson', () => {
       completion_tokens: 256,
       total_tokens: 41600,
       cache_read_input_tokens: 36500,
+      input_tokens_include_cache: true,
     });
   });
 
@@ -178,6 +220,7 @@ describe('extractUsageFromJson', () => {
       output_tokens: 64,
       total_tokens: 40064,
       cache_read_input_tokens: 32128,
+      input_tokens_include_cache: true,
     });
   });
 
@@ -206,6 +249,7 @@ describe('extractUsageFromJson', () => {
       output_tokens: 30,
       total_tokens: 150,
       cache_read_input_tokens: 77,
+      input_tokens_include_cache: true,
     });
   });
 
@@ -240,6 +284,7 @@ describe('extractUsageFromJson', () => {
       output_tokens: 30,
       total_tokens: 150,
       cache_read_input_tokens: 77,
+      input_tokens_include_cache: true,
     });
   });
 
@@ -273,6 +318,27 @@ describe('extractUsageFromJson', () => {
       total_tokens: 719397,
       reasoning_tokens: 7715,
       cache_read_input_tokens: 672256,
+      input_tokens_include_cache: true,
+    });
+  });
+
+  test('extracts OpenRouter output_tokens_details.thinking_tokens as reasoning tokens', () => {
+    const body = Buffer.from(JSON.stringify({
+      model: 'deepseek/deepseek-v4.1-flash',
+      usage: {
+        input_tokens: 18,
+        output_tokens: 20,
+        output_tokens_details: { thinking_tokens: 16 },
+        cache_read_input_tokens: 2816,
+      },
+    }));
+
+    const result = extractUsageFromJson(body);
+    expect(result.usage).toEqual({
+      input_tokens: 18,
+      output_tokens: 20,
+      reasoning_tokens: 16,
+      cache_read_input_tokens: 2816,
     });
   });
 });
@@ -342,6 +408,7 @@ describe('extractUsageFromJson with copilot_usage', () => {
       cache_read_tokens: 30,
       cache_write_tokens: 0,
       reasoning_tokens: 0,
+      input_tokens_include_cache: true,
     });
   });
 

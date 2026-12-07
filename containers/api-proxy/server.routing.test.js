@@ -6,6 +6,8 @@
 
 const {
   normalizeApiTarget,
+  getTargetScheme,
+  stripTargetScheme,
   parseApiTargetAndBasePath,
   normalizeBasePath,
   buildUpstreamPath,
@@ -19,8 +21,8 @@ describe('normalizeApiTarget', () => {
     expect(normalizeApiTarget('https://my-gateway.example.com')).toBe('my-gateway.example.com');
   });
 
-  it('should strip http:// prefix', () => {
-    expect(normalizeApiTarget('http://my-gateway.example.com')).toBe('my-gateway.example.com');
+  it('should preserve an explicit http:// prefix', () => {
+    expect(normalizeApiTarget('http://my-gateway.example.com')).toBe('http://my-gateway.example.com');
   });
 
   it('should preserve bare hostname', () => {
@@ -44,12 +46,63 @@ describe('normalizeApiTarget', () => {
     expect(normalizeApiTarget('api.https.example.com')).toBe('api.https.example.com');
   });
 
-  it('should discard port from URL', () => {
-    expect(normalizeApiTarget('https://my-gateway.example.com:8443')).toBe('my-gateway.example.com');
+  it('should preserve port from URL', () => {
+    expect(normalizeApiTarget('https://my-gateway.example.com:8443')).toBe('my-gateway.example.com:8443');
   });
 
   it('should discard query and fragment from URL', () => {
     expect(normalizeApiTarget('https://my-gateway.example.com/path?key=val#frag')).toBe('my-gateway.example.com');
+  });
+
+  it('does not log credentials, paths, queries, or fragments from API targets', () => {
+    const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      normalizeApiTarget('https://' + 'user:pass@my-gateway.example.com:8443/private/path?key=secret#fragment');
+      const message = warning.mock.calls[0][0];
+      expect(message).toContain('https://my-gateway.example.com:8443');
+      for (const secret of ['user', 'password', '/private/path', 'key=secret', 'fragment']) {
+        expect(message).not.toContain(secret);
+      }
+
+      warning.mockClear();
+      normalizeApiTarget('https://' + 'user:pass@bad host.example/path?key=secret');
+      for (const secret of ['user', 'pass', 'bad host', 'key=secret']) {
+        expect(warning.mock.calls[0][0]).not.toContain(secret);
+      }
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it('should preserve port from an explicit http:// URL and preserve the scheme', () => {
+    expect(normalizeApiTarget('http://my-gateway.example.com:11434')).toBe('http://my-gateway.example.com:11434');
+  });
+
+  it.each([
+    ['gateway.example.com:8443', 'gateway.example.com:8443'],
+    ['https://gateway.example.com:443', 'gateway.example.com'],
+    ['http://gateway.example.com:80', 'http://gateway.example.com'],
+    ['http://[::1]:11434', 'http://[::1]:11434'],
+    ['https://' + 'user:pass@gateway.example.com:8443/v1?key=secret#frag', 'gateway.example.com:8443'],
+  ])('normalizes %s without propagating credentials or query', (value, expected) => {
+    expect(normalizeApiTarget(value)).toBe(expected);
+  });
+});
+
+describe('getTargetScheme / stripTargetScheme', () => {
+  it('returns https for a bare hostname', () => {
+    expect(getTargetScheme('api.openai.com')).toBe('https');
+    expect(stripTargetScheme('api.openai.com')).toBe('api.openai.com');
+  });
+
+  it('returns http and strips the prefix for an explicit http:// target', () => {
+    expect(getTargetScheme('http://gateway.example.com')).toBe('http');
+    expect(stripTargetScheme('http://gateway.example.com')).toBe('gateway.example.com');
+  });
+
+  it('handles undefined targets gracefully', () => {
+    expect(getTargetScheme(undefined)).toBe('https');
+    expect(stripTargetScheme(undefined)).toBeUndefined();
   });
 });
 
@@ -67,9 +120,29 @@ describe('parseApiTargetAndBasePath', () => {
   it('returns empty values for invalid input', () => {
     expect(parseApiTargetAndBasePath('://invalid')).toEqual({ target: undefined, basePath: '' });
   });
+
+  it.each([
+    ['http://' + 'user:pass@localhost:11434/v1/?key=secret#fragment', 'http://localhost:11434'],
+    ['https://gateway.example.com:8443/v1/', 'gateway.example.com:8443'],
+    ['gateway.example.com:8443/v1/', 'gateway.example.com:8443'],
+  ])('preserves scheme, port and base path for %s', (value, target) => {
+    expect(parseApiTargetAndBasePath(value)).toEqual({ target, basePath: '/v1' });
+  });
 });
 
 describe('createAdapterMethods', () => {
+  it.each([
+    ['http://localhost:11434', 'http://localhost:11434/v1/models'],
+    ['gateway.example.com:8443', 'https://gateway.example.com:8443/v1/models'],
+  ])('preserves target %s in discovery and validation', (rawTarget, url) => {
+    const adapter = createAdapterMethods({
+      apiKey: 'test-key', rawTarget, basePath: '/v1',
+      provider: 'test', port: 12345, modelsPath: '/v1/models',
+    });
+    expect(adapter.getModelsFetchConfig().url).toBe(url);
+    expect(adapter.getValidationProbe().url).toBe(url);
+  });
+
   it('builds default validation, model-fetch, and reflection methods', () => {
     const methods = createAdapterMethods({
       apiKey: 'sk-test',
@@ -168,15 +241,31 @@ describe('createAdapterMethods', () => {
 });
 
 describe('makeProviderNotConfiguredResponse', () => {
-  it('builds a standard provider_not_configured 503 payload', () => {
+  it('builds a non-retryable provider_not_configured 403 payload by default', () => {
     expect(makeProviderNotConfiguredResponse('anthropic', 10001, 'missing key')).toEqual({
-      statusCode: 503,
+      statusCode: 403,
       body: {
         error: {
           message: 'missing key',
           type: 'provider_not_configured',
           provider: 'anthropic',
           port: 10001,
+          retryable: false,
+        },
+      },
+    });
+  });
+
+  it('builds a retryable provider_not_configured 503 payload when opted in', () => {
+    expect(makeProviderNotConfiguredResponse('copilot', 10002, 'token not ready', { retryable: true })).toEqual({
+      statusCode: 503,
+      body: {
+        error: {
+          message: 'token not ready',
+          type: 'provider_not_configured',
+          provider: 'copilot',
+          port: 10002,
+          retryable: true,
         },
       },
     });

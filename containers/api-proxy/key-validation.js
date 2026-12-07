@@ -1,30 +1,58 @@
 'use strict';
 
-const { fetchJson, httpProbe, extractModelIds } = require('./model-discovery');
+const { httpProbe } = require('./model-discovery');
+const {
+  getRuntimeModels,
+  getRuntimeCatalogSnapshot,
+} = require('./runtime-model-catalog');
+const { fetchPaginatedModels } = require('./model-pagination');
+const {
+  cachedModels,
+  providerDiscoveryStates,
+  inFlightProviderDiscoveries,
+  getModelCacheGeneration,
+  getProviderDiscoveryState,
+  setProviderDiscoveryState,
+  publishProviderSnapshot,
+  waitForProviderDiscovery,
+  resetModelCacheState,
+  setModelFetchComplete,
+  isModelFetchComplete,
+} = require('./provider-discovery-state');
 const { logRequest } = require('./logging');
 const { resolveModel } = require('./model-resolver');
 
-/** @type {Record<string, string[]|null>} */
-const cachedModels = {};
-let modelFetchComplete = false;
-
-/** @type {Record<string, { status: 'pending'|'valid'|'auth_rejected'|'network_error'|'inconclusive'|'skipped', message: string }>} */
+/** @type {Record<string, { status: 'pending'|'valid'|'auth_rejected'|'network_error'|'inconclusive'|'skipped', message: string, code?: string }>} */
 const keyValidationResults = {};
 let keyValidationComplete = false;
 
 let getRegisteredAdapters = () => [];
 let getModelAliases = () => null;
 
+const brokerFailures = Object.freeze({
+  ERR_TOKEN_BROKER_CONFIGURATION: ['inconclusive', 'Token broker configuration is invalid. Check the broker configuration.'],
+  ERR_TOKEN_BROKER_OIDC: ['inconclusive', 'Token broker identity acquisition failed. Check Actions OIDC permissions and availability.'],
+  ERR_TOKEN_BROKER_UNAUTHORIZED: ['auth_rejected', 'Token broker authorization failed. Check broker authorization policy and workflow identity.'],
+  ERR_TOKEN_BROKER_UNSUPPORTED: ['inconclusive', 'Token broker capability is unsupported. Check broker compatibility.'],
+  ERR_TOKEN_BROKER_UNAVAILABLE: ['network_error', 'Token broker is unavailable. Check broker connectivity and retry.'],
+  ERR_TOKEN_BROKER_MALFORMED_RESPONSE: ['inconclusive', 'Token broker response is invalid. Check the broker response contract.'],
+});
+
+function validationPreparationFailure(err, adapter) {
+  let code = err?.brokerErrorCode || err?.code;
+  if (adapter.renewableAuth && !(typeof code === 'string' && Object.hasOwn(brokerFailures, code))) {
+    code = 'ERR_TOKEN_BROKER_UNAVAILABLE';
+  }
+  if (typeof code === 'string' && Object.hasOwn(brokerFailures, code)) {
+    const [status, message] = brokerFailures[code];
+    return { status, message, code };
+  }
+  return { status: 'auth_rejected', message: 'Provider authentication unavailable' };
+}
+
 function configureKeyValidation(options = {}) {
   if (typeof options.getRegisteredAdapters === 'function') getRegisteredAdapters = options.getRegisteredAdapters;
   if (typeof options.getModelAliases === 'function') getModelAliases = options.getModelAliases;
-}
-
-function resetModelCacheState() {
-  for (const key of Object.keys(cachedModels)) {
-    delete cachedModels[key];
-  }
-  modelFetchComplete = false;
 }
 
 function resetKeyValidationState() {
@@ -34,50 +62,103 @@ function resetKeyValidationState() {
   keyValidationComplete = false;
 }
 
-function setModelFetchComplete(value) {
-  modelFetchComplete = Boolean(value);
-}
-
 function setKeyValidationComplete(value) {
   keyValidationComplete = Boolean(value);
-}
-
-function isModelFetchComplete() {
-  return modelFetchComplete;
 }
 
 function isKeyValidationComplete() {
   return keyValidationComplete;
 }
 
-async function refreshProviderModelsForResolution(provider) {
-  const adapter = getRegisteredAdapters().find(a => a.name === provider);
-  const config = adapter?.getModelsFetchConfig?.();
-  if (!config) return;
+function runProviderDiscovery(adapter, { mode }) {
+  const provider = adapter.name;
+  const existing = inFlightProviderDiscoveries.get(provider);
+  if (existing) return existing;
 
-  try {
-    const json = await fetchJson(config.url, config.opts, 10_000);
-    const extracted = extractModelIds(json);
-    if (Array.isArray(extracted) && extracted.length > 0) {
-      cachedModels[config.cacheKey] = extracted;
-      logRequest('debug', 'model_cache_refresh', {
+  const generation = getModelCacheGeneration();
+  const task = (async () => {
+    let config;
+    try {
+      config = await adapter.getModelsFetchConfig?.();
+    } catch (err) {
+      if (generation !== getModelCacheGeneration()) return;
+      if (mode === 'refresh') {
+        logRequest('warn', 'model_cache_refresh_failed', {
+          provider,
+          error: adapter?.renewableAuth ? 'Copilot token broker model refresh unavailable'
+            : String(err && err.message ? err.message : err),
+        });
+      }
+      if (providerDiscoveryStates[provider] !== 'ready') {
+        if (mode === 'startup') cachedModels[provider] = null;
+        setProviderDiscoveryState(provider, 'failed');
+      }
+      return;
+    }
+    if (generation !== getModelCacheGeneration()) return;
+    if (!config) {
+      if (providerDiscoveryStates[provider] === 'pending' ||
+          (mode === 'startup' && providerDiscoveryStates[provider] !== 'ready')) {
+        setProviderDiscoveryState(provider, 'failed');
+      }
+      return;
+    }
+
+    const result = await fetchPaginatedModels(provider, config, adapter);
+    if (generation !== getModelCacheGeneration()) return;
+
+    if (result.ok) {
+      publishProviderSnapshot(provider, config.cacheKey, result.models, result.metadata);
+      if (mode === 'refresh') {
+        logRequest('debug', 'model_cache_refresh', {
+          provider,
+          cache_key: config.cacheKey,
+          models_count: result.models.length,
+          pages_fetched: result.pagesFetched,
+        });
+      }
+      return;
+    }
+
+    const wasReady = providerDiscoveryStates[provider] === 'ready';
+    if (!wasReady) {
+      if (cachedModels[config.cacheKey] === undefined) {
+        cachedModels[config.cacheKey] = null;
+      }
+      setProviderDiscoveryState(provider, 'failed');
+    }
+    if (mode === 'refresh' || wasReady) {
+      logRequest('warn', 'model_cache_refresh_failed', {
         provider,
-        cache_key: config.cacheKey,
-        models_count: extracted.length,
+        reason: result.reason,
+        pages_fetched: result.pagesFetched,
+        ...(result.error ? { error: result.error } : {}),
       });
     }
-  } catch (err) {
-    logRequest('debug', 'model_cache_refresh_failed', {
-      provider,
-      error: String(err && err.message ? err.message : err),
-    });
-  }
+  })().finally(() => {
+    if (inFlightProviderDiscoveries.get(provider) === task) {
+      inFlightProviderDiscoveries.delete(provider);
+    }
+  });
+
+  inFlightProviderDiscoveries.set(provider, task);
+  return task;
 }
 
-async function probeProvider(provider, url, opts, timeoutMs) {
+async function refreshProviderModelsForResolution(provider) {
+  const adapter = getRegisteredAdapters().find(a => a.name === provider);
+  if (!adapter) return;
+  await runProviderDiscovery(adapter, { mode: 'refresh' });
+}
+
+async function probeProvider(provider, url, opts, timeoutMs, adapter) {
   keyValidationResults[provider] = { status: 'pending', message: 'Validating...' };
   try {
     const status = await httpProbe(url, opts, timeoutMs);
+    if (adapter?.renewableAuth) {
+      if ((status >= 200 && status < 300) || status === 400) adapter.recordAuthReadiness?.(true);
+      else if (status === 401 || status === 403) adapter.recordAuthReadiness?.(false);
+    }
 
     if (status >= 200 && status < 300) {
       keyValidationResults[provider] = { status: 'valid', message: `HTTP ${status}` };
@@ -93,7 +174,8 @@ async function probeProvider(provider, url, opts, timeoutMs) {
       logRequest('warn', 'key_validation', { provider, status: 'inconclusive', httpStatus: status });
     }
   } catch (err) {
-    const message = err && err.message ? err.message : String(err);
+    const message = adapter?.renewableAuth ? 'Copilot token broker startup validation unavailable'
+      : (err && err.message ? err.message : String(err));
     keyValidationResults[provider] = { status: 'network_error', message };
     logRequest('warn', 'key_validation', { provider, status: 'network_error', error: message });
   }
@@ -111,7 +193,14 @@ async function validateApiKeys(adapters = []) {
   const probes = [];
 
   for (const adapter of adapters) {
-    const probe = adapter.getValidationProbe?.();
+    let probe;
+    try {
+      probe = await adapter.getValidationProbe?.();
+    } catch (err) {
+      keyValidationResults[adapter.name] = validationPreparationFailure(err, adapter);
+      logRequest('warn', 'key_validation', { provider: adapter.name, ...keyValidationResults[adapter.name] });
+      continue;
+    }
     if (!probe) continue;
 
     if (probe.skip) {
@@ -120,29 +209,34 @@ async function validateApiKeys(adapters = []) {
       continue;
     }
 
-    probes.push(probeProvider(adapter.name, probe.url, probe.opts, TIMEOUT_MS));
+    probes.push(probeProvider(adapter.name, probe.url, probe.opts, TIMEOUT_MS, adapter));
   }
 
   if (probes.length === 0) {
     logRequest('info', 'key_validation', { message: 'No providers to validate' });
     keyValidationComplete = true;
+    _summarizeValidationFailures(mode, adapters);
     return;
   }
 
   await Promise.allSettled(probes);
   keyValidationComplete = true;
-  _summarizeValidationFailures(mode);
+  _summarizeValidationFailures(mode, adapters);
 }
 
-function _summarizeValidationFailures(mode) {
+function _summarizeValidationFailures(mode, adapters) {
   const failures = Object.entries(keyValidationResults)
     .filter(([, r]) => r.status === 'auth_rejected');
 
   if (failures.length > 0) {
     for (const [provider, result] of failures) {
+      const broker = adapters.some(adapter => adapter.name === provider && adapter.renewableAuth)
+        || Object.hasOwn(brokerFailures, result.code || '');
       logRequest('error', 'key_validation_failed', {
         provider,
-        message: `${provider.toUpperCase()} API key validation failed — ${result.message}. Rotate the secret and re-run.`,
+        message: broker
+          ? `${provider.toUpperCase()} token broker validation failed — ${result.message}. Check broker authorization policy, workflow identity and Copilot access.`
+          : `${provider.toUpperCase()} API key validation failed — ${result.message}. Rotate the secret and re-run.`,
       });
     }
     if (mode === 'strict') {
@@ -152,36 +246,29 @@ function _summarizeValidationFailures(mode) {
       });
       process.exit(1);
     }
-  } else {
+  } else if (Object.values(keyValidationResults).every(result => ['valid', 'skipped'].includes(result.status))) {
     logRequest('info', 'key_validation', { message: 'All configured API keys validated successfully' });
   }
 }
 
 async function fetchStartupModels(adapters = []) {
-  const TIMEOUT_MS = 10_000;
-  const fetches = [];
-
   for (const adapter of adapters) {
-    const config = adapter.getModelsFetchConfig?.();
-    if (!config) continue;
-
-    fetches.push(
-      fetchJson(config.url, config.opts, TIMEOUT_MS).then((json) => {
-        cachedModels[config.cacheKey] = extractModelIds(json);
-      })
-    );
+    if (providerDiscoveryStates[adapter.name] !== 'ready') {
+      providerDiscoveryStates[adapter.name] = 'pending';
+    }
   }
 
+  const fetches = adapters.map(adapter => runProviderDiscovery(adapter, { mode: 'startup' }));
+
   await Promise.allSettled(fetches);
-  modelFetchComplete = true;
+  setModelFetchComplete(true);
 }
 
 /**
  * Resolve a model ID for startup validation across all providers.
  *
  * Uses resolveModel for proper alias resolution — recursive, cycle-protected,
- * case-insensitive. Middle-power fallback is intentionally disabled so only
- * genuine alias→model and direct matches are counted.
+ * case-insensitive — so only genuine alias→model and direct matches are counted.
  *
  * @param {string} requestedModel
  * @param {{ models: Record<string, string[]|{patterns: string[], fallback?: boolean}> }|null} modelAliases
@@ -234,13 +321,9 @@ function validateRequestedModel() {
     for (const line of resolution.log) {
       logRequest('debug', 'model_validation_step', { message: line, provider: resolution.provider });
     }
-    // resolved_via is 'alias' when: the model name matches an alias key (alias lookup
-    // takes precedence in resolveModel) OR the resolved name differs from the request.
+    // An explicit provider model takes precedence over a matching alias key.
     const requestedKey = requestedModel.toLowerCase();
-    const isAlias = modelAliases
-      ? Object.keys(modelAliases.models).some(k => k.toLowerCase() === requestedKey)
-      : false;
-    const resolvedVia = isAlias || resolution.resolvedModel.toLowerCase() !== requestedKey ? 'alias' : 'direct';
+    const resolvedVia = resolution.resolvedModel.toLowerCase() !== requestedKey ? 'alias' : 'direct';
     logRequest('info', 'model_validation', {
       requested_model: requestedModel,
       resolved_via: resolvedVia,
@@ -255,6 +338,10 @@ const testHelpers = { _resolveModelForValidation };
 module.exports = {
   keyValidationResults,
   cachedModels,
+  getProviderDiscoveryState,
+  waitForProviderDiscovery,
+  getRuntimeModels,
+  getRuntimeCatalogSnapshot,
   configureKeyValidation,
   resetKeyValidationState,
   resetModelCacheState,

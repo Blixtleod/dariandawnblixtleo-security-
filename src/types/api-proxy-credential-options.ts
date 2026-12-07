@@ -3,6 +3,8 @@
  */
 
 export interface ApiProxyCredentialOptions {
+  openaiTrustedService?: import('../trusted-service').TrustedService;
+  anthropicTrustedService?: import('../trusted-service').TrustedService;
   /**
    * Enable API proxy sidecar for holding authentication credentials
    *
@@ -12,12 +14,13 @@ export interface ApiProxyCredentialOptions {
    * - Routes all traffic through Squid to respect domain whitelisting
    * - Proxies requests to LLM providers
    *
-   * The sidecar exposes four endpoints accessible from the agent container:
+   * The sidecar exposes these endpoints accessible from the agent container:
    * - http://api-proxy:10000 - OpenAI API proxy (for Codex) {@link API_PROXY_PORTS.OPENAI}
    * - http://api-proxy:10001 - Anthropic API proxy (for Claude) {@link API_PROXY_PORTS.ANTHROPIC}
    * - http://api-proxy:10002 - GitHub Copilot API proxy {@link API_PROXY_PORTS.COPILOT}
    * - http://api-proxy:10003 - Google Gemini API proxy {@link API_PROXY_PORTS.GEMINI}
    * - http://api-proxy:10004 - Google Vertex AI API proxy {@link API_PROXY_PORTS.VERTEX}
+   * - http://api-proxy:10005 - Azure Foundry API proxy {@link API_PROXY_PORTS.FOUNDRY}
    *
    * When the corresponding API key is provided, the following environment
    * variables are set in the agent container:
@@ -26,6 +29,8 @@ export interface ApiProxyCredentialOptions {
    * - COPILOT_API_URL=http://api-proxy:10002 (set when COPILOT_GITHUB_TOKEN is provided)
    * - CLAUDE_CODE_API_KEY_HELPER=/usr/local/bin/get-claude-key.sh (set when ANTHROPIC_API_KEY is provided, or when AWF_AUTH_TYPE=github-oidc and AWF_AUTH_PROVIDER=anthropic)
    * - GOOGLE_VERTEX_BASE_URL=http://api-proxy:10004 (set when GOOGLE_API_KEY is provided)
+   * - FOUNDRY_BASE_URL=http://api-proxy:10005 (set when FOUNDRY_API_TARGET is provided)
+   *   Foundry clients supply the full native or OpenAI-compatible resource path.
    *
    * API keys are passed via environment variables:
    * - OPENAI_API_KEY - Optional OpenAI API key for Codex
@@ -34,6 +39,7 @@ export interface ApiProxyCredentialOptions {
    * - COPILOT_PROVIDER_API_KEY - Optional upstream BYOK API key for Copilot-compatible providers
    * - GEMINI_API_KEY - Optional Google Gemini API key
    * - GOOGLE_API_KEY - Optional Google API key for Vertex AI
+   * - FOUNDRY_API_KEY - Foundry API key (Entra-token authentication is disabled)
    *
    * @default false
    * @example
@@ -47,6 +53,7 @@ export interface ApiProxyCredentialOptions {
    * @see API_PROXY_PORTS for port configuration
    */
   enableApiProxy?: boolean;
+  copilotTokenBroker?: boolean;
 
   /**
    * OpenAI API key for Codex (used by API proxy sidecar)
@@ -138,7 +145,7 @@ export interface ApiProxyCredentialOptions {
    *
    * When set, the proxy uses this header name instead of the default
    * standard Authorization bearer-header format. The key is sent as the raw header
-   * value without a "Bearer" prefix.
+   * value without a "Bearer" prefix unless openaiApiAuthScheme is set.
    *
    * Useful for internal AI gateways (e.g. Azure OpenAI) that require a
    * different header name such as `api-key`.
@@ -151,6 +158,12 @@ export interface ApiProxyCredentialOptions {
    * @example 'api-key'
    */
   openaiApiAuthHeader?: string;
+
+  /**
+   * Optional HTTP auth scheme token prepended to the OpenAI credential in the sidecar.
+   * Set via --openai-api-auth-scheme or AWF_OPENAI_AUTH_SCHEME.
+   */
+  openaiApiAuthScheme?: string;
 
   /**
    * Custom auth header name for Anthropic API requests (used by API proxy sidecar)
@@ -169,6 +182,12 @@ export interface ApiProxyCredentialOptions {
   anthropicApiAuthHeader?: string;
 
   /**
+   * Optional HTTP auth scheme token prepended to the Anthropic credential in the sidecar.
+   * Set via --anthropic-api-auth-scheme or AWF_ANTHROPIC_AUTH_SCHEME.
+   */
+  anthropicApiAuthScheme?: string;
+
+  /**
    * Anthropic OIDC token exchange endpoint override.
    *
    * When set, AWF passes this value to the API proxy as
@@ -184,7 +203,7 @@ export interface ApiProxyCredentialOptions {
   /** Authentication type. Currently only `'github-oidc'` is supported. Maps to `AWF_AUTH_TYPE`. */
   authType?: string;
 
-  /** Cloud provider for OIDC token exchange (`'azure'`, `'aws'`, `'gcp'`, `'anthropic'`). Maps to `AWF_AUTH_PROVIDER`. */
+  /** Cloud provider for OIDC token exchange (`'azure'`, `'aws'`, `'gcp'`, `'anthropic'`, `'databricks'`). Maps to `AWF_AUTH_PROVIDER`. */
   authProvider?: string;
 
   /** Audience claim for the GitHub OIDC token. Maps to `AWF_AUTH_OIDC_AUDIENCE`. */
@@ -219,6 +238,12 @@ export interface ApiProxyCredentialOptions {
 
   /** OAuth2 scope for GCP token. Maps to `AWF_AUTH_GCP_SCOPE`. */
   authGcpScope?: string;
+
+  /** HTTPS Databricks workspace origin. Maps to `AWF_AUTH_DATABRICKS_HOST`. */
+  authDatabricksHost?: string;
+
+  /** Optional Databricks service principal client ID. Maps to `AWF_AUTH_DATABRICKS_CLIENT_ID`. */
+  authDatabricksClientId?: string;
 
   /** Anthropic federation rule ID (e.g. `fdrl_...`). Maps to `AWF_AUTH_ANTHROPIC_FEDERATION_RULE_ID`. */
   authAnthropicFederationRuleId?: string;

@@ -19,6 +19,11 @@ jest.mock('fs', () => {
     existsSync: jest.fn(),
     lstatSync: jest.fn(),
     statSync: jest.fn(),
+    openSync: jest.fn(),
+    fstatSync: jest.fn(),
+    fchmodSync: jest.fn(),
+    fsyncSync: jest.fn(),
+    closeSync: jest.fn(),
     writeFileSync: jest.fn(),
     copyFileSync: jest.fn(),
     readFileSync: jest.fn(),
@@ -38,7 +43,6 @@ jest.mock('./ssl-bump', () => ({
 
 jest.mock('./host-env', () => ({
   SQUID_PORT: 3128,
-  stripScheme: jest.fn((v: string) => v),
   getSafeHostUid: jest.fn().mockReturnValue('1000'),
   getSafeHostGid: jest.fn().mockReturnValue('1000'),
   getRealUserHome: jest.fn().mockReturnValue('/home/test'),
@@ -72,6 +76,7 @@ const { validateAndPrepareWorkDir, copySeccompProfile, writeAuditArtifacts } =
   configWriterTestHelpers;
 
 const fsMock = fs as jest.Mocked<typeof fs>;
+const currentUid = process.getuid?.() ?? 0;
 
 function makeConfig(workDir = '/tmp/test-workdir', overrides = {}) {
   return {
@@ -94,7 +99,13 @@ beforeEach(() => {
   fsMock.mkdirSync.mockReturnValue(undefined);
   // Default: not a symlink, is a directory
   fsMock.lstatSync.mockReturnValue({ isSymbolicLink: () => false } as fs.Stats);
-  fsMock.statSync.mockReturnValue({ isDirectory: () => true } as fs.Stats);
+  fsMock.statSync.mockReturnValue({
+    isDirectory: () => true,
+    uid: currentUid,
+    mode: 0o40700,
+  } as fs.Stats);
+  fsMock.openSync.mockReturnValue(42);
+  fsMock.fstatSync.mockReturnValue({ isFile: () => true } as fs.Stats);
 });
 
 // ─── validateAndPrepareWorkDir — non-directory guard ─────────────────────────
@@ -112,10 +123,75 @@ describe('config-writer: validateAndPrepareWorkDir — non-directory workDir (li
 
   it('does not throw when workDir is a valid directory', () => {
     fsMock.lstatSync.mockReturnValueOnce({ isSymbolicLink: () => false } as fs.Stats);
-    fsMock.statSync.mockReturnValueOnce({ isDirectory: () => true } as fs.Stats);
+    fsMock.statSync.mockReturnValueOnce({
+      isDirectory: () => true,
+      uid: currentUid,
+      mode: 0o40700,
+    } as fs.Stats);
 
     expect(() => validateAndPrepareWorkDir(makeConfig())).not.toThrow();
-    expect(fsMock.chmodSync).toHaveBeenCalled();
+    expect(fsMock.chmodSync).not.toHaveBeenCalled();
+  });
+
+  it('rejects a reused directory owned by another user', () => {
+    fsMock.statSync.mockReturnValueOnce({
+      isDirectory: () => true,
+      uid: currentUid + 1,
+      mode: 0o40700,
+    } as fs.Stats);
+
+    expect(() => validateAndPrepareWorkDir(makeConfig())).toThrow(
+      /not owned by the invoking user/
+    );
+  });
+
+  it('rejects a reused directory accessible by group or other users', () => {
+    fsMock.statSync.mockReturnValueOnce({
+      isDirectory: () => true,
+      uid: currentUid,
+      mode: 0o40740,
+    } as fs.Stats);
+
+    expect(() => validateAndPrepareWorkDir(makeConfig())).toThrow(
+      /accessible by group or other users/
+    );
+  });
+
+  it('accepts a secure directory owned by a non-root caller', () => {
+    const getuidSpy = jest.spyOn(process, 'getuid').mockReturnValue(1001);
+    fsMock.statSync.mockReturnValueOnce({
+      isDirectory: () => true,
+      uid: 1001,
+      mode: 0o40700,
+    } as fs.Stats);
+
+    try {
+      expect(() => validateAndPrepareWorkDir(makeConfig())).not.toThrow();
+    } finally {
+      getuidSpy.mockRestore();
+    }
+  });
+
+  it('accepts a secure directory owned by SUDO_UID when running as root', () => {
+    const getuidSpy = jest.spyOn(process, 'getuid').mockReturnValue(0);
+    const originalSudoUid = process.env.SUDO_UID;
+    process.env.SUDO_UID = '1001';
+    fsMock.statSync.mockReturnValueOnce({
+      isDirectory: () => true,
+      uid: 1001,
+      mode: 0o40700,
+    } as fs.Stats);
+
+    try {
+      expect(() => validateAndPrepareWorkDir(makeConfig())).not.toThrow();
+    } finally {
+      getuidSpy.mockRestore();
+      if (originalSudoUid === undefined) {
+        delete process.env.SUDO_UID;
+      } else {
+        process.env.SUDO_UID = originalSudoUid;
+      }
+    }
   });
 });
 
@@ -170,6 +246,27 @@ describe('config-writer: writeAuditArtifacts — non-directory auditDir (line 16
     ).toThrow(`Expected directory but found non-directory path: ${auditPath}`);
   });
 
+  it('redacts secret-derived endpoint hosts from the audited squid.conf', () => {
+    fsMock.lstatSync.mockReturnValue({ isSymbolicLink: () => false } as fs.Stats);
+    fsMock.statSync.mockReturnValue({ isDirectory: () => true } as fs.Stats);
+    fsMock.writeFileSync.mockClear();
+
+    const squidConfig = 'acl allowed_domains dstdomain .lb.secret.example.com';
+    writeAuditArtifacts(
+      makeConfig('/tmp/test-workdir', { sensitiveAllowedDomains: ['https://lb.secret.example.com'] }),
+      {} as any,
+      { services: {}, version: '3' } as any,
+      squidConfig
+    );
+
+    const squidWrite = fsMock.writeFileSync.mock.calls.find(
+      (call) => typeof call[1] === 'string' && (call[1] as string).includes('allowed_domains')
+    );
+    expect(squidWrite).toBeDefined();
+    expect(squidWrite![1]).not.toContain('lb.secret.example.com');
+    expect(squidWrite![1]).toContain('[REDACTED]');
+  });
+
   it('writes audit artifacts when auditDir is valid', () => {
     fsMock.lstatSync.mockReturnValue({ isSymbolicLink: () => false } as fs.Stats);
     fsMock.statSync.mockReturnValue({ isDirectory: () => true } as fs.Stats);
@@ -179,5 +276,13 @@ describe('config-writer: writeAuditArtifacts — non-directory auditDir (line 16
     ).not.toThrow();
 
     expect(fsMock.writeFileSync).toHaveBeenCalled();
+    expect(fsMock.openSync).toHaveBeenCalledWith(
+      expect.stringContaining('squid.conf'),
+      expect.any(Number),
+      0o600
+    );
+    expect(fsMock.fchmodSync).toHaveBeenCalledWith(42, 0o600);
+    expect(fsMock.fchmodSync).toHaveBeenCalledWith(42, 0o644);
+    expect(fsMock.closeSync).toHaveBeenCalledWith(42);
   });
 });

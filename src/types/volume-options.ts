@@ -16,6 +16,9 @@ export interface VolumeOptions {
    */
   workDir: string;
 
+  /** Local job-scoped home source and agent HOME (Compose agents only). */
+  homeDir?: string;
+
   /**
    * Custom volume mounts to add to the agent execution container
    *
@@ -30,6 +33,21 @@ export interface VolumeOptions {
    * @example ['/workspace:/workspace:ro', '/data:/data:rw']
    */
   volumeMounts?: string[];
+
+  /** Sandbox-visible input directories that must be non-empty and readable. */
+  inputDirs?: string[];
+
+  /** Existing host socket directories that must remain outside the agent boundary. */
+  privateHostSocketDirs?: string[];
+
+  /**
+   * Guest-visible absolute paths that may remain writable.
+   *
+   * When defined, writable host bind mounts are made read-only except for
+   * these paths. An empty array makes every non-internal host bind mount
+   * read-only.
+   */
+  filesystemAllowWrite?: string[];
 
   /**
    * Working directory inside the agent execution container
@@ -55,9 +73,11 @@ export interface VolumeOptions {
    * When not specified, logs are written to ${workDir}/squid-logs during
    * runtime and moved to /tmp/squid-logs-<timestamp> after cleanup.
    *
-   * Note: This only affects Squid proxy logs. Agent logs (e.g., from
-   * Copilot CLI --log-dir) are handled separately and always preserved
-   * to /tmp/awf-agent-logs-<timestamp>.
+   * This does not select an agent log directory. Default ~/.copilot/logs
+   * are backed by workDir/agent-logs and preserved to
+   * /tmp/awf-agent-logs-<timestamp> when non-empty during cleanup.
+   * An explicit Copilot --log-dir writes to its own sandbox path; consumers
+   * must read the runner-visible source of the corresponding mount.
    *
    * @example '/tmp/my-proxy-logs'
    */
@@ -75,7 +95,7 @@ export interface VolumeOptions {
    *
    * Artifacts include:
    * - squid.conf: The generated Squid proxy configuration
-   * - docker-compose.redacted.yml: Container orchestration config (secrets redacted)
+   * - docker-compose.redacted.yml: Compose snapshot with environment values hidden by default
    * - policy-manifest.json: Structured description of all firewall rules
    * - iptables-audit.txt: Captured iptables state from the agent container
    *
@@ -106,6 +126,14 @@ export interface VolumeOptions {
   sessionStateDir?: string;
 
   /**
+   * Host-only directory for opt-in full command stdout/stderr capture.
+   * The directory must be new, absolute, and outside every agent-visible mount.
+   * AWF writes `metadata.json` and per-attempt stream files there.
+   */
+  commandOutputCaptureDir?: string;
+  commandOutputCaptureMaxBytes?: number;
+
+  /**
    * Host runner tool cache directory to mount read-only into chroot mode.
    *
    * When specified, AWF prefers this path over auto-detection and mounts it as:
@@ -130,7 +158,8 @@ export interface VolumeOptions {
    * - `<container>.log`: stdout+stderr from `docker logs`
    * - `<container>.state`: exit code and error string from `docker inspect`
    * - `<container>.mounts.json`: volume mount info from `docker inspect`
-   * - `docker-compose.yml`: generated compose file with TOKEN/KEY/SECRET values redacted
+   * - `docker-compose.yml`: compose snapshot with environment values hidden by default, except
+   *   exact bounded control and protocol values
    *
    * Containers inspected: awf-squid, awf-agent, awf-api-proxy, awf-iptables-init.
    * Containers that never started (e.g. api-proxy when not enabled) are silently skipped.

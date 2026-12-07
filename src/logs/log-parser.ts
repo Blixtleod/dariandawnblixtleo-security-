@@ -11,8 +11,15 @@
 
 import { ParsedLogEntry } from '../types';
 
+export function isNoneDecision(decision: string): boolean {
+  return decision.startsWith('NONE');
+}
+
 /**
  * Regex pattern for parsing Squid's firewall_detailed log format
+ *
+ * Address captures are greedy within each field so unbracketed IPv6 addresses
+ * are split from their ports at the last colon.
  *
  * Groups:
  * 1: timestamp (e.g., "1761074374.646")
@@ -28,7 +35,7 @@ import { ParsedLogEntry } from '../types';
  * 11: URL (e.g., "api.github.com:443")
  * 12: user agent (e.g., "-", "curl/7.81.0")
  */
-const LOG_PATTERN = /^(\d+\.\d+)\s+([^:]+):(\d+)\s+(\S+)\s+([^:]+):(\S+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\S+)\s+(\S+)\s+"([^"]*)"/;
+const LOG_PATTERN = /^(\d+\.\d+)\s+(\S+):(\d+)\s+(\S+)\s+(\S+):(\d+|-)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\S+)\s+(\S+)\s+"([^"]*)"/;
 
 /**
  * Parses a single Squid log line into a structured entry
@@ -68,7 +75,7 @@ export function parseLogLine(line: string): ParsedLogEntry | null {
   // Treat anything not explicitly denied (TCP_DENIED) or noise (NONE) as allowed.
   // Covers TCP_TUNNEL, TCP_MISS, TCP_HIT, TCP_MEM_HIT, TCP_REFRESH_*, etc.
   const isDenied = decision.startsWith('TCP_DENIED');
-  const isNone = decision.startsWith('NONE');
+  const isNone = isNoneDecision(decision);
   const isAllowed = decision !== '' && !isDenied && !isNone;
   const isHttps = method === 'CONNECT';
 
@@ -166,7 +173,7 @@ export function parseAuditJsonlLine(line: string): ParsedLogEntry | null {
     // explicitly denied (TCP_DENIED) or operational noise (NONE) as allowed.
     const decision = typeof obj.decision === 'string' ? obj.decision : '';
     const isDenied = decision.startsWith('TCP_DENIED');
-    const isNone = decision.startsWith('NONE');
+    const isNone = isNoneDecision(decision);
     const isAllowed = decision !== '' && !isDenied && !isNone;
 
     // Parse dest into IP and port (handle IPv4, IPv6, and bracketed IPv6)

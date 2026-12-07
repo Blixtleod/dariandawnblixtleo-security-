@@ -77,6 +77,34 @@ localhost:18443 (inside cli-proxy) → TCP tunnel → host.docker.internal:18443
 
 The `gh` CLI uses `GH_HOST=localhost:18443`, which matches the cert's SAN.
 
+### GHES Version Shim
+
+Because `localhost:18443` is not `github.com`, `gh` treats it as GitHub Enterprise Server and reads `installed_version` from `GET /api/v3/meta` during feature detection (e.g. `gh pr list --search`, `gh search prs`). The github.com-backed DIFC proxy does not return that field, which made those commands fail with `malformed version: `.
+
+The entrypoint therefore configures `gh` (via `http_unix_socket` in a private `GH_CONFIG_DIR`) to send its API requests as plain HTTP over a Unix socket served by `gh-http-shim.js`. The shim removes `gh`'s non-secret placeholder authorization so the external DIFC proxy uses its own credential, forwards the request over TLS to `GH_HOST`, and adds a synthetic `installed_version` only when `/api/v3/meta` lacks one. Commands that bypass the shim through git or SSH are denied. `/exec` does not accept environment overrides, and each child receives only an explicit set of server-owned variables.
+
+Before dispatch, the primary proxy classifies command paths using the pinned
+`gh` CLI's Cobra command-discovery rules, including flags before and between
+command words, separate/equals/attached values, boolean flags, and `--`
+termination. It canonicalizes the built-in/default aliases of denied commands:
+`co` and `pr co` (`pr checkout`), `cs` (`codespace`), and `ext`/`extensions`
+(`extension`). Flag values and operands of accepted commands are not treated as
+command names, and accepted argument vectors are forwarded unchanged. Invalid
+syntax remains subject to `gh`'s own parser; classification does not make an
+unsupported flag valid.
+
+The shallow discovery rules and alias table in
+`containers/cli-proxy/security/command-policy.js` must stay aligned with the `gh`
+version pinned in the sidecar Dockerfile. `security.js` remains the validation
+facade, with environment, enclave, and file-input policy in focused `security/`
+modules. `security.test.js` pins their allow/deny results and public exports.
+`server.test.js` covers policy decisions, HTTP rejection before an inert child
+can run, unchanged forwarding of allowed argv, and isolated, help-only checks
+against the installed `gh` parser. Enclave mode continues to use its separate
+`issues-read-v1` grammar, not this primary-proxy classification. A source fix
+requires rebuilding and deploying the CLI-proxy image; existing images are
+unchanged.
+
 ### CLI Flags
 
 | Flag | Description |
@@ -88,11 +116,12 @@ The `gh` CLI uses `GH_HOST=localhost:18443`, which matches the cert's SAN.
 
 - **No internal mcpg container**: The mcpg process runs on the host, started by the gh-aw compiler
 - **TCP tunnel for TLS**: `tcp-tunnel.js` forwards localhost traffic to the host DIFC proxy
+- **GHES version shim**: `gh-http-shim.js` supplies `installed_version` on `/meta` so search commands work
 - **Guard policy enforcement**: Handled by the external DIFC proxy, not by AWF
 - **Write control**: Delegated to the DIFC guard policy (no read-only mode in cli-proxy)
 - **Credential isolation**: Tokens held by the external DIFC proxy, excluded from agent env
 - **Audit logging**: mcpg logs all proxied API calls on the host
-- **Squid routing**: The external DIFC proxy's traffic is not routed through Squid
+- **Squid routing**: The external DIFC proxy's traffic is not routed through Squid. Redirects followed by `gh` inside cli-proxy are routed through Squid; Azure Blob artifact storage is allowed only for the cli-proxy source IP.
 
 ---
 
@@ -179,13 +208,20 @@ Content-Type: application/json
 
 {
   "args": ["pr", "list", "--repo", "owner/repo", "--json", "number,title"],
-  "cwd": "/home/runner/work/repo/repo",
-  "stdin": null,
-  "env": {
-    "GH_REPO": "owner/repo"
-  }
+  "stdin": null
 }
 ```
+
+Requests containing additional fields are rejected. Browser, editor, pager, alternate-host,
+and file-input escape paths are disabled or constrained before `gh` is started.
+Positional files for `gist create` (including `gist new`) are restricted to stdin (`-`).
+For `gist edit`, the optional source must be `-`, and `--add` requires that source.
+Release assets for `release upload` and `release create` (including `release new`)
+are rejected because these operands read local files, not stdin. Release creation
+without assets remains supported. Body-file and release notes-file inputs, including
+their `-F` shorthand, are restricted to stdin; `api` and `workflow run` retain
+their typed-field `-F` semantics but file-valued fields must use stdin.
+Affected commands reject unknown flags so their values cannot hide file operands.
 
 Response (streamed via chunked transfer encoding):
 
@@ -260,7 +296,6 @@ CLI_PROXY="${AWF_CLI_PROXY_URL:-http://172.30.0.50:11000}"
 
 # Build JSON payload
 ARGS_JSON=$(printf '%s\n' "$@" | jq -Rs '[split("\n")[] | select(length>0)]')
-CWD_JSON=$(printf '%s' "$(pwd)" | jq -Rs '.')
 
 # Read stdin if piped
 STDIN_DATA=""
@@ -272,7 +307,7 @@ fi
 RESPONSE=$(curl -sf --max-time 60 \
   -X POST "${CLI_PROXY}/exec" \
   -H "Content-Type: application/json" \
-  -d "{\"args\":${ARGS_JSON},\"cwd\":${CWD_JSON},\"stdin\":\"${STDIN_DATA}\"}")
+  -d "{\"args\":${ARGS_JSON},\"stdin\":\"${STDIN_DATA}\"}")
 
 # Extract and output
 printf '%s' "$RESPONSE" | jq -r '.stdout' 2>/dev/null

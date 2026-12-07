@@ -21,6 +21,32 @@ Everything below the `---` separator becomes the release notes.
 
 {{CHANGELOG}}
 
+## Breaking change: hosted web is disabled by default
+
+Omitting `apiProxy.hostedWeb.claude`, `.codex`, or `.gemini` now disables that
+provider's hosted search, fetch, and retrieval at the sidecar adapter, regardless
+of engine or BYOK configuration. `network.allowDomains` is not a fallback, and
+there is no unrestricted hosted-web setting.
+
+**Migration:** For supported Claude/Codex hosted search, configure the relevant
+provider with `enabled: true` and an explicit `allowedDomains` or `blockedDomains`
+policy. Existing explicit enabled Claude/Codex policies are unchanged. Gemini
+retains the same config shape, but **all Gemini and Vertex hosted retrieval,
+including Google Search, remains unsupported** and is rejected even with an
+explicit enabled policy. Accepted configuration does not enable those tools;
+non-retrieval tools remain unchanged.
+
+For **gh-aw workflows**, declare `network.hosted-web` or the compiler's equivalent
+explicit hosted-web policy, then recompile. Ordinary network allowlists do not
+authorize provider-hosted search.
+
+HTTP/SSE remain supported. Hosted-web-enforced routes reject opaque WebSocket
+upgrades, compressed request bodies (`hosted_web_transport_unsupported`), and
+opaque batch/cache references. OpenAI Chat hosted search is rejected because
+it has no supported domain filters. See the
+[hosted-web configuration contract](https://github.com/{{REPOSITORY}}/blob/{{VERSION}}/docs/awf-config-spec.md#98-claude-hosted-web-search-and-fetch)
+and [Gemini policy](https://github.com/{{REPOSITORY}}/blob/{{VERSION}}/docs/awf-config-spec.md#911-gemini-hosted-web-policy).
+
 ## CLI Options
 
 ```
@@ -29,17 +55,25 @@ Everything below the `---` separator becomes the release notes.
 
 ## Installation
 
-### One-Line Installer (Recommended)
+### Installer
 
-**Linux and macOS (x64 and ARM64) with automatic SHA verification:**
+The installer verifies GitHub release provenance and requires a trusted,
+authenticated `gh` CLI. Obtain and review `install.sh` through an independently
+authenticated channel before running it; never pipe an unauthenticated download
+into a privileged shell. After authenticating `gh`, explicitly preserve its
+token across `sudo`:
+
 ```bash
-curl -sSL https://raw.githubusercontent.com/{{REPOSITORY}}/main/install.sh | sudo bash
+gh auth status
+export GH_TOKEN="$(gh auth token)"
+sudo --preserve-env=GH_TOKEN bash ./install.sh {{VERSION}}
+unset GH_TOKEN
 ```
 
 This installer:
 - Automatically detects your OS (Linux or macOS) and architecture (x86_64/aarch64/arm64)
-- Downloads the correct release binary
-- Verifies SHA256 checksum against `checksums.txt`
+- Verifies the signed release identity and GitHub artifact attestations before installation
+- Verifies the release checksum and downloaded payload
 - Validates the file is a valid executable (ELF on Linux, Mach-O on macOS)
 - Installs to `/usr/local/bin/awf`
 

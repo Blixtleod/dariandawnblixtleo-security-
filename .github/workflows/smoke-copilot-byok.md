@@ -10,6 +10,7 @@ on:
     remove_label: false
   reaction: "rocket"
 permissions:
+  copilot-requests: write
   contents: read
   pull-requests: read
   issues: read
@@ -17,20 +18,22 @@ permissions:
 name: Smoke Copilot BYOK
 engine:
   id: copilot
+  version: 1.0.101
+  checksums-sha256: 018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be
   env:
     # Direct-BYOK trigger. The sibling smoke-copilot workflow already exercises
     # the COPILOT_GITHUB_TOKEN path (auto-injected by gh-aw under the MCP
     # sandbox); this workflow instead drives the COPILOT_PROVIDER_API_KEY code
     # path (via the AWF sandbox + api-proxy sidecar) so both BYOK auth surfaces
-    # have CI coverage. We reuse the COPILOT_GITHUB_TOKEN secret value because
-    # the target upstream is still api.githubcopilot.com (CAPI), which accepts
+    # have CI coverage. We reuse the workflow's github.token value because the
+    # target upstream is still api.githubcopilot.com (CAPI), which accepts
     # the same Bearer token regardless of variable name. The value is wired in
     # under engine.env (rather than the workflow-level env) because gh-aw's
     # strict mode allowlists this exact variable here to keep the secret out of
     # the agent container — AWF then forwards it to the api-proxy sidecar and
     # injects a placeholder into the agent env (see
     # src/services/api-proxy-credential-env.ts).
-    COPILOT_PROVIDER_API_KEY: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+    COPILOT_PROVIDER_API_KEY: ${{ github.token }}
 network:
   allowed:
     - defaults
@@ -41,8 +44,6 @@ tools:
   github:
     toolsets: [pull_requests]
 safe-outputs:
-  threat-detection:
-    enabled: false
   add-comment:
     hide-older-comments: true
   add-labels:
@@ -60,8 +61,10 @@ sandbox:
     id: awf
 strict: true
 steps:
+  - name: Build local AWF smoke images
+    timeout-minutes: 35
+    run: bash "${RUNNER_TEMP}/awf-smoke/build-smoke-images.sh"
   - name: Pre-compute BYOK smoke test data
-    id: smoke-data
     run: |
       echo "::group::Verify BYOK configuration"
       echo "COPILOT_API_TARGET=${COPILOT_API_TARGET:-api.githubcopilot.com (default)}"
@@ -89,20 +92,19 @@ steps:
       echo "Wrote and read back: $FILE_CONTENT"
       echo "::endgroup::"
 
-      {
-        echo "SMOKE_PR_DATA<<SMOKE_EOF"
-        echo "$PR_DATA"
-        echo "SMOKE_EOF"
-        echo "SMOKE_HTTP_CODE=$HTTP_CODE"
-        echo "SMOKE_FILE_CONTENT=$FILE_CONTENT"
-        echo "SMOKE_FILE_PATH=$TEST_FILE"
-      } >> "$GITHUB_OUTPUT"
+      # Write results to files for agent context
+      mkdir -p /tmp/gh-aw/agent
+      echo "$HTTP_CODE" > /tmp/gh-aw/agent/smoke-http-code.txt
+      echo "$FILE_CONTENT" > /tmp/gh-aw/agent/smoke-file-content.txt
+      echo "$TEST_FILE" > /tmp/gh-aw/agent/smoke-file-path.txt
+      echo "$PR_DATA" > /tmp/gh-aw/agent/smoke-pr-data.txt
     env:
       GH_TOKEN: ${{ github.token }}
 post-steps:
   - name: Validate safe outputs were invoked
+    env:
+      OUTPUTS_FILE: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}
     run: |
-      OUTPUTS_FILE="${GH_AW_SAFE_OUTPUTS:-${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl}"
       if [ ! -s "$OUTPUTS_FILE" ]; then
         echo "::error::No safe outputs were invoked. Smoke tests require the agent to call safe output tools."
         echo "Checked path: $OUTPUTS_FILE"
@@ -174,10 +176,10 @@ If all tests pass on a pull request trigger:
 
 <!-- Dynamic section — keep all template substitutions here at the end to maximize prefix caching above -->
 
-- HTTP code: `${{ steps.smoke-data.outputs.SMOKE_HTTP_CODE }}`
-- File path: `${{ steps.smoke-data.outputs.SMOKE_FILE_PATH }}`
-- File content: `${{ steps.smoke-data.outputs.SMOKE_FILE_CONTENT }}`
+- HTTP code: `(see `/tmp/gh-aw/agent/smoke-http-code.txt`)`
+- File path: `(see `/tmp/gh-aw/agent/smoke-file-path.txt`)`
+- File content: `(see `/tmp/gh-aw/agent/smoke-file-content.txt`)`
 - PR data:
   ```
-  ${{ steps.smoke-data.outputs.SMOKE_PR_DATA }}
+  (see `/tmp/gh-aw/agent/smoke-pr-data.txt`)
   ```

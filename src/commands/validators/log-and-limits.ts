@@ -6,8 +6,10 @@ import {
 import {
   parseModelMultipliersCli,
   parseMemoryLimit,
+  parsePidsLimit,
 } from '../../option-parsers';
 import { processAgentImageOption } from '../../domain-utils';
+import { parseAiCreditSuffix } from '../../ai-credits';
 
 /**
  * The result produced by {@link validateLogAndLimits}.
@@ -15,15 +17,17 @@ import { processAgentImageOption } from '../../domain-utils';
 export interface LogAndLimitsResult {
   logLevel: LogLevel;
   modelAliases: Record<string, string[]> | undefined;
-  maxEffectiveTokens: number | undefined;
+  allowedModels: string[] | undefined;
+  disallowedModels: string[] | undefined;
   maxAiCredits: number | undefined;
-  effectiveTokenModelMultipliers: Record<string, number> | undefined;
-  effectiveTokenDefaultModelMultiplier: number | undefined;
+  modelMultipliers: Record<string, number> | undefined;
+  defaultModelMultiplier: number | undefined;
   maxModelMultiplierCap?: number;
   maxRuns: number | undefined;
   maxPermissionDenied: number | undefined;
   maxCacheMisses: number | undefined;
   memoryLimit: string | undefined;
+  pidsLimit: number | undefined;
   agentImage: string | undefined;
 }
 
@@ -32,10 +36,11 @@ type ValidatorOptions = Record<string, unknown>;
 type ModelMultiplierOptionsResult = Pick<
   LogAndLimitsResult,
   | 'modelAliases'
-  | 'maxEffectiveTokens'
+  | 'allowedModels'
+  | 'disallowedModels'
   | 'maxAiCredits'
-  | 'effectiveTokenModelMultipliers'
-  | 'effectiveTokenDefaultModelMultiplier'
+  | 'modelMultipliers'
+  | 'defaultModelMultiplier'
   | 'maxModelMultiplierCap'
 >;
 
@@ -51,6 +56,25 @@ function exitValidationError(message: string): never {
 
 function parseOptionalNumber(option: string | number | undefined): number | undefined {
   return option !== undefined ? Number(option) : undefined;
+}
+
+function parseMaxAiCredits(option: unknown): number | undefined {
+  if (option === undefined) return undefined;
+  const suffix = parseAiCreditSuffix(option);
+  if (suffix.recognized && 'error' in suffix) {
+    exitValidationError(`Error: Invalid maxAiCredits value (${suffix.error})`);
+  }
+  const value = suffix.recognized
+    ? suffix.value
+    : typeof option === 'number' || (typeof option === 'string' && option.trim() !== '')
+      ? Number(option)
+      : NaN;
+  if (!Number.isFinite(value) || (value < 0 && value !== -1)) {
+    exitValidationError(
+      'Error: Invalid maxAiCredits value (must be a positive number or whole-number K/M suffix, or -1 or 0 to disable the configured budget)',
+    );
+  }
+  return value === -1 || value === 0 ? undefined : value;
 }
 
 function validatePositiveIntegerOption(optionName: string, value: number | undefined): void {
@@ -69,12 +93,11 @@ function validateModelMultiplierOptions(options: ValidatorOptions): ModelMultipl
   // Model aliases may be injected via config file (not a Commander option),
   // so access through a Record cast with a proper type annotation.
   const modelAliases = options.modelAliases as Record<string, string[]> | undefined;
-  const maxEffectiveTokensOption = options.maxEffectiveTokens as string | number | undefined;
-  const maxAiCreditsOption = options.maxAiCredits as string | number | undefined;
-  const effectiveTokenDefaultModelMultiplierOption = options
-    .effectiveTokenDefaultModelMultiplier as string | number | undefined;
+  const allowedModels = options.allowedModels as string[] | undefined;
+  const disallowedModels = options.disallowedModels as string[] | undefined;
+  const defaultModelMultiplierOption = options.defaultModelMultiplier as string | number | undefined;
   // Config-file multipliers (already a Record<string, number>)
-  const configFileMultipliers = options.effectiveTokenModelMultipliers as
+  const configFileMultipliers = options.modelMultipliers as
     | Record<string, number>
     | undefined;
   // CLI multipliers via --max-model-multiplier (model:multiplier,... format)
@@ -88,33 +111,26 @@ function validateModelMultiplierOptions(options: ValidatorOptions): ModelMultipl
     cliMultipliers = parsed.multipliers;
   }
 
-  const effectiveTokenModelMultipliers =
+  const modelMultipliers =
     configFileMultipliers || cliMultipliers
       ? { ...configFileMultipliers, ...cliMultipliers }
       : undefined;
-  const maxEffectiveTokens = parseOptionalNumber(maxEffectiveTokensOption);
-  const maxAiCredits = parseOptionalNumber(maxAiCreditsOption);
-  const effectiveTokenDefaultModelMultiplier = parseOptionalNumber(
-    effectiveTokenDefaultModelMultiplierOption,
-  );
+  const maxAiCredits = parseMaxAiCredits(options.maxAiCredits);
+  const defaultModelMultiplier = parseOptionalNumber(defaultModelMultiplierOption);
   const maxModelMultiplierCap = parseOptionalNumber(
     options.maxModelMultiplierCap as string | number | undefined,
   );
 
-  validatePositiveIntegerOption('maxEffectiveTokens', maxEffectiveTokens);
-  validatePositiveNumberOption('maxAiCredits', maxAiCredits);
-  validatePositiveNumberOption(
-    'effectiveTokenDefaultModelMultiplier',
-    effectiveTokenDefaultModelMultiplier,
-  );
+  validatePositiveNumberOption('defaultModelMultiplier', defaultModelMultiplier);
   validatePositiveNumberOption('maxModelMultiplierCap', maxModelMultiplierCap);
 
   return {
     modelAliases,
-    maxEffectiveTokens,
+    allowedModels,
+    disallowedModels,
     maxAiCredits,
-    effectiveTokenModelMultipliers,
-    effectiveTokenDefaultModelMultiplier,
+    modelMultipliers,
+    defaultModelMultiplier,
     maxModelMultiplierCap,
   };
 }
@@ -143,9 +159,9 @@ function validateRunLimits(options: ValidatorOptions): RunLimitsResult {
  * Covers the following option groups:
  *  - `--log-level` / `logLevel`
  *  - `--anthropic-cache-tail-ttl`
- *  - `--max-effective-tokens`, `--max-ai-credits`, `--effective-token-default-model-multiplier`, `--max-model-multiplier`, `--max-model-multiplier-cap`
+ *  - `--max-ai-credits`, `apiProxy.defaultModelMultiplier`, `--max-model-multiplier`, `--max-model-multiplier-cap`
  *  - `--max-runs`, `--max-permission-denied`, `--max-cache-misses`
- *  - `--memory-limit`, `--agent-image`, `--build-local`
+ *  - `--memory-limit`, `--pids-limit`, `--agent-image`, `--build-local`
  *
  * Calls `process.exit(1)` on any validation failure so the caller always
  * receives a fully-validated result.
@@ -176,6 +192,13 @@ export function validateLogAndLimits(options: ValidatorOptions): LogAndLimitsRes
     process.exit(1);
   }
 
+  // Validate pids limit
+  const pidsLimit = parsePidsLimit(options.pidsLimit as string);
+  if (pidsLimit.error) {
+    logger.error(pidsLimit.error);
+    process.exit(1);
+  }
+
   // Validate agent image option
   const agentImageResult = processAgentImageOption(
     options.agentImage as string | undefined,
@@ -194,6 +217,7 @@ export function validateLogAndLimits(options: ValidatorOptions): LogAndLimitsRes
     ...modelMultiplierOptions,
     ...runLimits,
     memoryLimit: memoryLimit.value,
+    pidsLimit: pidsLimit.value,
     agentImage: agentImageResult.agentImage,
   };
 }

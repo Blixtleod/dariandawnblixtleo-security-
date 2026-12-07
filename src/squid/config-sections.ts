@@ -1,11 +1,14 @@
 import type { SquidConfig } from '../types';
 import { generateDlpSquidConfig } from '../dlp';
 import { DEFAULT_DNS_SERVERS } from '../dns-resolver';
-import { generateSslBumpSection } from './ssl-bump';
+import { generateSslBumpSection, generateTlsSniGuardSection } from './ssl-bump';
 import { validateAndSanitizeHostAccessPort, validateApiProxyPort } from './validation';
+import { formatDomainForSquid } from './domain-acl';
+import { parseDomainList } from '../domain-matchers';
 
 type DomainsByProto = ReturnType<typeof import('./domain-acl').parseDomainConfig>['domainsByProto'];
 type PatternsByProto = ReturnType<typeof import('./domain-acl').parseDomainConfig>['patternsByProto'];
+const IPV4_REGEX = /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/;
 
 function generateDlpSections(enableDlp?: boolean): {
   aclSection: string;
@@ -30,16 +33,20 @@ function generateSslSections(options: {
   urlPatterns?: string[];
   domainsByProto: DomainsByProto;
   patternsByProto: PatternsByProto;
+  blockedDomains?: string[];
+  apiProxyIp?: string;
+  cliProxyIp?: string;
+  brokerTlsSection?: string;
 }): {
   portConfig: string;
   sslBumpSection: string;
   sslBumpUrlAccessSection: string;
 } {
-  const { port, sslBump, caFiles, sslDbPath, urlPatterns, domainsByProto, patternsByProto } = options;
+  const { port, sslBump, caFiles, sslDbPath, urlPatterns, domainsByProto, patternsByProto, cliProxyIp } = options;
 
-  let sslBumpSection = '';
+  let sslBumpSection: string;
   let sslBumpUrlAccessSection = '';
-  let portConfig = `http_port ${port}\nhttp_port [::]:${port}`;
+  let portConfig: string;
 
   const hasPlainDomainsForSslBump = domainsByProto.both.length > 0;
   const hasPatternsForSslBump = patternsByProto.both.length > 0;
@@ -50,7 +57,9 @@ function generateSslSections(options: {
       sslDbPath,
       hasPlainDomainsForSslBump,
       hasPatternsForSslBump,
-      urlPatterns
+      urlPatterns,
+      Boolean(cliProxyIp),
+      options.brokerTlsSection,
     );
     if (urlPatterns && urlPatterns.length > 0) {
       const urlAccessLines = urlPatterns
@@ -72,6 +81,32 @@ ${denyNonMatching}
 `;
     }
     portConfig = '';
+  } else {
+    const tlsDomains = [...domainsByProto.both, ...domainsByProto.https];
+    const tlsPlainDomains = tlsDomains.filter(domain => !IPV4_REGEX.test(domain));
+    const allowedIps = tlsDomains.filter(domain => IPV4_REGEX.test(domain));
+    const tlsDomainPatterns = [
+      ...patternsByProto.both.map(pattern => pattern.regex),
+      ...patternsByProto.https.map(pattern => pattern.regex),
+    ];
+    const normalizedBlockedDomains = (options.blockedDomains ?? []).map(
+      domain => domain.replace(/^https?:\/\//, '').replace(/\/$/, '')
+    );
+    const {
+      plainDomains: blockedPlainDomains,
+      patterns: blockedPatterns,
+    } = parseDomainList(normalizedBlockedDomains);
+    sslBumpSection = generateTlsSniGuardSection({
+      port,
+      plainDomains: tlsPlainDomains,
+      domainPatterns: tlsDomainPatterns,
+      blockedDomains: blockedPlainDomains.map(entry => entry.domain),
+      blockedDomainPatterns: blockedPatterns.map(pattern => pattern.regex),
+      allowedIps,
+      apiProxyIp: options.apiProxyIp,
+      cliProxyIp,
+    });
+    portConfig = '';
   }
 
   return {
@@ -84,7 +119,8 @@ ${denyNonMatching}
 function generatePortAclsAndRules(
   enableHostAccess?: boolean,
   allowHostPorts?: string,
-  apiProxyPorts?: number[]
+  apiProxyPorts?: number[],
+  otlpEndpoints?: SquidConfig['otlpEndpoints']
 ): string {
   let portAclsSection = `# Port ACLs
 acl SSL_ports port 443
@@ -108,6 +144,13 @@ acl Safe_ports port 443         # HTTPS`;
     }
   }
 
+  for (const port of [...new Set((otlpEndpoints ?? []).map(endpoint => endpoint.port))]) {
+    if (port !== 80 && port !== 443) {
+      const sanitizedPort = validateAndSanitizeHostAccessPort(String(port));
+      portAclsSection += `\nacl Safe_ports port ${sanitizedPort}     # OTLP collector endpoint`;
+    }
+  }
+
   return `${portAclsSection}
 
 # Access rules
@@ -127,7 +170,8 @@ function generateApiProxySection(apiProxyIp?: string): string {
 # the api-proxy via HTTP_PROXY without honouring NO_PROXY for raw IP addresses,
 # causing them to arrive at Squid and be rejected by the raw-IP deny rule below.
 # This allow rule fires first for the known api-proxy IP.
-acl allow_api_proxy_ip dst ${apiProxyIp}
+# -n matches literal IPs only, without resolving names before domain denial.
+acl allow_api_proxy_ip dst -n ${apiProxyIp}
 http_access allow allow_api_proxy_ip
 
 # Allow the api-proxy sidecar unrestricted outbound through Squid.
@@ -139,7 +183,36 @@ http_access allow from_api_proxy
 ` : '';
 }
 
-const IPV4_REGEX = /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/;
+/**
+ * Generate allow rules for trusted topology-peer hostnames in network-isolation
+ * (topology) mode.
+ *
+ * Docker-internal peers such as an MCP gateway (`awmg-mcpg`) are typically
+ * served on non-standard ports (e.g. 8080). The normal domain allowlist cannot
+ * reach them because `http_access deny !Safe_ports` (80/443) fires first. These
+ * peers are operator-attached and trusted (the same trust level as the direct
+ * NO_PROXY connection), so we emit an explicit `http_access allow` per peer
+ * *before* the Safe_ports and raw-IP deny rules, permitting any port.
+ *
+ * Scoped by dstdomain to the exact peer hostnames, so this does not widen access
+ * to arbitrary internet destinations.
+ */
+function generateTopologyPeersSection(topologyPeers?: string[]): string {
+  if (!topologyPeers || topologyPeers.length === 0) return '';
+
+  const lines = [
+    '# Allow trusted topology peers (network-isolation mode) on any port before',
+    '# the Safe_ports and raw-IP deny rules. These are operator-attached',
+    '# containers (e.g. an MCP gateway) served on non-standard ports; clients',
+    '# that honour HTTP(S)_PROXY but ignore NO_PROXY reach them through Squid.',
+  ];
+  for (const peer of topologyPeers) {
+    const aclName = `topology_peer_${peer.replace(/[^a-zA-Z0-9]/g, '_')}`;
+    lines.push(`acl ${aclName} dstdomain ${formatDomainForSquid(peer)}`);
+    lines.push(`http_access allow ${aclName}`);
+  }
+  return lines.join('\n') + '\n\n';
+}
 
 /**
  * Generate allow rules for raw IP addresses that appear in the allowed domains list.
@@ -148,7 +221,8 @@ const IPV4_REGEX = /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/;
  * requests to IP addresses to prevent bypassing domain-based filtering.  However,
  * when the operator explicitly whitelists an IP (e.g. `172.30.0.1` for the MCP
  * gateway), those requests must be allowed.  This function emits `dst`-based
- * allow rules that fire *before* the blanket raw-IP deny.
+ * allow rules that fire *before* the blanket raw-IP deny. The `-n` flag keeps
+ * these exceptions from resolving hostnames before domain filtering.
  */
 function generateAllowedIpSection(domains: string[]): string {
   const ips = domains.filter(d => IPV4_REGEX.test(d));
@@ -160,14 +234,29 @@ function generateAllowedIpSection(domains: string[]): string {
     '# it must be allowed through before the blanket dst_ipv4/dst_ipv6 deny.',
   ];
   for (const ip of ips) {
-    lines.push(`acl allow_ip_${ip.replace(/\./g, '_')} dst ${ip}`);
+    lines.push(`acl allow_ip_${ip.replace(/\./g, '_')} dst -n ${ip}`);
     lines.push(`http_access allow allow_ip_${ip.replace(/\./g, '_')}`);
   }
   return lines.join('\n') + '\n';
 }
 
 function generateDnsSection(dnsServers?: string[]): string {
-  return `dns_nameservers ${(dnsServers && dnsServers.length > 0) ? dnsServers.join(' ') : DEFAULT_DNS_SERVERS.join(' ')}`;
+  const servers = (dnsServers && dnsServers.length > 0) ? dnsServers.join(' ') : DEFAULT_DNS_SERVERS.join(' ');
+  return `dns_nameservers ${servers}
+# A single transient upstream DNS failure (e.g. a SERVFAIL from an overloaded
+# resolver during concurrent container startup) must not turn into a sustained
+# false-positive block of an allowlisted domain. Squid's default
+# negative_dns_ttl (1 minute) caches that one failure and rejects every
+# request for the same domain for up to 60 seconds. Shrinking it means the
+# very next lookup attempt re-queries the resolver instead of replaying the
+# cached failure.
+negative_dns_ttl 1 seconds
+# Retry another configured nameserver quickly while keeping the total timeout
+# above the retry interval. If dns_timeout is equal to Squid's default
+# dns_retransmit_interval (5 seconds), Squid can hit the total timeout before
+# sending the retry to the fallback nameserver.
+dns_retransmit_interval 1 seconds
+dns_timeout 10 seconds`;
 }
 
 function generateConfigSections(options: {
@@ -178,6 +267,7 @@ function generateConfigSections(options: {
   sslDbPath?: string;
   urlPatterns?: string[];
   domains?: string[];
+  blockedDomains?: string[];
   domainsByProto: DomainsByProto;
   patternsByProto: PatternsByProto;
   enableHostAccess?: boolean;
@@ -185,6 +275,10 @@ function generateConfigSections(options: {
   apiProxyPorts?: number[];
   apiProxyIp?: string;
   dnsServers?: string[];
+  topologyPeers?: string[];
+  otlpEndpoints?: SquidConfig['otlpEndpoints'];
+  cliProxyIp?: string;
+  brokerTlsSection?: string;
 }): {
   dlpAclSection: string;
   dlpAccessSection: string;
@@ -195,6 +289,7 @@ function generateConfigSections(options: {
   apiProxySection: string;
   allowedIpSection: string;
   dnsSection: string;
+  topologyPeersSection: string;
 } {
   const {
     enableDlp,
@@ -204,6 +299,7 @@ function generateConfigSections(options: {
     sslDbPath,
     urlPatterns,
     domains,
+    blockedDomains,
     domainsByProto,
     patternsByProto,
     enableHostAccess,
@@ -211,6 +307,9 @@ function generateConfigSections(options: {
     apiProxyPorts,
     apiProxyIp,
     dnsServers,
+    topologyPeers,
+    otlpEndpoints,
+    cliProxyIp,
   } = options;
 
   const { aclSection: dlpAclSection, accessSection: dlpAccessSection } = generateDlpSections(enableDlp);
@@ -222,10 +321,15 @@ function generateConfigSections(options: {
     urlPatterns,
     domainsByProto,
     patternsByProto,
+    blockedDomains,
+    apiProxyIp,
+    cliProxyIp,
+    brokerTlsSection: options.brokerTlsSection,
   });
-  const portAclsAndRules = generatePortAclsAndRules(enableHostAccess, allowHostPorts, apiProxyPorts);
+  const portAclsAndRules = generatePortAclsAndRules(enableHostAccess, allowHostPorts, apiProxyPorts, otlpEndpoints);
   const apiProxySection = generateApiProxySection(apiProxyIp);
   const allowedIpSection = generateAllowedIpSection(domains ?? []);
+  const topologyPeersSection = generateTopologyPeersSection(topologyPeers);
   const dnsSection = generateDnsSection(dnsServers);
 
   return {
@@ -238,6 +342,7 @@ function generateConfigSections(options: {
     apiProxySection,
     allowedIpSection,
     dnsSection,
+    topologyPeersSection,
   };
 }
 

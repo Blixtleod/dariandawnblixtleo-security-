@@ -20,9 +20,71 @@ This firewall solves a specific problem: **egress control for AI agents running 
 
 ### What We Explicitly Allow
 
-- **Full filesystem access**: Agents read and write files freely. If your threat model requires filesystem isolation, you need additional controls.
+- **Access to shared files**: Agents can use the workspace and selected tool and handoff directories. These are not safe places for privileged host IPC.
 - **Localhost communication**: Required for stdio-based MCP servers running alongside the agent.
 - **DNS to trusted servers only**: DNS queries are restricted to configured DNS servers (default: Google DNS). This prevents DNS-based data exfiltration to attacker-controlled DNS servers.
+
+---
+
+## Limitations and Non-Goals
+
+AWF does **not** guarantee that source code or secrets remain confidential after
+the agent is fully compromised. The agent can read the files and environment
+available to it. If it can reach an allowed destination, it can send that data
+there. In particular, allowing `github.com` or `api.github.com` does not
+distinguish your account or repository from another: the default domain/SNI
+filter does not inspect encrypted HTTP paths, API operations, or GitHub identity.
+
+The container, chroot, and firewall rules are not a security boundary against
+runner-host compromise. AWF assumes the host kernel, Docker daemon, and host
+firewall remain trusted. An escape that gains runner-level access can read the
+checkout and runner-accessible secrets, and root on the runner can remove
+host-level egress rules. GitHub-hosted runners provide an outer ephemeral VM
+boundary; self-hosted deployments should use dedicated ephemeral VMs, not
+persistent or shared hosts, when running untrusted agents.
+
+### Recommended additional controls
+
+- Use dedicated ephemeral runner VMs and enforce egress policy outside the VM
+  (for example, a network firewall or gateway that denies direct egress and
+  permits only a controlled proxy).
+- Do not place broad or long-lived credentials in the agent environment. Use
+  short-lived, least-privilege credentials and broker access where possible;
+  AWF cannot prevent an agent from using or exfiltrating credentials it can
+  read.
+- Use enclaves for sensitive repository work when supported. AWF's enclave
+  integration can mediate narrowly scoped GitHub MCP access, including
+  per-invocation repository-scoped reads in dynamic mode. This is not a
+  repository-aware policy for arbitrary traffic from the primary agent and
+  does not protect against runner-host compromise. See the
+  [Unified Enclave Architecture](https://github.com/github/gh-aw-firewall/blob/main/docs/enclaves-architecture.md).
+
+### Host runtime IPC
+
+Compose agents have private tmpfs storage at `/tmp` and `/host/tmp`, not a bind
+of host `/tmp`. Only narrow handoffs such as `/tmp/gh-aw` remain shared. This
+keeps runner CoreCLR debugger FIFOs and diagnostic sockets in host `/tmp`
+inaccessible even when created after agent startup. Before launching user code,
+the agent image checks the container-visible temporary and home paths for
+`clr-debug-pipe-*` and `dotnet-diagnostic-*`, failing closed on a match or scan
+error. sbx also no longer automatically shares host `/tmp`.
+
+This does not isolate IPC deliberately placed in live workspace, home-tool,
+handoff, or custom shares. Read-only mounts and same-UID owner permissions are
+not IPC barriers, and a startup scan cannot stop late-created endpoints inside
+shared directories. Keep credential-holding host services out of those shares.
+See the [IPC security contract](https://github.com/github/gh-aw-firewall/blob/main/docs/security.md#host-runtime-ipc-boundary)
+for runtime scope, image requirements, and migration guidance.
+
+### GitHub repository/path-scoped filtering
+
+General GitHub account-, repository-, or API-path allowlisting is **not**
+provided by AWF's domain allowlist. SSL Bump can expose URLs for path filtering,
+but it is not a general GitHub identity or API authorization mechanism.
+Repository-aware enforcement belongs in a credential-holding API/MCP broker
+that validates each operation and repository; it cannot be reliably added to
+Squid's hostname/SNI policy. AWF's enclave GitHub MCP integration is the
+existing bounded option, not a transparent restriction on all GitHub traffic.
 
 ---
 

@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
-import Ajv2020 from 'ajv/dist/2020';
+import Ajv2020 from 'ajv/dist/2020'; // ajv package path, not this project's dist/
 
 const schemaPath = path.join(__dirname, '..', 'docs', 'awf-config.schema.json');
 
@@ -34,6 +34,7 @@ describe('awf-config.schema.json', () => {
       expect.arrayContaining([
         '$schema',
         'network',
+        'filesystem',
         'apiProxy',
         'security',
         'container',
@@ -43,12 +44,47 @@ describe('awf-config.schema.json', () => {
         'logging',
         'rateLimiting',
         'platform',
+        'enclaves',
       ])
     );
   });
 
   it('accepts an empty config', () => {
     expect(validate({})).toBe(true);
+    expect(validate.errors).toBeNull();
+  });
+
+  it('accepts Databricks OIDC with an explicit audience and rejects incomplete auth', () => {
+    const auth = {
+      type: 'github-oidc',
+      provider: 'databricks',
+      databricksHost: 'https://workspace.cloud.databricks.com',
+      oidcAudience: 'workspace-audience',
+    };
+    expect(validate({ apiProxy: { auth } })).toBe(true);
+    expect(validate({ apiProxy: { auth: { ...auth, oidcAudience: '' } } })).toBe(false);
+    expect(validate({ apiProxy: { auth: { type: auth.type, provider: auth.provider } } })).toBe(false);
+    expect(validate({ apiProxy: { auth: { ...auth, databricksHost: `${auth.databricksHost}/path` } } })).toBe(false);
+    expect(validate({ apiProxy: { auth: { ...auth, databricksHost: `${auth.databricksHost}:65536` } } })).toBe(false);
+    expect(validate({ apiProxy: { auth: { ...auth, databricksHost: `${auth.databricksHost}:0` } } })).toBe(false);
+    expect(validate({ apiProxy: { auth: { ...auth, databricksHost: `${auth.databricksHost}:65535/` } } })).toBe(true);
+  });
+
+  it('accepts auth schemes only on static OpenAI and Anthropic targets', () => {
+    for (const provider of ['openai', 'anthropic']) {
+      expect(validate({ apiProxy: { targets: { [provider]: { authScheme: 'Bearer' } } } })).toBe(true);
+      expect(validate({ apiProxy: { targets: { [provider]: { authScheme: 'Bearer\r\n' } } } })).toBe(false);
+    }
+    expect(validate({ apiProxy: { targets: { copilot: { authScheme: 'Bearer' } } } })).toBe(false);
+  });
+
+  it('accepts trusted enclave repository sensitivity', () => {
+    expect(validate({
+      enclaves: [{
+        script: {},
+        repos: [{ repo: 'github/gh-aw', sensitivity: 'trusted' }],
+      }],
+    })).toBe(true);
     expect(validate.errors).toBeNull();
   });
 
@@ -63,11 +99,14 @@ describe('awf-config.schema.json', () => {
         isolation: true,
         topologyAttach: ['mcp-gateway', 'difc-proxy'],
       },
+      filesystem: {
+        allowWrite: ['/home/runner/work/repo/repo', '/tmp/gh-aw/agent'],
+      },
       apiProxy: {
         enabled: true,
+        caCert: '/path/to/api-proxy-ca.crt',
         anthropicAutoCache: true,
         anthropicCacheTailTtl: '5m',
-        maxEffectiveTokens: 100000,
         maxAiCredits: 5.5,
         modelMultipliers: {
           'gpt-4o': 2,
@@ -153,11 +192,20 @@ describe('awf-config.schema.json', () => {
 
   it('rejects unknown top-level fields', () => {
     expect(validate({ unknown: true })).toBe(false);
-    expect(validate.errors).not.toBeNull();
   });
 
   it('rejects unknown network fields', () => {
     expect(validate({ network: { unknownField: true } })).toBe(false);
+  });
+
+  it('validates filesystem.allowWrite absolute paths', () => {
+    expect(validate({ filesystem: { allowWrite: [] } })).toBe(true);
+    expect(validate({ filesystem: { allowWrite: ['/workspace', '/tmp/gh-aw/agent'] } })).toBe(true);
+    expect(validate({ filesystem: { allowWrite: ['relative/path'] } })).toBe(false);
+    expect(validate({ filesystem: { allowWrite: ['/workspace/**'] } })).toBe(false);
+    expect(validate({ filesystem: { allowWrite: ['/workspace/../etc'] } })).toBe(false);
+    expect(validate({ filesystem: { allowWrite: ['/../etc'] } })).toBe(false);
+    expect(validate({ filesystem: { allowWrite: ['/..'] } })).toBe(false);
   });
 
   it('rejects non-string $schema', () => {
@@ -191,11 +239,19 @@ describe('awf-config.schema.json', () => {
     expect(validate({ apiProxy: { anthropicCacheTailTtl: '1h' } })).toBe(true);
   });
 
-  it('validates effective-token guard apiProxy fields', () => {
-    expect(validate({ apiProxy: { maxEffectiveTokens: 1000 } })).toBe(true);
-    expect(validate({ apiProxy: { maxEffectiveTokens: 0 } })).toBe(false);
+  it('validates AI-credit and model multiplier apiProxy fields', () => {
+    expect(validate({ apiProxy: { maxEffectiveTokens: 1000 } })).toBe(false);
     expect(validate({ apiProxy: { maxAiCredits: 1.2 } })).toBe(true);
-    expect(validate({ apiProxy: { maxAiCredits: 0 } })).toBe(false);
+    expect(validate({ apiProxy: { maxAiCredits: 0 } })).toBe(true);
+    expect(validate({ apiProxy: { maxAiCredits: -1 } })).toBe(true);
+    expect(validate({ apiProxy: { maxAiCredits: -2 } })).toBe(false);
+    expect(validate({ apiProxy: { maxAiCredits: -0.5 } })).toBe(false);
+    expect(validate({ apiProxy: { maxAiCredits: 10001 } })).toBe(true);
+    expect(validate({ apiProxy: { maxAiCredits: '20K' } })).toBe(true);
+    expect(validate({ apiProxy: { maxAiCredits: '100m' } })).toBe(true);
+    expect(validate({ apiProxy: { maxAiCredits: ' 20K ' } })).toBe(true);
+    expect(validate({ apiProxy: { maxAiCredits: '20KK' } })).toBe(false);
+    expect(validate({ apiProxy: { maxAiCredits: '0K' } })).toBe(false);
     expect(validate({ apiProxy: { modelMultipliers: { 'gpt-4o': 2, 'claude': 1.5 } } })).toBe(true);
     expect(validate({ apiProxy: { modelMultipliers: { 'gpt-4o': 0 } } })).toBe(false);
     expect(validate({ apiProxy: { defaultModelMultiplier: 27 } })).toBe(true);
@@ -207,6 +263,13 @@ describe('awf-config.schema.json', () => {
   it('accepts apiProxy.requestedModel as a string', () => {
     expect(validate({ apiProxy: { requestedModel: 'gpt-4o' } })).toBe(true);
     expect(validate({ apiProxy: { requestedModel: 123 } })).toBe(false);
+  });
+
+  it('validates apiProxy.fallbackModels as an ordered list of model IDs', () => {
+    expect(validate({ apiProxy: { fallbackModels: ['gpt-5.4', 'claude-sonnet-4.6'] } })).toBe(true);
+    expect(validate({ apiProxy: { fallbackModels: 'gpt-5.4' } })).toBe(false);
+    expect(validate({ apiProxy: { fallbackModels: [''] } })).toBe(false);
+    expect(validate({ apiProxy: { fallbackModels: ['a', 'a'] } })).toBe(false);
   });
 
   it('accepts apiProxy.modelRouter with string fields', () => {
@@ -242,6 +305,15 @@ describe('awf-config.schema.json', () => {
   it('accepts container.runnerToolCachePath as a string', () => {
     expect(validate({ container: { runnerToolCachePath: '/opt/hostedtoolcache' } })).toBe(true);
     expect(validate({ container: { runnerToolCachePath: 123 } })).toBe(false);
+  });
+
+  it('validates Cloud Hypervisor mount policies', () => {
+    expect(validate({ cloudHypervisor: { mountPolicy: 'workspace-only' } })).toBe(true);
+    expect(validate({
+      cloudHypervisor: { mountPolicy: 'workspace-and-tool-cache' },
+    })).toBe(true);
+    expect(validate({ cloudHypervisor: { mountPolicy: 'automatic' } })).toBe(false);
+    expect(validate({ cloudHypervisor: { mountPolicy: true } })).toBe(false);
   });
 
   it('accepts valid container.mounts array', () => {

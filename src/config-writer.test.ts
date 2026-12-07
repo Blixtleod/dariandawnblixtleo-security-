@@ -1,11 +1,22 @@
 // Hoisted jest.mock() registrations live in the shared helper — this import must remain first.
 import './test-helpers/config-writer-dependency-mocks.test-utils';
 
+jest.mock('execa', () => ({
+  __esModule: true,
+  default: { sync: jest.fn(() => ({ exitCode: 0, stdout: '', stderr: '' })) },
+}));
+
 import * as fs from 'fs';
 import * as path from 'path';
-import { writeConfigs } from './config-writer';
+import * as yaml from 'js-yaml';
+import execa from 'execa';
+import { writeConfigs, configWriterTestHelpers } from './config-writer';
+import { validateAndPrepareWorkDir } from './config-writer-ownership';
+import { writeAuditArtifacts } from './config-writer-audit';
+import { generateDockerCompose, redactDockerComposeSecrets } from './compose-generator';
+import type { DockerComposeConfig } from './types';
 import { isOpenSslAvailable } from './ssl-bump';
-import { getRealUserHome } from './host-identity';
+import { getRealUserHome, isNativeRootWithoutSudo } from './host-identity';
 import {
   buildWriteConfig,
   setupConfigWriterTempDir,
@@ -14,16 +25,31 @@ import {
 
 describe('writeConfigs', () => {
   let tempDir: string;
+  const originalGetuid = process.getuid;
+  const originalEnv = process.env;
 
   beforeEach(() => {
     // getRealUserHome is used to locate host home subdirectories; point it at
     // tempDir so mkdirSync calls stay within the temp tree.
     tempDir = setupConfigWriterTempDir('config-writer-test-');
+    process.env = { ...originalEnv };
+    Object.defineProperty(process, 'getuid', { value: originalGetuid, configurable: true });
   });
 
   afterEach(() => {
     // Clean up tempDir and the chroot-home sibling directory that writeConfigs creates.
     cleanupConfigWriterTempDir(tempDir);
+    Object.defineProperty(process, 'getuid', { value: originalGetuid, configurable: true });
+    process.env = originalEnv;
+  });
+
+  it('preserves the test helper facade after extracting ownership and audit modules', () => {
+    expect(configWriterTestHelpers).toEqual({
+      validateAndPrepareWorkDir,
+      copySeccompProfile: expect.any(Function),
+      initializeSslBump: expect.any(Function),
+      writeAuditArtifacts,
+    });
   });
 
   describe('SSL Bump preflight guard', () => {
@@ -59,6 +85,73 @@ describe('writeConfigs', () => {
       await writeConfigs(buildWriteConfig(tempDir));
 
       expect(isOpenSslAvailable).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('network subnet override', () => {
+    it('passes effective API proxy upstreams to both Squid and the policy manifest', async () => {
+      await writeConfigs(buildWriteConfig(tempDir, {
+        enableApiProxy: true,
+        openaiApiTarget: 'http://gateway.example:11434',
+        anthropicApiTarget: 'https://secure.example:8443',
+      }));
+      const { generateSquidConfig, generatePolicyManifest } = jest.requireMock('./squid-config');
+      const expected = expect.objectContaining({
+        apiProxyUpstreams: [
+          { hostname: 'gateway.example', port: 11434 },
+          { hostname: 'secure.example', port: 8443 },
+        ],
+      });
+      expect(generateSquidConfig).toHaveBeenCalledWith(expected);
+      expect(generatePolicyManifest).toHaveBeenCalledWith(expected);
+    });
+
+    it('does not add upstream exceptions when API proxy is disabled', async () => {
+      await writeConfigs(buildWriteConfig(tempDir, { openaiApiTarget: 'gateway.example:11434' }));
+      const { generateSquidConfig, generatePolicyManifest } = jest.requireMock('./squid-config');
+      expect(generateSquidConfig.mock.calls[0][0].apiProxyUpstreams).toBeUndefined();
+      expect(generatePolicyManifest.mock.calls[0][0].apiProxyUpstreams).toBeUndefined();
+    });
+
+    it('redacts secret-derived upstream hosts from audit artifacts without changing runtime config', async () => {
+      const { generateSquidConfig, generatePolicyManifest } = jest.requireMock('./squid-config');
+      const squidConfig = 'acl upstream dstdomain private.example';
+      generateSquidConfig.mockReturnValueOnce(squidConfig);
+      generatePolicyManifest.mockReturnValueOnce({ upstream: 'private.example', port: 8443 });
+      await writeConfigs(buildWriteConfig(tempDir, {
+        enableApiProxy: true,
+        openaiApiTarget: 'private.example:8443',
+        sensitiveAllowedDomains: ['https://private.example'],
+      }));
+      const manifest = fs.readFileSync(path.join(tempDir, 'audit', 'policy-manifest.json'), 'utf8');
+      expect(manifest).not.toContain('private.example');
+      expect(manifest).toContain('[REDACTED]');
+      const auditSquid = fs.readFileSync(path.join(tempDir, 'audit', 'squid.conf'), 'utf8');
+      expect(auditSquid).not.toContain('private.example');
+      expect(auditSquid).toContain('[REDACTED]');
+      expect(fs.readFileSync(path.join(tempDir, 'squid.conf'), 'utf8')).toBe(squidConfig);
+    });
+
+    it('relocates the awf-net subnet and sidecar IPs passed to compose generation', async () => {
+      await writeConfigs(buildWriteConfig(tempDir, { networkSubnet: '10.88.0.0/24' }));
+
+      expect((generateDockerCompose as jest.Mock).mock.calls[0][1]).toEqual({
+        subnet: '10.88.0.0/24',
+        squidIp: '10.88.0.10',
+        agentIp: '10.88.0.20',
+        proxyIp: '10.88.0.30',
+        dohProxyIp: '10.88.0.40',
+        cliProxyIp: '10.88.0.50',
+      });
+    });
+
+    it('keeps the policy default when no override is given', async () => {
+      await writeConfigs(buildWriteConfig(tempDir));
+
+      expect((generateDockerCompose as jest.Mock).mock.calls[0][1]).toMatchObject({
+        subnet: '172.30.0.0/24',
+        squidIp: '172.30.0.10',
+      });
     });
   });
 
@@ -105,6 +198,153 @@ describe('writeConfigs', () => {
 
       const mcpLogsDirMode = fs.statSync(mcpLogsDir).mode & 0o777;
       expect(mcpLogsDirMode).toBe(0o777);
+    });
+
+    it('chowns RUNNER_TEMP gh-aw tree host-side when running as root', async () => {
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      process.env.RUNNER_TEMP = tempDir;
+      const ghAwRoot = path.join(tempDir, 'gh-aw');
+      const mcpConfigDir = path.join(ghAwRoot, 'mcp-config');
+      const mcpConfigPath = path.join(mcpConfigDir, 'mcp-servers.json');
+      fs.mkdirSync(mcpConfigDir, { recursive: true });
+      fs.writeFileSync(mcpConfigPath, '{}', { mode: 0o600 });
+
+      await writeConfigs(buildWriteConfig(tempDir));
+
+      expect(execa.sync).toHaveBeenCalledWith(
+        'chown',
+        ['-h', '-P', '-R', '--', '1000:1000', ghAwRoot],
+        expect.objectContaining({ reject: false })
+      );
+    });
+
+    it('chowns the host workspace on native-root runners', async () => {
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      (isNativeRootWithoutSudo as jest.Mock).mockReturnValue(true);
+      const workspaceDir = path.join(tempDir, 'workspace');
+      process.env.GITHUB_WORKSPACE = workspaceDir;
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.chmodSync(workspaceDir, 0o777);
+      const canonicalWorkspaceDir = fs.realpathSync(workspaceDir);
+
+      await writeConfigs(buildWriteConfig(tempDir, { containerWorkDir: workspaceDir }));
+
+      expect(execa.sync).toHaveBeenCalledWith(
+        'chown',
+        ['-h', '-P', '-R', '--', '1000:1000', canonicalWorkspaceDir],
+        expect.objectContaining({ reject: false })
+      );
+    });
+
+    it('chowns the host workspace when the container workdir is beneath it', async () => {
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      (isNativeRootWithoutSudo as jest.Mock).mockReturnValue(true);
+      const workspaceDir = path.join(tempDir, 'workspace');
+      const containerWorkDir = path.join(workspaceDir, 'packages', 'app');
+      process.env.GITHUB_WORKSPACE = workspaceDir;
+      fs.mkdirSync(containerWorkDir, { recursive: true });
+      fs.chmodSync(workspaceDir, 0o777);
+      const canonicalWorkspaceDir = fs.realpathSync(workspaceDir);
+
+      await writeConfigs(buildWriteConfig(tempDir, { containerWorkDir }));
+
+      expect(execa.sync).toHaveBeenCalledWith(
+        'chown',
+        ['-h', '-P', '-R', '--', '1000:1000', canonicalWorkspaceDir],
+        expect.objectContaining({ reject: false })
+      );
+    });
+
+    it('throws when the host workspace stays unwritable by the sandbox identity', async () => {
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      (isNativeRootWithoutSudo as jest.Mock).mockReturnValue(true);
+      const workspaceDir = path.join(tempDir, 'workspace');
+      process.env.GITHUB_WORKSPACE = workspaceDir;
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.chmodSync(workspaceDir, 0o755);
+      const canonicalWorkspaceDir = fs.realpathSync(workspaceDir);
+      const actualStatSync = jest.requireActual<typeof import('fs')>('fs').statSync;
+      (fs.statSync as jest.Mock).mockImplementation((targetPath: fs.PathLike) => {
+        const stat = actualStatSync(targetPath);
+        return String(targetPath) === canonicalWorkspaceDir || String(targetPath) === tempDir
+          ? Object.assign(stat, { uid: 0, gid: 0 })
+          : stat;
+      });
+
+      await expect(
+        writeConfigs(buildWriteConfig(tempDir, { containerWorkDir: workspaceDir }))
+      ).rejects.toThrow(
+        `Host workspace is not writable by the sandbox identity (1000:1000): ${canonicalWorkspaceDir}`
+      );
+    });
+
+    it.each(['/tmp', '/etc', '/'])(
+      'does not chown an unrelated custom container workdir (%s)',
+      async containerWorkDir => {
+        Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+        (isNativeRootWithoutSudo as jest.Mock).mockReturnValue(true);
+        const workspaceDir = path.join(tempDir, 'workspace');
+        process.env.GITHUB_WORKSPACE = workspaceDir;
+        fs.mkdirSync(workspaceDir, { recursive: true });
+
+        await writeConfigs(buildWriteConfig(tempDir, { containerWorkDir }));
+
+        expect(execa.sync).not.toHaveBeenCalledWith(
+          'chown',
+          expect.arrayContaining([containerWorkDir]),
+          expect.anything()
+        );
+      }
+    );
+
+    it('rejects a filesystem root as the host workspace', async () => {
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      (isNativeRootWithoutSudo as jest.Mock).mockReturnValue(true);
+      process.env.GITHUB_WORKSPACE = '/';
+
+      await expect(
+        writeConfigs(buildWriteConfig(tempDir, { containerWorkDir: '/' }))
+      ).rejects.toThrow('Refusing to repair ownership of filesystem root: /');
+
+      expect(execa.sync).not.toHaveBeenCalledWith(
+        'chown',
+        expect.arrayContaining(['/']),
+        expect.anything()
+      );
+    });
+
+    it('rejects a host workspace symlink that resolves to a filesystem root', async () => {
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      (isNativeRootWithoutSudo as jest.Mock).mockReturnValue(true);
+      const workspaceDir = path.join(tempDir, 'workspace-root');
+      fs.symlinkSync('/', workspaceDir);
+      process.env.GITHUB_WORKSPACE = workspaceDir;
+
+      await expect(
+        writeConfigs(buildWriteConfig(tempDir, { containerWorkDir: workspaceDir }))
+      ).rejects.toThrow('Refusing to repair ownership of filesystem root: /');
+
+      expect(execa.sync).not.toHaveBeenCalledWith(
+        'chown',
+        expect.arrayContaining(['/']),
+        expect.anything()
+      );
+    });
+
+    it('does not touch the host workspace when not running as native root', async () => {
+      (isNativeRootWithoutSudo as jest.Mock).mockReturnValue(false);
+      const workspaceDir = path.join(tempDir, 'workspace');
+      process.env.GITHUB_WORKSPACE = workspaceDir;
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.chmodSync(workspaceDir, 0o755);
+
+      await writeConfigs(buildWriteConfig(tempDir, { containerWorkDir: workspaceDir }));
+
+      expect(execa.sync).not.toHaveBeenCalledWith(
+        'chown',
+        ['-h', '-P', '-R', '--', '1000:1000', workspaceDir],
+        expect.anything()
+      );
     });
 
     it('throws when workDir path exists but is not a directory', async () => {
@@ -256,10 +496,9 @@ describe('writeConfigs', () => {
       const chrootToolCacheDir = path.join(chrootWorkDir, '_tool');
       expect(fs.existsSync(chrootToolCacheDir)).toBe(true);
       expect(fs.statSync(chrootToolCacheDir).isDirectory()).toBe(true);
-      expect(fs.chownSync).toHaveBeenCalledWith(chrootWorkDir, 1000, 1000);
-      expect(fs.chmodSync).toHaveBeenCalledWith(chrootWorkDir, 0o755);
-      expect(fs.chownSync).toHaveBeenCalledWith(chrootToolCacheDir, 1000, 1000);
-      expect(fs.chmodSync).toHaveBeenCalledWith(chrootToolCacheDir, 0o755);
+      expect(fs.fchownSync).toHaveBeenCalledWith(expect.any(Number), 1000, 1000);
+      expect(fs.statSync(chrootWorkDir).mode & 0o777).toBe(0o755);
+      expect(fs.statSync(chrootToolCacheDir).mode & 0o777).toBe(0o755);
     });
 
     it('does not create .gemini directory when geminiApiKey is not provided', async () => {
@@ -289,6 +528,117 @@ describe('writeConfigs', () => {
       expect(fs.existsSync(path.join(auditDir, 'squid.conf'))).toBe(true);
       expect(fs.existsSync(path.join(auditDir, 'docker-compose.redacted.yml'))).toBe(true);
       expect(fs.existsSync(path.join(auditDir, 'policy-manifest.json'))).toBe(true);
+      const sensitivePathAudit = JSON.parse(
+        fs.readFileSync(path.join(auditDir, 'sensitive-paths.json'), 'utf8'),
+      );
+      expect(sensitivePathAudit.runtime).toBe('docker');
+      expect(sensitivePathAudit.maskedPaths.map((entry: { id: string }) => entry.id))
+        .toEqual(['mcp-logs', 'work-directory', 'firewall-logs', 'firewall-audit']);
+      expect(sensitivePathAudit.maskedPaths[0].targets)
+        .toEqual(['/tmp/gh-aw/mcp-logs', '/host/tmp/gh-aw/mcp-logs']);
+      expect(sensitivePathAudit.exemptions[0].path).toBe('/tmp/gh-aw/mcp-payloads');
+    });
+
+    it('writes default-hidden audit values without changing the runnable compose file', async () => {
+      const environment = {
+        GH_AW_OTLP_ENDPOINTS: '[{"url":"https://collector.example","headers":"authorization=collector-canary"}]',
+        DATABASE_URL: 'postgresql://db.example/database?password=database-canary',
+        FUTURE_SETTING: 'opaque-canary ${warning.title} $NAME $$',
+        AWF_CHROOT_ENABLED: 'true',
+        OTEL_EXPORTER_OTLP_PROTOCOL: 'http/protobuf',
+      };
+      const compose: DockerComposeConfig = {
+        services: {
+          'api-proxy': {
+            container_name: 'awf-api-proxy',
+            image: 'api-proxy:test',
+            environment,
+            ports: ['10000:10000'],
+          },
+        },
+        networks: {},
+      };
+      const original = JSON.stringify(compose);
+      jest.mocked(generateDockerCompose).mockReturnValueOnce(compose);
+      const actual = jest.requireActual<typeof import('./compose-generator')>('./compose-generator');
+      jest.mocked(redactDockerComposeSecrets).mockImplementationOnce(actual.redactDockerComposeSecrets);
+
+      await writeConfigs(buildWriteConfig(tempDir));
+
+      const runtime = fs.readFileSync(path.join(tempDir, 'docker-compose.yml'), 'utf8');
+      const audit = fs.readFileSync(path.join(tempDir, 'audit', 'docker-compose.redacted.yml'), 'utf8');
+      expect(yaml.load(runtime)).toEqual({
+        ...compose,
+        services: {
+          'api-proxy': {
+            ...compose.services['api-proxy'],
+            environment: {
+              ...environment,
+              FUTURE_SETTING: 'opaque-canary $${warning.title} $$NAME $$$$',
+            },
+          },
+        },
+      });
+      expect(audit).not.toContain('canary');
+      expect(yaml.load(audit)).toEqual({
+        ...compose,
+        services: {
+          'api-proxy': {
+            ...compose.services['api-proxy'],
+            environment: {
+              GH_AW_OTLP_ENDPOINTS: '[REDACTED]',
+              DATABASE_URL: '[REDACTED]',
+              FUTURE_SETTING: '[REDACTED]',
+              AWF_CHROOT_ENABLED: 'true',
+              OTEL_EXPORTER_OTLP_PROTOCOL: 'http/protobuf',
+            },
+          },
+        },
+      });
+      expect(JSON.stringify(compose)).toBe(original);
+      expect(fs.statSync(path.join(tempDir, 'docker-compose.yml')).mode & 0o777).toBe(0o600);
+    });
+
+    it('records NVX sensitive paths as deferred rather than applied', async () => {
+      const auditDir = path.join(tempDir, 'nvx-audit');
+
+      await writeConfigs(
+        buildWriteConfig(tempDir, {
+          auditDir,
+          containerRuntime: 'nvx',
+          nvx: {
+            previewEnabled: true,
+            mountPolicy: 'workspace-only',
+            memoryMib: 512,
+            memoryMaxBytes: 512 * 1024 * 1024,
+            pidsMax: 128,
+          },
+        }),
+      );
+
+      const sensitivePathAudit = JSON.parse(
+        fs.readFileSync(path.join(auditDir, 'sensitive-paths.json'), 'utf8'),
+      );
+      expect(sensitivePathAudit).toMatchObject({
+        runtime: 'nvx',
+        enforcement: 'deferred',
+        maskedPaths: [],
+        deferredPaths: [
+          {
+            id: 'mcp-logs',
+            path: '/tmp/gh-aw/mcp-logs',
+            reason: expect.stringContaining('pre-filter tool-call payloads'),
+          },
+          {
+            id: 'firewall-logs',
+            path: '/tmp/gh-aw/sandbox/firewall/logs',
+          },
+          {
+            id: 'firewall-audit',
+            path: '/tmp/gh-aw/sandbox/firewall/audit',
+          },
+        ],
+      });
     });
   });
 
@@ -401,6 +751,23 @@ describe('writeConfigs', () => {
       expect(generateSquidConfig).toHaveBeenCalledWith(
         expect.not.objectContaining({
           apiProxyIp: expect.anything(),
+        })
+      );
+    });
+
+    it('scopes artifact storage egress to the CLI proxy', async () => {
+      const { generateSquidConfig } = jest.requireMock('./squid-config');
+
+      await writeConfigs(
+        buildWriteConfig(tempDir, {
+          allowedDomains: ['github.com'],
+          difcProxyHost: 'host.docker.internal:18443',
+        })
+      );
+
+      expect(generateSquidConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cliProxyIp: '172.30.0.50',
         })
       );
     });

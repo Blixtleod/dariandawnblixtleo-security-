@@ -2,45 +2,54 @@
 description: |
   Daily workflow that measures test coverage, identifies files with declining coverage or
   newly-uncovered code paths, and posts a trend report as a GitHub Discussion.
-  Runs daily on a schedule and on pushes to main that touch src/**/*.ts to catch coverage
-  regressions early. Complements test-coverage-improver (which writes actual tests) by
+  Runs daily on a schedule and after Test Coverage completes for pushes to main to catch
+  coverage regressions early. Reuses coverage from the triggering revision when available.
+  Complements test-coverage-improver (which writes actual tests) by
   providing visibility into coverage trends over time.
 
 on:
   schedule: daily
-  push:
+  workflow_run:
+    workflows: ["Test Coverage"]
+    types: [completed]
     branches: [main]
-    paths:
-      - 'src/**/*.ts'
   workflow_dispatch:
 
+if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository) }}
+
+checkout:
+  ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
 permissions:
+  copilot-requests: write
   contents: read
   actions: read
   issues: read
   discussions: read
 
 sandbox:
-  mcp:
-    version: "latest"
   agent:
     id: awf
 strict: false
 concurrency:
-  group: "test-coverage-reporter-${{ github.ref }}"
-  cancel-in-progress: true
+  group: "test-coverage-reporter-${{ github.event_name }}-${{ github.event.workflow_run.head_sha || github.sha }}"
+  cancel-in-progress: false
 network:
   allowed:
     - github
 
 tools:
   github: false
-  bash: false
+  bash:
+    - "cat:/tmp/gh-aw/agent/coverage-gaps-brief.txt"
+    - "cat:/tmp/gh-aw/agent/coverage-report-template.txt"
 
+model: summarization
 engine:
   id: copilot
-  model: summarization
-
+  version: "1.0.101"
+  checksums-sha256: 018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be
+  concurrency: "test-coverage-reporter-agent-${{ github.event_name }}-${{ github.event.workflow_run.head_sha || github.sha }}"
 safe-outputs:
   threat-detection:
     enabled: false
@@ -48,7 +57,7 @@ safe-outputs:
     title-prefix: "[Coverage Report] "
     category: "general"
 
-timeout-minutes: 20
+timeout-minutes: 30
 
 steps:
   - name: Cache npm dependencies
@@ -61,11 +70,107 @@ steps:
   - name: Install dependencies
     run: set -o pipefail && npm ci 2>&1 | tail -5
 
-  - name: Build
-    run: set -o pipefail && npm run build 2>&1 | tail -5
+  - name: Download coverage summary
+    id: download-coverage
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+    continue-on-error: true
+    uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+    with:
+      name: coverage-summary-${{ github.event.workflow_run.head_sha }}
+      path: ${{ runner.temp }}/coverage-artifact
+      run-id: ${{ github.event.workflow_run.id }}
+      github-token: ${{ github.token }}
+
+  - name: Validate coverage summary
+    id: coverage-artifact
+    if: steps.download-coverage.outcome == 'success'
+    env:
+      COVERAGE_SHA: ${{ github.event.workflow_run.head_sha }}
+      COVERAGE_ARTIFACT: ${{ runner.temp }}/coverage-artifact/coverage-summary.json
+    run: |
+      if [ "$(git rev-parse HEAD)" != "$COVERAGE_SHA" ]; then
+        echo "::warning::Coverage revision does not match checkout; running coverage locally"
+        exit 0
+      fi
+      if node <<'NODE'
+      const fs = require('fs');
+      const raw = fs.readFileSync(process.env.COVERAGE_ARTIFACT, 'utf8');
+      const summary = JSON.parse(raw);
+      const metrics = ['statements', 'branches', 'functions', 'lines'];
+      // Istanbul adds branchesTrue to the root total; this workflow does not use it.
+      const IGNORED_METRIC_KEYS = ['branchesTrue'];
+      const MAX_KEYS = 20000;
+      const MAX_KEY_LENGTH = 512;
+      const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
+
+      if (!summary || typeof summary !== 'object' || Array.isArray(summary)) {
+        throw new Error('Invalid coverage summary root');
+      }
+
+      const entries = Object.entries(summary);
+      if (entries.length === 0 || entries.length > MAX_KEYS) {
+        throw new Error('Invalid coverage summary size');
+      }
+
+      const normalized = {};
+      let hasNonTotal = false;
+
+      for (const [file, value] of entries) {
+        if (typeof file !== 'string' || file.length === 0 || file.length > MAX_KEY_LENGTH || CONTROL_CHARS.test(file)) {
+          throw new Error('Invalid coverage summary key');
+        }
+
+        // Producer and consumer workspaces may have different absolute paths.
+        const key = file === 'total' ? 'total' : file.replace(/^.*\/src\//, 'src/');
+
+        // Strict allowlist: only "total" or "src/..."
+        if (key !== 'total') {
+          if (!key.startsWith('src/')) throw new Error('Disallowed coverage summary key');
+          if (key.includes('..') || key.includes('\\') || CONTROL_CHARS.test(key)) {
+            throw new Error('Unsafe coverage summary key');
+          }
+          hasNonTotal = true;
+        }
+
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+          throw new Error('Invalid coverage summary entry');
+        }
+
+        const metricsOnly = Object.fromEntries(
+          Object.entries(value).filter(([key]) => !IGNORED_METRIC_KEYS.includes(key))
+        );
+        const metricKeys = Object.keys(metricsOnly);
+        if (metricKeys.some(k => !metrics.includes(k))) {
+          throw new Error('Unexpected coverage metric key');
+        }
+
+        if (!metrics.every(metric =>
+          Number.isFinite(value?.[metric]?.pct) &&
+          value[metric].pct >= 0 &&
+          value[metric].pct <= 100
+        )) {
+          throw new Error('Invalid coverage metric values');
+        }
+
+        normalized[key] = metricsOnly;
+      }
+
+      if (!normalized.total || !hasNonTotal) {
+        throw new Error('Coverage summary missing total or file entries');
+      }
+
+      fs.mkdirSync('coverage', { recursive: true });
+      fs.writeFileSync('coverage/coverage-summary.json', JSON.stringify(normalized));
+      NODE
+      then
+        echo "available=true" >> "$GITHUB_OUTPUT"
+      else
+        echo "::warning::Coverage artifact is missing or invalid; running coverage locally"
+      fi
 
   - name: Run coverage
     id: coverage
+    if: steps.coverage-artifact.outputs.available != 'true'
     run: |
       set +e
       set -o pipefail
@@ -180,10 +285,9 @@ steps:
       } >> "$GITHUB_OUTPUT"
 
   - name: Identify top coverage gaps for agent brief
-    id: coverage-gaps-brief
     run: |
+      mkdir -p /tmp/gh-aw/agent
       {
-        echo "COVERAGE_GAPS_BRIEF<<EOF"
         node -e "
           const fs = require('fs');
           const d = JSON.parse(fs.readFileSync('coverage/coverage-summary.json','utf8'));
@@ -208,8 +312,7 @@ steps:
             });
           }
         " 2>/dev/null || echo "Coverage data unavailable"
-        echo "EOF"
-      } >> "$GITHUB_OUTPUT"
+      } > /tmp/gh-aw/agent/coverage-gaps-brief.txt
 
   - name: Pre-build discussion template
     id: discussion-template
@@ -220,8 +323,8 @@ steps:
       EXPR_STEPS_RECENT_CHANGES_OUTPUTS_RECENT_FILES: ${{ steps.recent-changes.outputs.RECENT_FILES }}
       EXPR_GITHUB_EVENT_NAME: ${{ github.event_name }}
     run: |
+      mkdir -p /tmp/gh-aw/agent
       {
-        echo "DISCUSSION_BODY<<EOF"
         TODAY=$(date -u +"%Y-%m-%d")
         echo "## 📊 Test Coverage Report — ${TODAY}"
         echo ""
@@ -262,8 +365,7 @@ steps:
         echo ""
         echo "---"
         echo "*Generated by test-coverage-reporter workflow. Trigger: \`$EXPR_GITHUB_EVENT_NAME\`*"
-        echo "EOF"
-      } >> "$GITHUB_OUTPUT"
+      } > /tmp/gh-aw/agent/coverage-report-template.txt
 ---
 
 # Test Coverage Reporter
@@ -282,15 +384,11 @@ This is **gh-aw-firewall**, a security-critical network firewall. Test coverage 
 
 ## Pre-computed Coverage Data
 
-The test suite has already run and all coverage metrics were pre-computed. Use the data below — **do not re-run npm test or npm run test:coverage**.
+The test suite has already run and all coverage metrics and recent source changes were pre-computed. The report template at `/tmp/gh-aw/agent/coverage-report-template.txt` contains the overall coverage, security-critical path status, per-file coverage table, function audit, and source change history for the last 7 days. Use this data — **do not re-run npm test or npm run test:coverage, run git log, or read coverage summary files**.
 
 ## Your Task
 
-The top coverage gaps (pre-identified) are:
-
-${{ steps.coverage-gaps-brief.outputs.COVERAGE_GAPS_BRIEF }}
-
-Using only this brief, write a complete coverage discussion that follows this structure:
+Run `cat /tmp/gh-aw/agent/coverage-report-template.txt` to read the complete pre-computed report, then run `cat /tmp/gh-aw/agent/coverage-gaps-brief.txt` to obtain the top coverage gaps (pre-identified). Use both files to write a complete coverage discussion that follows this structure:
 
 - `## 📊 Test Coverage Report — YYYY-MM-DD`
 - `### Overall Coverage`
@@ -301,7 +399,7 @@ Using only this brief, write a complete coverage discussion that follows this st
 - `### 🔎 Notable Findings` (2–4 bullets)
 - `### 🎯 Recommendations` (3 prioritized High/Medium/Low items)
 
-Populate each section using the pre-computed step outputs and call `create_discussion` with the full final body.
+Preserve the data sections from the pre-computed report template, add your findings and recommendations using that data and the coverage-gaps brief, and call `create_discussion` with the full final body.
 
 ## Guidelines
 

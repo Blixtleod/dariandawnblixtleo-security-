@@ -34,6 +34,16 @@ describe('parseDomainWithProtocol', () => {
     });
   });
 
+  it.each([
+    ['HTTP://api.github.com', 'api.github.com', 'http'],
+    ['Http://api.github.com/', 'api.github.com', 'http'],
+    ['HTTPS://api.github.com', 'api.github.com', 'https'],
+    ['Https://api.github.com/', 'api.github.com', 'https'],
+    ['  hTtPs://*.github.com/  ', '*.github.com', 'https'],
+  ])('should parse case-insensitive protocol prefix in %s', (input, domain, protocol) => {
+    expect(parseDomainWithProtocol(input)).toEqual({ domain, protocol });
+  });
+
   it('should strip trailing slash', () => {
     expect(parseDomainWithProtocol('github.com/')).toEqual({
       domain: 'github.com',
@@ -214,6 +224,37 @@ describe('validateDomainOrPattern', () => {
       expect(() => validateDomainOrPattern('*.')).toThrow('too broad');
       expect(() => validateDomainOrPattern('.*')).toThrow('too broad');
     });
+
+    it.each([
+      'github.com:443',
+      'https://github.com:8443',
+      'HTTP://github.com:80/',
+      '*.github.com:443',
+    ])('should reject ports in %s without silently dropping them', input => {
+      expect(() => validateDomainOrPattern(input)).toThrow('Use a bare domain without a port');
+    });
+
+    it.each([
+      'https://github.com/org/repo',
+      'HTTPS://github.com/org/repo/',
+      'github.com/org/repo',
+      'github.com//',
+      'https://*.github.com/org/*',
+      'https://github.com?query=value',
+    ])('should reject URL paths or queries in %s', input => {
+      expect(() => validateDomainOrPattern(input)).toThrow('use --allow-urls with --ssl-bump');
+    });
+
+    it.each(['ftp://example.com', 'FTP://example.com', 'file://example.com', 'ws://example.com'])(
+      'should reject unsupported schemes in %s',
+      input => {
+        expect(() => validateDomainOrPattern(input)).toThrow('Only http:// and https:// prefixes are supported');
+      }
+    );
+
+    it.each(['user@github.com', 'https://user@github.com'])('should reject user information in %s', input => {
+      expect(() => validateDomainOrPattern(input)).toThrow('Use a bare domain without user information');
+    });
   });
 
   describe('overly broad patterns', () => {
@@ -326,6 +367,13 @@ describe('validateDomainOrPattern', () => {
       expect(() => validateDomainOrPattern('http://*.example.com')).not.toThrow();
       expect(() => validateDomainOrPattern('https://*.secure.com')).not.toThrow();
     });
+
+    it.each(['HTTP://github.com', 'Https://github.com/', 'HTTPS://*.github.com/', 'github.com/'])(
+      'should accept supported domain forms in %s',
+      input => {
+        expect(() => validateDomainOrPattern(input)).not.toThrow();
+      }
+    );
 
     it('should reject protocol prefix with empty domain', () => {
       expect(() => validateDomainOrPattern('http://')).toThrow('cannot be empty');
@@ -495,6 +543,19 @@ describe('isDomainMatchedByPattern', () => {
       expect(isDomainMatchedByPattern({ domain: 'api.github.com', protocol: 'https' }, httpsPatterns)).toBe(true);
     });
 
+    it('should keep searching later patterns after a protocol-incompatible match', () => {
+      const httpOnly = { original: '*.github.com', regex: `^${WILDCARD_DOMAIN_CHARS}\\.github\\.com$`, protocol: 'http' as const };
+      const httpsOnly = { original: 'api.*', regex: `^api\\.${WILDCARD_DOMAIN_CHARS}$`, protocol: 'https' as const };
+      const bothProtocols = { original: '*.github.com', regex: `^${WILDCARD_DOMAIN_CHARS}\\.github\\.com$`, protocol: 'both' as const };
+
+      // First pattern matches the host but not the protocol; the second covers it
+      expect(isDomainMatchedByPattern({ domain: 'api.github.com', protocol: 'https' }, [httpOnly, httpsOnly])).toBe(true);
+      // A single-protocol match cannot cover a "both" entry, but a later "both" pattern can
+      expect(isDomainMatchedByPattern({ domain: 'api.github.com', protocol: 'both' }, [httpOnly, bothProtocols])).toBe(true);
+      // No pattern covers it: stays denied
+      expect(isDomainMatchedByPattern({ domain: 'api.github.com', protocol: 'https' }, [httpOnly])).toBe(false);
+    });
+
     it('should not match when protocols do not match', () => {
       const httpPatterns = [{ original: '*.github.com', regex: `^${WILDCARD_DOMAIN_CHARS}\\.github\\.com$`, protocol: 'http' as const }];
       const httpsPatterns = [{ original: '*.github.com', regex: `^${WILDCARD_DOMAIN_CHARS}\\.github\\.com$`, protocol: 'https' as const }];
@@ -587,5 +648,14 @@ describe('parseUrlPatterns', () => {
     const patterns = parseUrlPatterns(['https://github.com/path/.*']);
     expect(patterns[0]).not.toContain('\\.\\*');
     expect(new RegExp(patterns[0]).test('https://github.com/path/anything')).toBe(true);
+  });
+
+  it('should prevent preserved hostname wildcards from matching path separators', () => {
+    const patterns = parseUrlPatterns(['https://.*.example.com/*']);
+    const regex = new RegExp(patterns[0]);
+
+    expect(patterns[0]).toBe(`^https://${HOST_CHAR_PATTERN}\\.example\\.com/${URL_CHAR_PATTERN}`);
+    expect(regex.test('https://api.example.com/path')).toBe(true);
+    expect(regex.test('https://evil.example/?x=.example.com/')).toBe(false);
   });
 });

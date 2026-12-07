@@ -1,0 +1,15 @@
+import {
+  HostedWebConfig,
+  NormalizedHostedWebPolicy,
+  normalizeHostedWebPolicy,
+} from './hosted-web-policy';
+
+export type ClaudeHostedWebConfig = HostedWebConfig;
+type NormalizedClaudeHostedWebPolicy = NormalizedHostedWebPolicy;
+
+export function normalizeClaudeHostedWebPolicy(
+  config: ClaudeHostedWebConfig | undefined,
+  source = 'config',
+): NormalizedClaudeHostedWebPolicy {
+  return normalizeHostedWebPolicy(config, 'claude', source);
+}

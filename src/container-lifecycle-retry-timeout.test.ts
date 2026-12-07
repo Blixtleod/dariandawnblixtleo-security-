@@ -13,11 +13,15 @@
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 jest.mock('execa', () => require('./test-helpers/mock-execa.test-utils').execaMockFactory());
 jest.mock('./container-startup-diagnostics');
+jest.mock('./enclave/startup-diagnostics');
 jest.mock('./squid-log-reader', () => ({
   checkSquidLogs: jest.fn().mockResolvedValue({ hasDenials: false, blockedTargets: [] }),
 }));
 
 import { startContainers, runAgentCommand, fastKillAgentContainer } from './container-lifecycle';
+import * as fs from 'fs';
+import * as path from 'path';
+import { captureEnclaveStartupDiagnostics } from './enclave/startup-diagnostics';
 import { containerLifecycleTestHelpers } from './container-lifecycle.test-utils';
 import { markAgentExternallyKilled } from './container-lifecycle-state';
 import { mockExecaFn } from './test-helpers/mock-execa.test-utils';
@@ -42,6 +46,7 @@ describe('container-lifecycle retry and timeout branches', () => {
 
   beforeEach(() => {
     mockExecaFn.mockReset();
+    jest.mocked(captureEnclaveStartupDiagnostics).mockReset();
     containerLifecycleTestHelpers.resetAgentExternallyKilled();
 
     mockDidContainerFailStartup.mockReset();
@@ -125,6 +130,29 @@ describe('container-lifecycle retry and timeout branches', () => {
 
       // No retry: compose up called only once
       expectComposeUpAttempts(1);
+    });
+
+    describe('startContainers - enclave MCP server fails on first attempt', () => {
+      it('captures safe server diagnostics without dumping raw logs or retrying', async () => {
+        const startupError = new Error(
+          'dependency failed to start: container awf-enclave-mcp-server exited (1)',
+        );
+        mockExecaFn
+          .mockResolvedValueOnce(ok() as any) // docker rm -f
+          .mockRejectedValueOnce(startupError); // docker compose up
+
+        mockDidContainerFailStartup
+          .mockResolvedValueOnce(false) // api-proxy
+          .mockResolvedValueOnce(false) // squid
+          .mockResolvedValueOnce(false) // cli-proxy
+          .mockResolvedValueOnce(true); // enclave MCP server
+
+        await expect(startContainers(getDir(), ['github.com'])).rejects.toThrow(startupError);
+        expect(captureEnclaveStartupDiagnostics)
+          .toHaveBeenCalledWith(getDir(), undefined, 'startup-failure');
+        expect(mockLogContainerLogsToStderr).not.toHaveBeenCalled();
+        expectComposeUpAttempts(1);
+      });
     });
 
     it('includes the "agent was never invoked" note in the error', async () => {
@@ -215,6 +243,81 @@ describe('container-lifecycle retry and timeout branches', () => {
       }
     });
 
+    it('does not let the agent runtime marker extend the host timeout deadline', async () => {
+      jest.useFakeTimers();
+      const startTimeMs = Date.now();
+      const runtimeDir = path.join(getDir(), 'api-proxy-logs', 'agent-runtime');
+      fs.mkdirSync(runtimeDir, { recursive: true });
+      const markerPath = path.join(runtimeDir, 'host-started-at-ms');
+      fs.writeFileSync(markerPath, String(startTimeMs + 10 * 60 * 1000));
+      jest.setSystemTime(startTimeMs + 30_000);
+      try {
+        mockExecaFn
+          .mockResolvedValueOnce(ok() as any)
+          .mockReturnValueOnce(new Promise<never>(() => {}))
+          .mockResolvedValueOnce(ok() as any);
+
+        const resultPromise = runAgentCommand(getDir(), ['github.com'], undefined, 1);
+        expect(fs.readFileSync(markerPath, 'utf8').trim()).toBe(String(startTimeMs + 30_000));
+        fs.chmodSync(markerPath, 0o644);
+        fs.writeFileSync(markerPath, String(startTimeMs + 20 * 60 * 1000));
+        await jest.advanceTimersByTimeAsync(60_001);
+        await jest.advanceTimersByTimeAsync(300);
+
+        const result = await resultPromise;
+        expect(result.exitCode).toBe(124);
+        expect(mockExecaFn).toHaveBeenCalledWith(
+          'docker',
+          ['stop', '-t', '10', 'awf-agent'],
+          expect.objectContaining({ reject: false }),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('publishes the host start to the runner-visible prefixed log directory', async () => {
+      const startTimeMs = Date.now();
+      const proxyLogsDir = getDir().slice('/tmp'.length);
+      const now = jest.spyOn(Date, 'now').mockReturnValue(startTimeMs);
+      mockExecaFn
+        .mockResolvedValueOnce(ok() as any)
+        .mockResolvedValueOnce({ ...ok(), stdout: '0' } as any);
+      try {
+        await runAgentCommand(getDir(), ['github.com'], proxyLogsDir, 1, 'docker', undefined, '/tmp');
+        expect(fs.readFileSync(
+          path.join(getDir(), 'api-proxy-logs', 'agent-runtime', 'host-started-at-ms'), 'utf8',
+        ).trim()).toBe(String(startTimeMs));
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it('does not spend the hard timeout budget before the host wait starts', async () => {
+      jest.useFakeTimers();
+      const entrypointStartMs = Date.now();
+      const runtimeDir = path.join(getDir(), 'api-proxy-logs', 'agent-runtime');
+      fs.mkdirSync(runtimeDir, { recursive: true });
+      fs.writeFileSync(path.join(runtimeDir, 'started-at-ms'), String(entrypointStartMs));
+      jest.setSystemTime(entrypointStartMs + 2 * 60_000);
+      try {
+        mockExecaFn
+          .mockResolvedValueOnce(ok() as any)
+          .mockReturnValueOnce(new Promise<never>(() => {}))
+          .mockResolvedValueOnce(ok() as any);
+
+        const resultPromise = runAgentCommand(getDir(), ['github.com'], undefined, 20);
+        expect(fs.readFileSync(path.join(runtimeDir, 'host-started-at-ms'), 'utf8').trim())
+          .toBe(String(entrypointStartMs + 2 * 60_000));
+        await jest.advanceTimersByTimeAsync(18 * 60_000);
+        expect(mockExecaFn.mock.calls.some(call => call[1]?.[0] === 'stop')).toBe(false);
+        await jest.advanceTimersByTimeAsync(2 * 60_000 + 300);
+        expect((await resultPromise).exitCode).toBe(124);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('uses the docker-wait exit code when the container exits before the timeout', async () => {
       jest.useFakeTimers();
       try {
@@ -270,6 +373,61 @@ describe('container-lifecycle retry and timeout branches', () => {
 
       // exitCode 0 is falsy → 0 || 143 === 143
       expect(result.exitCode).toBe(143);
+    });
+  });
+
+  // ─── fastKillAgentContainer ──────────────────────────────────────────────────
+
+  describe('runAgentCommand – gVisor retry shares overall timeout budget', () => {
+    it('returns 124 on the retry when the overall budget is exhausted', async () => {
+      // Simulate the scenario where attempt 1 uses nearly all of the budget, leaving
+      // the retry with no remaining time.  We spy on Date.now() to control what each
+      // call returns without needing fake timers.
+      const baseTime = 1_700_000_000_000; // arbitrary fixed timestamp
+      const dateSpy = jest.spyOn(Date, 'now')
+        // Call 1: overallDeadlineMs computation in runAgentCommand
+        .mockReturnValueOnce(baseTime)
+        // Call 2: remainingMs inside first executeAgentAttempt — still within budget
+        .mockReturnValueOnce(baseTime)
+        // All subsequent calls (incl. retry's remainingMs) — past the 1-min deadline
+        .mockReturnValue(baseTime + 70_000);
+
+      try {
+        // docker inspect returns a short runtime (startup crash confirmed)
+        const startedAt = new Date(baseTime).toISOString();
+        const finishedAt = new Date(baseTime + 500).toISOString();
+
+        mockExecaFn
+          .mockResolvedValueOnce(ok() as any)                             // docker logs -f (attempt 1)
+          .mockResolvedValueOnce(ok('134') as any)                        // docker wait → startup crash
+          .mockResolvedValueOnce(ok(`${startedAt} ${finishedAt}`) as any) // docker inspect
+          .mockResolvedValueOnce(ok() as any)                             // docker start
+          .mockResolvedValueOnce(ok() as any)                             // docker logs -f (attempt 2)
+          .mockResolvedValueOnce(ok() as any);                            // docker stop -t 10 (budget expired)
+
+        const result = await runAgentCommand(getDir(), ['github.com'], undefined, 1, 'gvisor');
+
+        expect(result.exitCode).toBe(124);
+        expect(fs.readFileSync(
+          path.join(getDir(), 'api-proxy-logs', 'agent-runtime', 'host-started-at-ms'),
+          'utf8',
+        ).trim()).toBe(String(baseTime));
+
+        // docker start was called (retry was initiated)
+        expect(mockExecaFn).toHaveBeenCalledWith(
+          'docker',
+          ['start', 'awf-agent'],
+          expect.anything()
+        );
+
+        // docker wait was called only once (attempt 1); retry bailed immediately
+        const waitCalls = mockExecaFn.mock.calls.filter(
+          (c: unknown[]) => c[0] === 'docker' && Array.isArray(c[1]) && (c[1] as string[])[0] === 'wait'
+        );
+        expect(waitCalls).toHaveLength(1);
+      } finally {
+        dateSpy.mockRestore();
+      }
     });
   });
 

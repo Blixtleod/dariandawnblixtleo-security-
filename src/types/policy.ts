@@ -50,10 +50,30 @@ export interface PolicyManifest {
   dnsServers: string[];
   /** Whether SSL Bump (HTTPS inspection) is enabled */
   sslBumpEnabled: boolean;
+  /**
+   * Whether TLS ClientHello SNI is enforced against the HTTPS allowlist.
+   * Absent in policy manifests produced before SNI enforcement was introduced.
+   */
+  tlsSniGuardEnabled?: boolean;
   /** Whether DLP scanning is enabled */
   dlpEnabled: boolean;
   /** Whether host access is enabled */
   hostAccessEnabled: boolean;
   /** Additional allowed ports (from --allow-host-ports), if any */
   allowHostPorts: string | null;
+  /**
+   * Topology peer hostnames that are explicitly allowed through Squid
+   * (from --topology-attach or --difc-proxy-host in network-isolation mode).
+   * Used by log analysis to suppress spurious blocked-domain warnings for
+   * inter-container traffic that was denied because it bypassed NO_PROXY.
+   */
+  topologyPeers?: string[];
+  /**
+   * Effective `awf-net` subnet in effect for this run (`network.subnet` /
+   * `--network-subnet`, or the fixed policy default when not overridden).
+   * Used by log analysis to classify denied `x.x.x.x` targets as AWF-internal
+   * (Squid, sidecars, topology peers) rather than external blocked domains —
+   * see `logs/internal-domain-filter.ts`.
+   */
+  networkSubnet?: string;
 }

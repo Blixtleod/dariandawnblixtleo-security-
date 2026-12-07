@@ -2,7 +2,99 @@
  * API proxy upstream routing and target customization options.
  */
 
+export type ModelRoutingGoal = 'cost';
+export type ModelRoutingMode = 'economy' | 'balanced' | 'robust' | 'auto';
+export type ModelRoutingProvider = 'copilot' | 'openai' | 'anthropic';
+export type ModelRoutingEndpoint = '/responses' | '/chat/completions' | '/v1/messages';
+export type ModelRoutingEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface ModelRoutingConfig {
+  provider?: ModelRoutingProvider;
+  candidateModels?: string[];
+  /**
+   * Optional unordered list of inference endpoints the workflow's engine speaks.
+   * When set, AWF keeps only choices served on one of these endpoints in the candidate pool
+   * and selects each candidate's protocol from this list.
+   */
+  endpoints?: ModelRoutingEndpoint[];
+  /**
+   * Optional unordered list of reasoning effort values the workflow's engine driver supports.
+   * When set, AWF keeps only reasoning choices whose effort is in this list while keeping
+   * naturally effort-free models eligible unless `allowNoEffort` is `false`.
+   */
+  supportedEfforts?: ModelRoutingEffort[];
+  /**
+   * Whether naturally effort-free models remain eligible in the candidate pool.
+   * Defaults to `true`.
+   */
+  allowNoEffort?: boolean;
+  /** Request a private shortlist of up to this many distinct eligible bases (1 through 32). */
+  topK?: number;
+  /**
+   * Host path to gh-aw's evidence summary for adaptive selection. AWF reads it once before the
+   * agent starts and stages a private copy; the file must not be in an agent-visible path.
+   */
+  adaptiveSummaryFile?: string;
+  objective: {
+    goal: ModelRoutingGoal;
+    mode: ModelRoutingMode;
+  };
+  task: {
+    conversationFile: string;
+  };
+}
+
+export interface ModelRoutingBootstrapState {
+  root: string;
+  inputDir: string;
+  outputDir: string;
+  inputFile: string;
+  containerInputFile: string;
+  containerOutputDir: string;
+  /** Staged copy of the adaptive evidence summary, when `adaptiveSummaryFile` is configured. */
+  adaptiveInputFile?: string;
+  containerAdaptiveInputFile?: string;
+}
+
 export interface ApiProxyRoutingOptions {
+  /** Explicit experimental opt-in required for task-level model routing. */
+  experimentalModelRouting?: boolean;
+
+  /**
+   * Optional task-level model routing configuration.
+   *
+   * Routing requires both this value and `experimentalModelRouting: true`.
+   * Set via config file paths `apiProxy.routing` and `experimental.modelRouting`.
+   */
+  modelRouting?: ModelRoutingConfig;
+
+  /**
+   * Host-side routing file-channel state created before Compose generation.
+   *
+   * This is intentionally not part of the user-facing config surface. It is set
+   * only by the trusted CLI bootstrap path after validating and staging the
+   * routing conversation.
+   *
+   * @internal
+   */
+  modelRoutingBootstrap?: ModelRoutingBootstrapState;
+
+  /**
+   * Host path to an additional CA certificate for api-proxy upstream TLS.
+   *
+   * When set, the file is mounted read-only into the api-proxy sidecar and
+   * exposed through `NODE_EXTRA_CA_CERTS` so Node.js trusts private or
+   * corporate CAs in addition to its built-in root store.
+   *
+   * Can be set via:
+   * - Config path: `apiProxy.caCert`
+   * - CLI flag: `--api-proxy-ca-cert <path>`
+   *
+   * @default undefined
+   * @example '/tmp/awf/upstream-ca.crt'
+   */
+  apiProxyCaCert?: string;
+
   /**
    * Copilot BYOK provider type hint forwarded to the API proxy sidecar.
    *
@@ -135,6 +227,26 @@ export interface ApiProxyRoutingOptions {
    * ```
    */
   openaiApiTarget?: string;
+
+  /**
+   * Name of a runner environment variable holding the OpenAI-compatible base URL.
+   *
+   * The variable is read on the runner (never inside the agent container) and the
+   * resolved URL is validated before containers start. Its host is added to the
+   * sensitive Squid allowlist and configured as the api-proxy OpenAI target, while
+   * the value itself is kept out of the agent environment, logs and artifacts.
+   *
+   * Takes precedence over `openaiApiTarget` / `openaiApiBasePath` when set.
+   *
+   * Can be set via:
+   * - Config path: `apiProxy.targets.openai.baseUrlEnv`
+   * - CLI flag: `--openai-base-url-env <name>`
+   * - Environment variable: `OPENAI_BASE_URL_ENV`
+   *
+   * @default undefined
+   * @example 'CODEX_LB_BASE_URL'
+   */
+  openaiBaseUrlEnv?: string;
 
   /**
    * Base path prefix for OpenAI API requests (used by API proxy sidecar)

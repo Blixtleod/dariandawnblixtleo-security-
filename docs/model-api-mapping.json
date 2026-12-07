@@ -1,14 +1,30 @@
 {
   "title": "Model-to-API Endpoint Mapping",
-  "description": "Maps AI model families to their supported API endpoints. Used to determine which endpoint (chat/completions vs responses vs messages) a model requires.",
-  "lastUpdated": "2026-07-15T06:00:05Z",
+  "description": "Maps AI model families to supported API endpoints and includes maintained task-routing effort/context metadata for selected model IDs.",
+  "lastUpdated": "2026-11-30T21:00:00Z",
   "sources": {
-    "openai": "https://platform.openai.com/docs/models",
-    "anthropic": "https://docs.anthropic.com/en/docs/about-claude/models"
+    "openai": "https://developers.openai.com/api/docs/models",
+    "openai_routing": "https://developers.openai.com/api/docs/models/gpt-5.4",
+    "openai_reasoning": "https://developers.openai.com/api/docs/guides/reasoning",
+    "openai_decisions": "https://github.com/openai/openai-python/blob/1e45ad180ba409e3c31897710aa2a40129d58994/src/openai/resources/decisions.py",
+    "copilot_decisions": "https://github.com/github/gh-aw/pull/75859",
+    "decisions_authentication": "https://github.com/github/gh-aw-firewall/blob/main/docs/auth-matrix.md",
+    "anthropic": "https://platform.claude.com/docs/en/models/overview",
+    "anthropic_effort": "https://platform.claude.com/docs/en/build-with-claude/effort",
+    "anthropic_context": "https://platform.claude.com/docs/en/build-with-claude/context-windows",
+    "gemini": "https://ai.google.dev/gemini-api/docs/models?hl=en",
+    "gemini_thinking": "https://ai.google.dev/gemini-api/docs/thinking?generate-content=true"
   },
   "providers": {
     "openai": {
       "endpoints": {
+        "decisions": {
+          "path": "/v1/decisions",
+          "basePath": "/v1",
+          "resourcePath": "/decisions",
+          "description": "Distinct typed-question Decisions API. Exact model support is generated from canonical protocols, not inherited from Chat Completions or Responses. Credential injection does not establish endpoint eligibility.",
+          "source": "https://github.com/openai/openai-python/blob/1e45ad180ba409e3c31897710aa2a40129d58994/src/openai/resources/decisions.py"
+        },
         "responses": {
           "path": "/v1/responses",
           "description": "Newer unified API for agentic, tool-using, and multimodal workflows. Required for GPT-5+ models; some older models (o1, o3, gpt-4o, gpt-4.1) support it alongside chat/completions."
@@ -20,150 +36,1981 @@
       },
       "models": [
         {
+          "family": "gpt-6.2-astra",
+          "patterns": [
+            "gpt-6.2-astra"
+          ],
+          "routingPatterns": [
+            "gpt-6.2-astra"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "contextWindowTokens": 1050000
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+              "https://developers.openai.com/api/docs/guides/reasoning",
+              "https://developers.openai.com/api/docs/guides/latest-model",
+              "https://developers.openai.com/api/docs/guides/model-selection",
+              "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
+            ],
+            "modelIds": [
+              "gpt-6.2-astra"
+            ],
+            "conditions": "Native OpenAI API model-page 1,050,000-token context window, not a guaranteed remaining input budget or a Copilot/custom-deployment limit. API rejects reasoning effort none and minimal; supports low, medium, high, xhigh, and max. Tool calling requires Responses. Default effort and optionality are not stated as API defaults on the model page and remain unknown. No healthcare, pro, cyber, or future dated variants inherit these facts."
+          },
+          "notes": "GPT-6.2 flagship model. Exact-ID routing facts only; supports Chat Completions and Responses APIs (tool calling requires Responses)."
+        },
+        {
+          "family": "gpt-6.2-sol",
+          "patterns": [
+            "gpt-6.2-sol"
+          ],
+          "routingPatterns": [
+            "gpt-6.2-sol"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "contextWindowTokens": 1050000
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+              "https://developers.openai.com/api/docs/guides/reasoning",
+              "https://developers.openai.com/api/docs/guides/latest-model",
+              "https://developers.openai.com/api/docs/guides/model-selection",
+              "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
+            ],
+            "modelIds": [
+              "gpt-6.2-sol"
+            ],
+            "conditions": "Native OpenAI API model-page 1,050,000-token context window, not a guaranteed remaining input budget or a Copilot/custom-deployment limit. API rejects reasoning effort none and minimal; supports low, medium, high, xhigh, and max. Tool calling requires Responses. Default effort and optionality are not stated as API defaults on the model page and remain unknown. No healthcare, pro, cyber, or future dated variants inherit these facts."
+          },
+          "notes": "GPT-6.2 everyday coding and agent model. Exact-ID routing facts only; supports Chat Completions and Responses APIs (tool calling requires Responses)."
+        },
+        {
+          "family": "gpt-6.1-terra",
+          "patterns": [
+            "gpt-6.1-terra"
+          ],
+          "routingPatterns": [
+            "gpt-6.1-terra"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "contextWindowTokens": 1050000,
+            "reasoningMode": "optional",
+            "defaultEffort": "medium"
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+            ],
+            "modelIds": [
+              "gpt-6.1-terra"
+            ],
+            "conditions": "Native OpenAI API model-page 1,050,000-token context window, not a guaranteed remaining input budget or a Copilot/custom-deployment limit. Page states reasoning.effort supports none, low, medium (default), high, xhigh, and max. Tool calling requires Responses. Default is metadata, not request insertion."
+          },
+          "notes": "GPT-6.1 Terra model. Exact-ID routing facts only; supports Chat Completions and Responses APIs (tool calling requires Responses)."
+        },
+        {
+          "family": "gpt-6-astra",
+          "patterns": [
+            "gpt-6-astra*"
+          ],
+          "routingPatterns": [
+            "gpt-6-astra"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "contextWindowTokens": 1050000
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-6-astra",
+              "https://developers.openai.com/api/docs/guides/reasoning"
+            ],
+            "modelIds": [
+              "gpt-6-astra"
+            ],
+            "conditions": "Native OpenAI API model-page 1,050,000-token context window, not a guaranteed remaining input budget or a Copilot/custom-deployment limit. Page lists low, medium, high, xhigh, and max; none returns HTTP 400. Chat Completions does not support function calling. Default effort and optionality are not stated on the model page and remain unknown. No healthcare, pro, or future dated variants inherit these facts."
+          },
+          "notes": "GPT-6 flagship model. Exact-ID routing facts only; supports Chat Completions and Responses APIs."
+        },
+        {
+          "family": "gpt-6-sol",
+          "patterns": [
+            "gpt-6-sol*"
+          ],
+          "routingPatterns": [
+            "gpt-6-sol"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "contextWindowTokens": 1050000,
+            "reasoningMode": "optional",
+            "defaultEffort": "medium"
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-6-sol",
+              "https://developers.openai.com/api/docs/guides/reasoning"
+            ],
+            "modelIds": [
+              "gpt-6-sol"
+            ],
+            "conditions": "Native OpenAI API model-page 1,050,000-token context window, not a guaranteed remaining input budget or a Copilot/custom-deployment limit. Page lists none, low, medium (default), high, xhigh, and max. Chat Completions supports function calling only with reasoning_effort set to none; use Responses for tools. Default is metadata, not request insertion."
+          },
+          "notes": "GPT-6 tier balancing intelligence and cost. Exact-ID routing facts only; supports both Chat Completions and Responses APIs per official model page."
+        },
+        {
+          "family": "gpt-6.1-sol",
+          "patterns": [
+            "gpt-6.1-sol*"
+          ],
+          "routingPatterns": [
+            "gpt-6.1-sol"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "contextWindowTokens": 1050000,
+            "reasoningMode": "optional",
+            "defaultEffort": "medium"
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+              "https://developers.openai.com/api/docs/guides/reasoning"
+            ],
+            "modelIds": [
+              "gpt-6.1-sol"
+            ],
+            "conditions": "Native OpenAI API model-page 1,050,000-token context window, distinct from the documented 500K default in Codex and ChatGPT Work, and not a guaranteed remaining input budget or a Copilot/custom-deployment limit. Page lists low, medium (default), high, xhigh, and max; none and minimal are unsupported. Tool calling requires Responses. Default is metadata, not request insertion. No healthcare, pro, or future dated variants inherit these facts."
+          },
+          "notes": "GPT-6.1 tier balancing intelligence and cost (successor to gpt-6-sol). Exact-ID routing facts only; supports both Chat Completions and Responses APIs."
+        },
+        {
+          "family": "gpt-6-luna",
+          "patterns": [
+            "gpt-6-luna*"
+          ],
+          "routingPatterns": [
+            "gpt-6-luna"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "contextWindowTokens": 1050000,
+            "reasoningMode": "optional",
+            "defaultEffort": "medium"
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-6-luna",
+              "https://developers.openai.com/api/docs/guides/reasoning"
+            ],
+            "modelIds": [
+              "gpt-6-luna"
+            ],
+            "conditions": "Native OpenAI API model-page 1,050,000-token context window, not a guaranteed remaining input budget or a Copilot/custom-deployment limit. Page lists none, low, medium (default), high, xhigh, and max. Chat Completions supports function calling only with reasoning_effort set to none; use Responses for tools. Default is metadata, not request insertion. Decisions variants such as gpt-6-luna-decisions do not inherit these facts."
+          },
+          "notes": "GPT-6 tier for cost-sensitive, high-volume use. Exact-ID routing facts only; supports both Chat Completions and Responses APIs per official model page."
+        },
+        {
+          "family": "gpt-daybreak",
+          "patterns": [
+            "gpt-daybreak-blue-latest",
+            "gpt-daybreak-red-latest"
+          ],
+          "endpoints": [
+            "responses"
+          ],
+          "notes": "Responses API only (ResponsesModel-only Literal). Experimental/preview aliases not present in ChatModel."
+        },
+        {
+          "family": "gpt-rosalind-research",
+          "patterns": [
+            "gpt-rosalind-research*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
+          "notes": "Life sciences reasoning model, Trusted Access Program (approved organizations only). Responses API only, consistent with other restricted-access specialized models (gpt-daybreak-*, gpt-5.6-cyber). Billing begins October 5, 2026."
+        },
+        {
+          "family": "gpt-5.6-cyber",
+          "patterns": [
+            "gpt-5.6-cyber*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
+          "notes": "Responses API only (ResponsesModel-only Literal, not in ChatModel). More specific than gpt-5.6* pattern below."
+        },
+        {
           "family": "gpt-5.6",
-          "patterns": ["gpt-5.6*"],
-          "endpoints": ["chat_completions", "responses"],
-          "notes": "Supports both endpoints. Includes gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna per OpenAI SDK ChatModel."
+          "patterns": [
+            "gpt-5.6*"
+          ],
+          "routingPatterns": [
+            "gpt-5.6",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "contextWindowTokens": 1050000,
+            "reasoningMode": "optional",
+            "defaultEffort": "medium"
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+              "https://developers.openai.com/api/docs/models/gpt-5.6-terra",
+              "https://developers.openai.com/api/docs/models/gpt-5.6-luna",
+              "https://developers.openai.com/api/docs/guides/reasoning"
+            ],
+            "modelIds": [
+              "gpt-5.6",
+              "gpt-5.6-sol",
+              "gpt-5.6-terra",
+              "gpt-5.6-luna"
+            ],
+            "conditions": "Native OpenAI API model-page 1,050,000-token context window, not a guaranteed remaining input budget or a Copilot/custom-deployment limit. The gpt-5.6 alias routes to gpt-5.6-sol; all three model pages list none, low, medium (default), high, xhigh, and max, and the reasoning guide confirms omitting reasoning.effort defaults to medium. Default is metadata, not request insertion. Specialized variants such as gpt-5.6-cyber do not inherit these facts."
+          },
+          "notes": "Supports both endpoints. Exact-ID routing facts cover gpt-5.6, gpt-5.6-sol, gpt-5.6-terra, and gpt-5.6-luna only; gpt-5.6-cyber is responses-only and excluded from routing metadata."
+        },
+        {
+          "family": "gpt-5.5-pro",
+          "patterns": [
+            "gpt-5.5-pro",
+            "gpt-5.5-pro-*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
+          "notes": "Responses API only (ResponsesOnlyModel per OpenAI OpenAPI spec). More specific than gpt-5.5* pattern below. Includes dated variants like gpt-5.5-pro-2026-04-23."
         },
         {
           "family": "gpt-5.5",
-          "patterns": ["gpt-5.5*"],
-          "endpoints": ["responses"],
-          "notes": "Responses API only. Not present in OpenAI OpenAPI spec v2.3.0; reserved for future gpt-5.5 family models."
+          "patterns": [
+            "gpt-5.5*"
+          ],
+          "routingPatterns": [
+            "gpt-5.5",
+            "gpt-5.5-2026-04-23"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "contextWindowTokens": 1050000,
+            "reasoningMode": "optional",
+            "defaultEffort": "medium"
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-5.5",
+              "https://developers.openai.com/api/docs/guides/reasoning"
+            ],
+            "modelIds": [
+              "gpt-5.5",
+              "gpt-5.5-2026-04-23"
+            ],
+            "conditions": "Native OpenAI API model-page 1,050,000-token context window, not a guaranteed remaining input budget or a Copilot/custom-deployment limit. Page lists none, low, medium (default), high, and xhigh and default snapshot gpt-5.5-2026-04-23. Default is metadata, not request insertion. gpt-5.5-pro and future dated variants do not inherit these facts."
+          },
+          "notes": "Supports both endpoints. Exact-ID routing facts cover gpt-5.5 and gpt-5.5-2026-04-23 only; gpt-5.5-pro is responses-only and excluded from routing metadata."
+        },
+        {
+          "family": "gpt-5.4-mini",
+          "patterns": [
+            "gpt-5.4-mini*"
+          ],
+          "routingPatterns": [
+            "gpt-5.4-mini",
+            "gpt-5.4-mini-2026-03-17"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "contextWindowTokens": 400000,
+            "reasoningMode": "optional",
+            "defaultEffort": "none"
+          },
+          "routingEvidence": {
+            "at": "2026-11-09T00:09:52.371Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-5.4-mini"
+            ],
+            "modelIds": [
+              "gpt-5.4-mini",
+              "gpt-5.4-mini-2026-03-17"
+            ],
+            "conditions": "Native OpenAI API model-page window, not a guaranteed remaining input budget or a Copilot/Codex/custom-deployment limit. The page lists none (default), low, medium, high and xhigh and the recorded snapshot."
+          },
+          "notes": "Independently reviewed GPT-5.4 mini effort/context facts; exact routing IDs only. No pro/cyber/research/preview/nano or future dated variants inherit them. Default is metadata, not request insertion."
         },
         {
           "family": "gpt-5.4",
-          "patterns": ["gpt-5.4*"],
-          "endpoints": ["chat_completions", "responses"],
-          "notes": "Supports both endpoints on OpenAI. Includes gpt-5.4-mini, gpt-5.4-nano. NOTE: gpt-5.4-mini is not accessible via /chat/completions on the Copilot API (responses-only via Copilot); the api-proxy handles this by falling back to the next alias candidate."
+          "patterns": [
+            "gpt-5.4*"
+          ],
+          "routingPatterns": [
+            "gpt-5.4",
+            "gpt-5.4-2026-03-05"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "contextWindowTokens": 1050000
+          },
+          "notes": "Supports both endpoints on OpenAI. GPT-5.4 routing metadata is exact-model only; mini has separately reviewed data and nano remains unverified. The model page lists none, low, medium, high, and xhigh reasoning effort and a 1,050,000-token context window."
+        },
+        {
+          "family": "gpt-5.3-codex",
+          "patterns": [
+            "gpt-5.3-codex",
+            "gpt-5.3-codex-*"
+          ],
+          "routingPatterns": [
+            "gpt-5.3-codex"
+          ],
+          "endpoints": [
+            "responses"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "contextWindowTokens": 400000
+          },
+          "routingEvidence": {
+            "at": "2026-11-28T18:00:00Z",
+            "scope": {
+              "provider": "openai",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://developers.openai.com/api/docs/models/gpt-5.3-codex"
+            ],
+            "modelIds": [
+              "gpt-5.3-codex"
+            ],
+            "conditions": "Native OpenAI API model-page 400,000-token context window (Responses-only), not a guaranteed remaining input budget or a Copilot/custom-deployment limit. Page lists low, medium, high, and xhigh reasoning effort settings. Default effort and optionality are not stated on the model page and remain unknown. Dated or sibling variants do not inherit these facts."
+          },
+          "notes": "Responses API only per official model page (developers.openai.com/api/docs/models/gpt-5.3-codex). Exact-ID routing facts cover gpt-5.3-codex only. More specific than gpt-5.3* pattern below."
         },
         {
           "family": "gpt-5.3",
-          "patterns": ["gpt-5.3*"],
-          "endpoints": ["chat_completions", "responses"],
-          "notes": "Supports both endpoints. Only gpt-5.3-chat-latest confirmed in OpenAPI spec; gpt-5.3-codex variants not present."
+          "patterns": [
+            "gpt-5.3*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "notes": "Supports both endpoints. Only gpt-5.3-chat-latest confirmed for both endpoints; gpt-5.3-codex is responses-only (see separate entry above). No bare gpt-5.3 base model exists."
+        },
+        {
+          "family": "gpt-5.2-codex",
+          "patterns": [
+            "gpt-5.2-codex",
+            "gpt-5.2-codex-*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
+          "notes": "Responses API only per official model page (developers.openai.com/api/docs/models/gpt-5.2-codex). More specific than gpt-5.2* pattern below."
+        },
+        {
+          "family": "gpt-5.2-pro",
+          "patterns": [
+            "gpt-5.2-pro",
+            "gpt-5.2-pro-*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
+          "notes": "Responses API only per official model page (developers.openai.com/api/docs/models/gpt-5.2-pro). More specific than gpt-5.2* pattern below."
         },
         {
           "family": "gpt-5.2",
-          "patterns": ["gpt-5.2*"],
-          "endpoints": ["chat_completions", "responses"],
-          "notes": "Supports both endpoints. Includes gpt-5.2-pro."
+          "patterns": [
+            "gpt-5.2*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "notes": "Supports both endpoints. gpt-5.2-pro and gpt-5.2-codex are responses-only (see separate entries above)."
         },
         {
           "family": "gpt-5.1-codex-max",
-          "patterns": ["gpt-5.1-codex-max"],
-          "endpoints": ["responses"],
+          "patterns": [
+            "gpt-5.1-codex-max"
+          ],
+          "endpoints": [
+            "responses"
+          ],
           "notes": "Responses API only (ResponsesOnlyModel)."
         },
         {
+          "family": "gpt-5.1-codex",
+          "patterns": [
+            "gpt-5.1-codex",
+            "gpt-5.1-codex-*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
+          "notes": "Responses API only per official model pages (developers.openai.com/api/docs/models/gpt-5.1-codex, /gpt-5.1-codex-mini). More specific than gpt-5.1* pattern below. gpt-5.1-codex-max is covered by a dedicated entry above."
+        },
+        {
           "family": "gpt-5.1",
-          "patterns": ["gpt-5.1*"],
-          "endpoints": ["chat_completions", "responses"],
-          "notes": "Supports both endpoints for gpt-5.1, gpt-5.1-codex, gpt-5.1-mini."
+          "patterns": [
+            "gpt-5.1*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "notes": "Supports both endpoints for gpt-5.1 and gpt-5.1-mini. gpt-5.1-codex, gpt-5.1-codex-mini, and gpt-5.1-codex-max are responses-only (see separate entries above)."
         },
         {
           "family": "gpt-5-codex/pro",
-          "patterns": ["gpt-5-codex", "gpt-5-pro", "gpt-5-pro-*"],
-          "endpoints": ["responses"],
+          "patterns": [
+            "gpt-5-codex",
+            "gpt-5-pro",
+            "gpt-5-pro-*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
           "notes": "Responses API only for gpt-5-codex and gpt-5-pro (ResponsesOnlyModel). Includes dated variants like gpt-5-pro-2025-10-06."
         },
         {
           "family": "gpt-5",
-          "patterns": ["gpt-5", "gpt-5-*"],
-          "endpoints": ["chat_completions", "responses"],
+          "patterns": [
+            "gpt-5",
+            "gpt-5-*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
           "notes": "Supports both endpoints for gpt-5, gpt-5-mini, gpt-5-nano."
         },
         {
           "family": "o4-mini-deep-research",
-          "patterns": ["o4-mini-deep-research", "o4-mini-deep-research-*"],
-          "endpoints": ["responses"],
+          "patterns": [
+            "o4-mini-deep-research",
+            "o4-mini-deep-research-*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
           "notes": "Responses API only (ResponsesOnlyModel). Includes dated variants like o4-mini-deep-research-2025-06-26."
         },
         {
           "family": "o4",
-          "patterns": ["o4*"],
-          "endpoints": ["chat_completions", "responses"],
+          "patterns": [
+            "o4*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
           "notes": "Reasoning model. o4-mini supports both endpoints (ModelIdsShared)."
         },
         {
           "family": "o3-pro/deep-research",
-          "patterns": ["o3-pro", "o3-pro-*", "o3-deep-research", "o3-deep-research-*"],
-          "endpoints": ["responses"],
+          "patterns": [
+            "o3-pro",
+            "o3-pro-*",
+            "o3-deep-research",
+            "o3-deep-research-*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
           "notes": "Responses API only. o3-pro and o3-deep-research are in ResponsesModel but not ChatModel."
         },
         {
           "family": "o3",
-          "patterns": ["o3*"],
-          "endpoints": ["chat_completions", "responses"],
+          "patterns": [
+            "o3*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
           "notes": "Reasoning model. o3, o3-mini support both endpoints. o3-pro/deep-research use responses only (covered by separate entry above)."
         },
         {
           "family": "o1-pro",
-          "patterns": ["o1-pro", "o1-pro-*"],
-          "endpoints": ["responses"],
+          "patterns": [
+            "o1-pro",
+            "o1-pro-*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
           "notes": "Responses API only. o1-pro is in ResponsesModel but not ChatModel."
         },
         {
+          "family": "o1-mini/preview",
+          "patterns": [
+            "o1-mini*",
+            "o1-preview*"
+          ],
+          "endpoints": [
+            "chat_completions"
+          ],
+          "notes": "Chat Completions API only per official model pages (developers.openai.com/api/docs/models/o1-mini, /o1-preview). Not available via Responses API. More specific than o1* pattern below."
+        },
+        {
           "family": "o1",
-          "patterns": ["o1*"],
-          "endpoints": ["chat_completions", "responses"],
-          "notes": "Reasoning model. o1, o1-mini, o1-preview support both endpoints. o1-pro uses responses only (covered by separate entry above)."
+          "patterns": [
+            "o1*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "notes": "Reasoning model. o1 (base) supports both endpoints. o1-pro is responses-only and o1-mini/o1-preview are chat_completions-only (see separate entries above)."
         },
         {
           "family": "computer-use-preview",
-          "patterns": ["computer-use-preview*"],
-          "endpoints": ["responses"],
+          "patterns": [
+            "computer-use-preview*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
           "notes": "Responses API only. Specialized model for computer use tasks."
         },
         {
           "family": "codex-mini",
-          "patterns": ["codex-mini*"],
-          "endpoints": ["chat_completions", "responses"],
-          "notes": "Supports both endpoints. codex-mini-latest is in ChatModel."
+          "patterns": [
+            "codex-mini*"
+          ],
+          "endpoints": [
+            "responses"
+          ],
+          "notes": "Responses API only per official model page (developers.openai.com/api/docs/models/codex-mini-latest). Chat Completions is marked unsupported on the model page."
         },
         {
           "family": "chatgpt-4o-latest",
-          "patterns": ["chatgpt-4o-latest"],
-          "endpoints": ["chat_completions", "responses"],
+          "patterns": [
+            "chatgpt-4o-latest"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
           "notes": "Rolling alias for the latest ChatGPT-optimized GPT-4o model. Supports both endpoints (ModelIdsShared). Not matched by gpt-4o* pattern due to chatgpt- prefix."
         },
         {
           "family": "gpt-4o",
-          "patterns": ["gpt-4o*"],
-          "endpoints": ["chat_completions", "responses"],
+          "patterns": [
+            "gpt-4o*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
           "notes": "Multimodal. Supports both endpoints. Includes audio and search preview variants."
         },
         {
           "family": "gpt-4.1",
-          "patterns": ["gpt-4.1*"],
-          "endpoints": ["chat_completions", "responses"],
+          "patterns": [
+            "gpt-4.1*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
           "notes": "Supports both endpoints. Includes gpt-4.1-mini, gpt-4.1-nano."
         },
         {
           "family": "gpt-4.5",
-          "patterns": ["gpt-4.5*"],
-          "endpoints": ["chat_completions"],
-          "notes": "Preview model. Chat completions only."
+          "patterns": [
+            "gpt-4.5*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
+          "notes": "Preview model. Now supports both endpoints per official model page (developers.openai.com/api/docs/models/gpt-4.5-preview); Responses API support was added since the previous mapping update."
         },
         {
           "family": "gpt-4-turbo",
-          "patterns": ["gpt-4-turbo*"],
-          "endpoints": ["chat_completions", "responses"],
+          "patterns": [
+            "gpt-4-turbo*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
           "notes": "Legacy. In ModelIdsShared per OpenAI spec v2.3.0; supports both endpoints."
         },
         {
           "family": "gpt-4",
-          "patterns": ["gpt-4", "gpt-4-*"],
-          "endpoints": ["chat_completions", "responses"],
+          "patterns": [
+            "gpt-4",
+            "gpt-4-*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
           "notes": "Legacy. In ModelIdsShared per OpenAI spec v2.3.0; supports both endpoints."
         },
         {
           "family": "gpt-3.5-turbo",
-          "patterns": ["gpt-3.5-turbo*"],
-          "endpoints": ["chat_completions", "responses"],
+          "patterns": [
+            "gpt-3.5-turbo*"
+          ],
+          "endpoints": [
+            "chat_completions",
+            "responses"
+          ],
           "notes": "Legacy. In ModelIdsShared per OpenAI spec v2.3.0; supports both endpoints. Deprecated."
         }
-      ]
+      ],
+      "modelProtocols": {
+        "gpt-5.3-codex": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "unsupported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.3-codex.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.3-codex.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.3-codex.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.4": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.4.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.4-2026-03-05": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.4.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.4-mini": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.4-mini-2026-03-17": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.4-nano": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4-nano.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.4-nano.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.4-nano.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.5": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.5.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.5.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.5.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.6": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.6-luna": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.6-luna.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.6-luna.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.6-luna.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.6-sol": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-5.6-terra": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.6-terra.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Starting with GPT-5.4, Chat Completions does not support tool calling with reasoning_effort values other than none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/migrate-to-responses.md",
+                  "revision": "openai-migrate-to-responses-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-5.6-terra.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-5.6-terra.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-6-astra": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6-astra.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "unsupported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/reasoning.md",
+                  "revision": "openai-reasoning-guide-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6-astra.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6-astra.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-6-luna": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6-luna.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Chat Completions supports function calling only with reasoning_effort set to none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6-luna.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6-luna.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6-luna.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "decisions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://github.com/openai/openai-python/blob/1e45ad180ba409e3c31897710aa2a40129d58994/src/openai/resources/decisions.py#L61-L80",
+                "revision": "1e45ad180ba409e3c31897710aa2a40129d58994",
+                "at": "2026-11-08T22:25:19Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "typed_questions": {
+                "state": "conditional",
+                "condition": "1–400 predicate, choice or score questions; score questions use 2–10 ordered levels; answers retain question order.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "7d97e2c7b4bc2a36aef4c4e7747b759169389c70d27f712bef0fc283cf6aaf66",
+                  "at": "2026-11-14T00:41:54.882Z",
+                  "confidence": "verified"
+                }
+              },
+              "conversation_input": {
+                "state": "conditional",
+                "condition": "Shared input is a text string or an ordered array of messages, function calls, custom tool calls and outputs. Match each tool output to its call with call_id. Developer/system messages accept input text only; system messages are treated as developer messages. Assistant messages accept output text or refusals. Tool outputs accept text and images. Files, audio and item references are unsupported.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "7d97e2c7b4bc2a36aef4c4e7747b759169389c70d27f712bef0fc283cf6aaf66",
+                  "at": "2026-11-14T00:41:54.882Z",
+                  "confidence": "verified"
+                }
+              },
+              "json_input": {
+                "state": "conditional",
+                "condition": "input_json content parts carry a JSON object or array in data and are supported only in user-message content. JSON keys inside data do not create messages or fetch images; JSON input does not change the typed-answer response format.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "7d97e2c7b4bc2a36aef4c4e7747b759169389c70d27f712bef0fc283cf6aaf66",
+                  "at": "2026-11-14T00:41:54.882Z",
+                  "confidence": "verified"
+                }
+              },
+              "image_input": {
+                "state": "conditional",
+                "condition": "Images may use inline base64 data URLs or publicly accessible HTTP/HTTPS URLs, not file_id. User messages may combine input_text and input_image. Predicate, choice and score question instructions may be a nonempty array of input_text/input_image parts without a message wrapper or role; question images share the request's image limits with shared input.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "7d97e2c7b4bc2a36aef4c4e7747b759169389c70d27f712bef0fc283cf6aaf66",
+                  "at": "2026-11-14T00:41:54.882Z",
+                  "confidence": "verified"
+                }
+              },
+              "prompt_caching": {
+                "state": "conditional",
+                "condition": "Cache reuse requires an identical shared-input prefix of at least 1,024 tokens; questions and question images are outside that prefix. An implicit breakpoint at the end of shared input is the default. prompt_cache_key partitions reuse; prompt_cache_breakpoint on shared text/image parts marks explicit boundaries. prompt_cache_options.mode=explicit disables the implicit boundary; without marked boundaries explicit mode does not cache. Breakpoints are unsupported in question instructions. Cache-read and cache-write token counts are already included in usage.input_tokens.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "7d97e2c7b4bc2a36aef4c4e7747b759169389c70d27f712bef0fc283cf6aaf66",
+                  "at": "2026-11-14T00:41:54.882Z",
+                  "confidence": "verified"
+                }
+              },
+              "prompt_cache_options": {
+                "state": "conditional",
+                "condition": "At most four cache breakpoints may be written per request. Matching considers the latest 80 conversation breakpoints without a content-block lookback limit. ttl defaults to 30m, currently its only supported value. These SDK constraints are recorded only for native gpt-6-luna Decisions, not inherited by other model families or Copilot.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://raw.githubusercontent.com/openai/openai-python/main/src/openai/resources/decisions.py",
+                  "revision": "611c66fb31858d0f37e61e7dbd7c9e5dd7140bdd23aceef70bf449b6658972d2",
+                  "at": "2026-11-14T00:41:55.019Z",
+                  "confidence": "verified"
+                }
+              },
+              "organization_usage": {
+                "state": "conditional",
+                "condition": "GET /v1/organization/usage/decisions reports organization Decisions token usage and request counts using an admin API key with api.usage.read permission. Results support a time range, bucket width, and filtering or grouping by project, API key or model. num_model_requests counts requests, not individual questions. This usage-reporting credential requirement does not establish credential eligibility for inference or Copilot.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "bdb39f11dfccf5be1c8795f3b73b31b07b2af4ac24aa4254619716f17f6de773",
+                  "at": "2026-11-19T00:45:58.385Z",
+                  "confidence": "verified"
+                }
+              },
+              "native_live_integration": {
+                "state": "conditional",
+                "condition": "Native GPT-Live can call Decisions directly or trigger decisions as input or output transcripts arrive. This passage establishes only integration with native gpt-6-luna Decisions, not Copilot support, harness requirements, credential eligibility or cross-API translation.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "35fffcf384164c36cc1de772701c13310bc017327902e3382c4f5382fc30b68c",
+                  "at": "2026-11-22T12:30:39.303Z",
+                  "confidence": "verified"
+                }
+              },
+              "private_link": {
+                "state": "conditional",
+                "condition": "The native Decisions guide documents sending Decisions requests over a private connection using Private Link. Deployment prerequisites, credential eligibility, Copilot support and AWF networking behavior remain unknown from this passage.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "35fffcf384164c36cc1de772701c13310bc017327902e3382c4f5382fc30b68c",
+                  "at": "2026-11-22T12:30:39.303Z",
+                  "confidence": "verified"
+                }
+              },
+              "safety_identifier": {
+                "state": "conditional",
+                "condition": "The official Decisions SDK accepts an opaque caller-provided end-user identifier scoped by the verified organization, with the same limit as Responses. It is never the authenticated user identity. The SDK does not publish the numeric limit in this passage; no Copilot acceptance or credential eligibility is inferred.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://raw.githubusercontent.com/openai/openai-python/main/src/openai/resources/decisions.py",
+                  "revision": "611c66fb31858d0f37e61e7dbd7c9e5dd7140bdd23aceef70bf449b6658972d2",
+                  "at": "2026-11-22T12:30:39.390Z",
+                  "confidence": "verified"
+                }
+              },
+              "endpoint_pricing": {
+                "state": "conditional",
+                "condition": "For native gpt-6-luna requests to /v1/decisions only, uncached input costs USD 0.10 per 1M tokens and output tokens are not charged. Cache reads and writes follow the standard gpt-6-luna prompt-caching rates; regional processing premiums and long-context input pricing multipliers apply. Other gpt-6-luna requests use their applicable model and processing-tier pricing. This protocol-scoped observation does not establish numeric cache rates, thresholds, Copilot tariffs or a general model-level zero-output tariff, and does not activate runtime accounting.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "d3b65b4a1fc72fe1f0b56a5375de6df7881af5e75623dce545cfa93badefd2bf",
+                  "at": "2026-11-25T12:34:05.105Z",
+                  "confidence": "verified"
+                }
+              },
+              "data_controls": {
+                "state": "conditional",
+                "condition": "Native gpt-6-luna Decisions supports Zero Data Retention and HIPAA use for eligible customers, subject to the required agreements and data-control limitations. Data residency is available in all supported API regions; regional processing is supported in the United States and Europe (EEA + Switzerland). This does not establish Copilot data controls, credential eligibility, deployment mappings or AWF networking behavior.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/decisions",
+                  "revision": "d3b65b4a1fc72fe1f0b56a5375de6df7881af5e75623dce545cfa93badefd2bf",
+                  "at": "2026-11-25T12:34:05.105Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-6-sol": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "conditional",
+                "condition": "Chat Completions supports function calling only with reasoning_effort set to none.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6-sol.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6-sol.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-6.1-sol": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "unsupported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-6.1-terra": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "unsupported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-6.2-astra": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "unsupported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/latest-model/gpt-6.2-astra.md",
+                  "revision": "openai-latest-model-guide-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gpt-6.2-sol": [
+          {
+            "protocol": "chat_completions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "unsupported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/guides/latest-model/gpt-6.2-astra.md",
+                  "revision": "openai-latest-model-guide-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          },
+          {
+            "protocol": "responses",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol.md",
+                "revision": "openai-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol.md",
+                  "revision": "openai-model-page-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "copilot": {
+      "endpoints": {
+        "systemone": {
+          "path": "/v1/systemone",
+          "basePath": "/v1",
+          "resourcePath": "/systemone",
+          "description": "Microsoft System One decision API. Foundry support does not establish Copilot credential eligibility.",
+          "source": "https://github.com/github/gh-aw-firewall/issues/12493"
+        },
+        "decisions": {
+          "path": "/v1/decisions",
+          "basePath": "/v1",
+          "resourcePath": "/decisions",
+          "description": "Distinct Decisions API, with exact provider/model evidence generated from canonical protocols. OpenAI-native support does not establish Copilot support.",
+          "source": "https://github.com/github/gh-aw/pull/75859",
+          "authentication": {
+            "reference": "https://github.com/github/gh-aw-firewall/blob/main/docs/auth-matrix.md",
+            "restriction": "Fine-grained PAT rejection is observed, not lack of model support. Classic PAT and other OAuth/GitHub App token acceptance remain unverified. One Actions job token with copilot-requests: write and Copilot-Integration-Id: agentic-workflows succeeded; this does not establish personal-account availability. Proxy injection does not make a credential endpoint-supported.",
+            "evidence": [
+              "https://github.com/github/gh-aw/issues/75637",
+              "https://github.com/github/gh-aw/pull/75859"
+            ]
+          }
+        }
+      },
+      "models": [],
+      "modelProtocols": {
+        "gpt-6-luna-decisions": [
+          {
+            "protocol": "decisions",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://github.com/github/gh-aw/pull/75859",
+                "revision": "4c2be18cc2076f2a37e8f0258c298026a4ae413b",
+                "at": "2026-11-08T22:25:19Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "endpoint_pricing": {
+                "state": "unknown",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                  "revision": "copilot-decisions-pricing-gap-2026-11-29",
+                  "at": "2026-11-29T18:04:52Z",
+                  "confidence": "verified"
+                }
+              },
+              "predicate": {
+                "state": "conditional",
+                "condition": "One predicate succeeded in the maintainer-reported live Actions job at the pinned revision using Copilot-Integration-Id: agentic-workflows; logs were not independently retrieved. This does not establish choice/score, general account availability or credential eligibility.",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://github.com/github/gh-aw/blob/4c2be18cc2076f2a37e8f0258c298026a4ae413b/actions/setup/js/scripts/test_decisions_client.cjs",
+                  "revision": "4c2be18cc2076f2a37e8f0258c298026a4ae413b",
+                  "at": "2026-11-08T22:25:19Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "microsoft-decision-1-1": [
+          {
+            "protocol": "systemone",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://github.com/github/gh-aw-firewall/issues/12493",
+                "revision": "copilot-systemone-protocol-2026-12-01",
+                "at": "2026-12-01T00:00:00Z",
+                "confidence": "verified"
+              }
+            }
+          }
+        ]
+      },
+      "modelContextWindows": {
+        "microsoft-decision-1-1": 32767
+      }
     },
     "anthropic": {
       "endpoints": {
@@ -174,60 +2021,1092 @@
       },
       "models": [
         {
+          "family": "claude-opus-5",
+          "patterns": [
+            "claude-opus-5*"
+          ],
+          "routingPatterns": [
+            "claude-opus-5-5",
+            "claude-opus-5"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "max"
+            ],
+            "contextWindowTokens": 1000000
+          },
+          "notes": "Flagship Opus generation 5 models with verified 1M-token context windows and the Anthropic effort parameter."
+        },
+        {
           "family": "claude-fable-5",
-          "patterns": ["claude-fable-5*"],
-          "endpoints": ["messages"],
-          "notes": "Latest flagship. 1M token context."
+          "patterns": [
+            "claude-fable-5*"
+          ],
+          "routingPatterns": [
+            "claude-fable-5-1",
+            "claude-fable-5"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "max"
+            ],
+            "contextWindowTokens": 1000000
+          },
+          "notes": "Latest flagship family with verified 1M-token context windows and the Anthropic effort parameter."
         },
         {
           "family": "claude-mythos-5",
-          "patterns": ["claude-mythos-5*", "claude-mythos-preview*"],
-          "endpoints": ["messages"],
-          "notes": "Invitation-only (Project Glasswing). Limited availability. 1M token context."
+          "patterns": [
+            "claude-mythos-5*",
+            "claude-mythos-preview*"
+          ],
+          "routingPatterns": [
+            "claude-mythos-5-1",
+            "claude-mythos-5",
+            "claude-mythos-preview*"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "max"
+            ],
+            "contextWindowTokens": 1000000
+          },
+          "notes": "Specialized models, invitation-only, with verified 1M-token context windows and the Anthropic effort parameter."
         },
         {
           "family": "claude-sonnet-5",
-          "patterns": ["claude-sonnet-5*"],
-          "endpoints": ["messages"],
-          "notes": "Best combination of speed and intelligence. 1M token context."
+          "patterns": [
+            "claude-sonnet-5*"
+          ],
+          "routingPatterns": [
+            "claude-sonnet-5-5",
+            "claude-sonnet-5"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "max"
+            ],
+            "contextWindowTokens": 1000000
+          },
+          "notes": "Best combination of speed and intelligence with verified 1M-token context windows and the Anthropic effort parameter."
+        },
+        {
+          "family": "claude-opus-4-6",
+          "patterns": [
+            "claude-opus-4-6"
+          ],
+          "routingPatterns": [
+            "claude-opus-4-6"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "max"
+            ],
+            "contextWindowTokens": 1000000,
+            "reasoningMode": "optional",
+            "defaultEffort": "high"
+          },
+          "routingEvidence": {
+            "at": "2026-11-09T00:10:26.467Z",
+            "scope": {
+              "provider": "anthropic",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://platform.claude.com/docs/en/build-with-claude/effort",
+              "https://platform.claude.com/docs/en/build-with-claude/context-windows",
+              "https://github.com/anthropics/ClaudeForFoundationModels/blob/0262e1a766c461a4268dcec656eca95dd74cebf8/Sources/ClaudeForFoundationModels/ClaudeModel.swift"
+            ],
+            "modelIds": [
+              "claude-opus-4-6"
+            ],
+            "conditions": "Top-level output_config.effort on the native Messages API; high is equivalent to omission. Opus 4.6 supports max but not xhigh. Native 1M total context is default without a beta header; request-size and output/thinking tokens still constrain usable input."
+          },
+          "notes": "Reviewed Opus 4.6 separately from 4.7/4.8. No xhigh support; no inferred dated IDs or specialized variants. Default is metadata, not request insertion."
         },
         {
           "family": "claude-opus-4",
-          "patterns": ["claude-opus-4*"],
-          "endpoints": ["messages"],
-          "notes": "Includes claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-opus-4-5, claude-opus-4-1. 1M token context."
+          "patterns": [
+            "claude-opus-4*"
+          ],
+          "routingPatterns": [
+            "claude-opus-4-8",
+            "claude-opus-4-7"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "contextWindowTokens": 1000000,
+            "reasoningMode": "optional",
+            "defaultEffort": "high"
+          },
+          "routingEvidence": {
+            "at": "2026-11-09T00:10:26.467Z",
+            "scope": {
+              "provider": "anthropic",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://platform.claude.com/docs/en/build-with-claude/effort",
+              "https://platform.claude.com/docs/en/build-with-claude/context-windows",
+              "https://github.com/anthropics/ClaudeForFoundationModels/blob/0262e1a766c461a4268dcec656eca95dd74cebf8/Sources/ClaudeForFoundationModels/ClaudeModel.swift"
+            ],
+            "modelIds": [
+              "claude-opus-4-7",
+              "claude-opus-4-8"
+            ],
+            "conditions": "Top-level output_config.effort on the native Messages API; high is equivalent to omission, while xhigh is a coding recommendation, not the default. Native 1M total context is default without a beta header; request-size and output/thinking tokens still constrain usable input."
+          },
+          "notes": "Reviewed exact Opus 4.7/4.8 effort/context facts. Opus 4.6 has a separate negative-xhigh record; broad endpoint patterns do not grant routing support to other revisions."
         },
         {
           "family": "claude-sonnet-4",
-          "patterns": ["claude-sonnet-4*"],
-          "endpoints": ["messages"],
-          "notes": "Includes claude-sonnet-4-6, claude-sonnet-4-5. Production workhorse. 1M token context."
+          "patterns": [
+            "claude-sonnet-4*"
+          ],
+          "routingPatterns": [
+            "claude-sonnet-4-6"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "max"
+            ],
+            "contextWindowTokens": 1000000
+          },
+          "notes": "Sonnet 4.6 has a verified 1M-token context window and supports the Anthropic effort parameter."
+        },
+        {
+          "family": "claude-haiku-5",
+          "patterns": [
+            "claude-haiku-5*"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "notes": "Fast/cheap Haiku generation 5 (claude-haiku-5-5). 1M token context window per official models overview; effort levels not verified, so no routing metadata."
         },
         {
           "family": "claude-haiku-4",
-          "patterns": ["claude-haiku-4*"],
-          "endpoints": ["messages"],
-          "notes": "Includes claude-haiku-4-5. Fast/cheap. 200K token context."
+          "patterns": [
+            "claude-haiku-4*"
+          ],
+          "routingPatterns": [
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "routing": {
+            "reasoningEfforts": [],
+            "contextWindowTokens": 200000,
+            "reasoningMode": "forbidden"
+          },
+          "routingEvidence": {
+            "at": "2026-11-30T20:37:41Z",
+            "scope": {
+              "provider": "anthropic",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://platform.claude.com/docs/en/models/haiku-4-5/overview"
+            ],
+            "modelIds": [
+              "claude-haiku-4-5",
+              "claude-haiku-4-5-20251001"
+            ],
+            "conditions": "Native Haiku 4.5 has a 200,000-token context window and does not support output_config.effort on the Messages API. Manual extended thinking uses a separate token budget."
+          },
+          "notes": "Only the reviewed Haiku 4.5 alias and snapshot inherit these routing facts."
         },
         {
           "family": "claude-3.5-sonnet",
-          "patterns": ["claude-3-5-sonnet*", "claude-3.5-sonnet*"],
-          "endpoints": ["messages"],
+          "patterns": [
+            "claude-3-5-sonnet*",
+            "claude-3.5-sonnet*"
+          ],
+          "endpoints": [
+            "messages"
+          ],
           "notes": "Previous generation. 200K token context."
         },
         {
           "family": "claude-3.5-haiku",
-          "patterns": ["claude-3-5-haiku*", "claude-3.5-haiku*"],
-          "endpoints": ["messages"],
+          "patterns": [
+            "claude-3-5-haiku*",
+            "claude-3.5-haiku*"
+          ],
+          "endpoints": [
+            "messages"
+          ],
           "notes": "Previous generation fast model."
         },
         {
+          "family": "claude-3.7-sonnet",
+          "patterns": [
+            "claude-3-7-sonnet*",
+            "claude-3.7-sonnet*"
+          ],
+          "endpoints": [
+            "messages"
+          ],
+          "notes": "Previous generation extended thinking model. 200K token context."
+        },
+        {
           "family": "claude-3-opus",
-          "patterns": ["claude-3-opus*"],
-          "endpoints": ["messages"],
+          "patterns": [
+            "claude-3-opus*"
+          ],
+          "endpoints": [
+            "messages"
+          ],
           "notes": "Previous generation. 200K token context."
         }
-      ]
+      ],
+      "modelProtocols": {
+        "claude-fable-5": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-fable-5-1": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-fable-5-2": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-haiku-4-5": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-haiku-4-5-20251001": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/models/haiku-4-5/overview",
+                "revision": "anthropic-model-page-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-haiku-5-5": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-mythos-5": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-mythos-5-1": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-mythos-preview": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/model-deprecations",
+                "revision": "anthropic-deprecations-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "unknown",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/model-deprecations",
+                  "revision": "anthropic-model-deprecations-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-opus-4-6": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-opus-4-7": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-opus-4-8": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-opus-5": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-opus-5-5": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-sonnet-4-6": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-sonnet-5": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "claude-sonnet-5-5": [
+          {
+            "protocol": "messages",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                "revision": "anthropic-models-overview-2026-11-27",
+                "at": "2026-11-27T18:45:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://platform.claude.com/docs/en/about-claude/models/overview",
+                  "revision": "anthropic-models-overview-2026-11-30",
+                  "at": "2026-11-30T19:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "gemini": {
+      "endpoints": {
+        "generate_content": {
+          "path": "/v1beta/models/{model}:generateContent",
+          "description": "Native Gemini API content generation endpoint (also served via :streamGenerateContent for streaming)."
+        }
+      },
+      "models": [
+        {
+          "family": "gemini-4-neon",
+          "patterns": [
+            "gemini-4-neon"
+          ],
+          "routingPatterns": [
+            "gemini-4-neon"
+          ],
+          "endpoints": [
+            "generate_content"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "reasoningMode": "optional",
+            "defaultEffort": "high",
+            "contextWindowTokens": 1048576
+          },
+          "routingEvidence": {
+            "at": "2026-11-30T21:00:00Z",
+            "scope": {
+              "provider": "gemini",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://aistudio.google.com/docs/models/gemini-4-neon",
+              "https://ai.google.dev/gemini-api/docs/thinking?generate-content=true"
+            ],
+            "modelIds": [
+              "gemini-4-neon"
+            ],
+            "conditions": "Native Gemini API generateContent unified 1,048,576-token context window, not a Vertex or custom-host limit. Supports thinkingLevel low, medium, high (default when omitted), and xhigh; minimal and disabling thinking are unsupported. Function calling is supported on generateContent."
+          },
+          "notes": "Gemini 4 Neon. Exact-ID native Gemini generateContent thinking and tool-calling facts only."
+        },
+        {
+          "family": "gemini-4-carbon",
+          "patterns": [
+            "gemini-4-carbon"
+          ],
+          "routingPatterns": [
+            "gemini-4-carbon"
+          ],
+          "endpoints": [
+            "generate_content"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "reasoningMode": "optional",
+            "defaultEffort": "medium",
+            "contextWindowTokens": 1048576
+          },
+          "routingEvidence": {
+            "at": "2026-11-30T21:00:00Z",
+            "scope": {
+              "provider": "gemini",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://aistudio.google.com/docs/models/gemini-4-carbon",
+              "https://ai.google.dev/gemini-api/docs/thinking?generate-content=true"
+            ],
+            "modelIds": [
+              "gemini-4-carbon"
+            ],
+            "conditions": "Native Gemini API generateContent unified 1,048,576-token context window, not a Vertex or custom-host limit. Supports thinkingLevel low, medium (default when omitted), and high; minimal, xhigh, and disabling thinking are unsupported. Function calling is supported on generateContent."
+          },
+          "notes": "Gemini 4 Carbon. Exact-ID native Gemini generateContent thinking and tool-calling facts only."
+        },
+        {
+          "family": "gemini-4-argon",
+          "patterns": [
+            "gemini-4-argon"
+          ],
+          "routingPatterns": [
+            "gemini-4-argon"
+          ],
+          "endpoints": [
+            "generate_content"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "reasoningMode": "optional",
+            "defaultEffort": "medium",
+            "contextWindowTokens": 1048576
+          },
+          "routingEvidence": {
+            "at": "2026-11-30T21:00:00Z",
+            "scope": {
+              "provider": "gemini",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://aistudio.google.com/docs/models/gemini-4-argon",
+              "https://ai.google.dev/gemini-api/docs/thinking?generate-content=true"
+            ],
+            "modelIds": [
+              "gemini-4-argon"
+            ],
+            "conditions": "Native Gemini API generateContent unified 1,048,576-token context window, not a Vertex or custom-host limit. Supports thinkingLevel low, medium (default when omitted), and high; minimal, xhigh, and disabling thinking are unsupported. Function calling is supported on generateContent."
+          },
+          "notes": "Gemini 4 Argon. Exact-ID native Gemini generateContent thinking and tool-calling facts only."
+        },
+        {
+          "family": "gemini-4-hydrogen",
+          "patterns": [
+            "gemini-4-hydrogen"
+          ],
+          "routingPatterns": [
+            "gemini-4-hydrogen"
+          ],
+          "endpoints": [
+            "generate_content"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "reasoningMode": "optional",
+            "defaultEffort": "high",
+            "contextWindowTokens": 1048576
+          },
+          "routingEvidence": {
+            "at": "2026-11-30T21:00:00Z",
+            "scope": {
+              "provider": "gemini",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://aistudio.google.com/docs/models/gemini-4-hydrogen",
+              "https://ai.google.dev/gemini-api/docs/thinking?generate-content=true"
+            ],
+            "modelIds": [
+              "gemini-4-hydrogen"
+            ],
+            "conditions": "Native Gemini API generateContent unified 1,048,576-token context window, not a Vertex or custom-host limit. Supports thinkingLevel low, medium, high (default when omitted), and xhigh; minimal and disabling thinking are unsupported. Function calling is supported on generateContent."
+          },
+          "notes": "Gemini 4 Hydrogen. Exact-ID native Gemini generateContent thinking and tool-calling facts only."
+        },
+        {
+          "family": "gemini-3.8-flash",
+          "patterns": [
+            "gemini-3.8-flash"
+          ],
+          "routingPatterns": [
+            "gemini-3.8-flash"
+          ],
+          "endpoints": [
+            "generate_content"
+          ],
+          "routing": {
+            "reasoningEfforts": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "reasoningMode": "optional",
+            "defaultEffort": "medium",
+            "contextWindowTokens": 1048576
+          },
+          "routingEvidence": {
+            "at": "2026-11-30T21:00:00Z",
+            "scope": {
+              "provider": "gemini",
+              "channel": "native-api"
+            },
+            "sources": [
+              "https://aistudio.google.com/docs/models/gemini-3.8-flash",
+              "https://ai.google.dev/gemini-api/docs/thinking?generate-content=true"
+            ],
+            "modelIds": [
+              "gemini-3.8-flash"
+            ],
+            "conditions": "Native Gemini API generateContent 1,048,576-token input limit, not a Vertex or custom-host limit. Supports thinkingLevel low, medium (default when omitted), and high; minimal returns an error. Function calling is supported on generateContent."
+          },
+          "notes": "Gemini 3.8 Flash. Exact-ID native Gemini generateContent thinking and tool-calling facts only."
+        }
+      ],
+      "modelProtocols": {
+        "gemini-3.8-flash": [
+          {
+            "protocol": "generate_content",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://aistudio.google.com/docs/models/gemini-3.8-flash",
+                "revision": "gemini-model-page-2026-11-30",
+                "at": "2026-11-30T21:00:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://aistudio.google.com/docs/models/gemini-3.8-flash",
+                  "revision": "gemini-model-page-2026-11-30",
+                  "at": "2026-11-30T21:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gemini-4-argon": [
+          {
+            "protocol": "generate_content",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://aistudio.google.com/docs/models/gemini-4-argon",
+                "revision": "gemini-model-page-2026-11-30",
+                "at": "2026-11-30T21:00:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://aistudio.google.com/docs/models/gemini-4-argon",
+                  "revision": "gemini-model-page-2026-11-30",
+                  "at": "2026-11-30T21:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gemini-4-carbon": [
+          {
+            "protocol": "generate_content",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://aistudio.google.com/docs/models/gemini-4-carbon",
+                "revision": "gemini-model-page-2026-11-30",
+                "at": "2026-11-30T21:00:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://aistudio.google.com/docs/models/gemini-4-carbon",
+                  "revision": "gemini-model-page-2026-11-30",
+                  "at": "2026-11-30T21:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gemini-4-hydrogen": [
+          {
+            "protocol": "generate_content",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://aistudio.google.com/docs/models/gemini-4-hydrogen",
+                "revision": "gemini-model-page-2026-11-30",
+                "at": "2026-11-30T21:00:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://aistudio.google.com/docs/models/gemini-4-hydrogen",
+                  "revision": "gemini-model-page-2026-11-30",
+                  "at": "2026-11-30T21:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ],
+        "gemini-4-neon": [
+          {
+            "protocol": "generate_content",
+            "support": {
+              "state": "supported",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://aistudio.google.com/docs/models/gemini-4-neon",
+                "revision": "gemini-model-page-2026-11-30",
+                "at": "2026-11-30T21:00:00Z",
+                "confidence": "verified"
+              }
+            },
+            "features": {
+              "tool_calls": {
+                "state": "supported",
+                "provenance": {
+                  "authority": "maintained",
+                  "source": "https://aistudio.google.com/docs/models/gemini-4-neon",
+                  "revision": "gemini-model-page-2026-11-30",
+                  "at": "2026-11-30T21:00:00Z",
+                  "confidence": "verified"
+                }
+              }
+            }
+          }
+        ]
+      }
     }
   }
 }

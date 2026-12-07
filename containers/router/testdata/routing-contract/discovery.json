@@ -1,0 +1,18 @@
+[
+  {"id": "health", "method": "GET", "path": "/healthz", "status": 204},
+  {
+    "id": "capabilities", "method": "GET", "path": "/capabilities", "status": 200,
+    "response": {
+      "name": "gh-aw-router", "version": "0.6.1",
+      "routing_profiles": [
+        {"goal": "cost", "mode": "economy"},
+        {"goal": "cost", "mode": "balanced"},
+        {"goal": "cost", "mode": "robust"}
+      ],
+      "execution_catalogue": {"models": [
+        {"model": "github-copilot/router-fast", "efforts": []},
+        {"model": "github-copilot/router-reasoning", "efforts": ["medium"]}
+      ]}
+    }
+  }
+]

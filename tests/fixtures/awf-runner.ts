@@ -13,7 +13,9 @@ export interface AwfOptions {
   imageTag?: string;
   timeout?: number; // milliseconds
   env?: Record<string, string>;
+  configFile?: string;
   volumeMounts?: string[]; // Volume mounts in format: host_path:container_path[:mode]
+  inputDirs?: string[]; // Sandbox-visible directories required by the command
   containerWorkDir?: string; // Working directory inside the container
   tty?: boolean; // Allocate pseudo-TTY (required for interactive tools like Claude Code)
   dnsServers?: string[]; // DNS servers to use (e.g., ['8.8.8.8', '2001:4860:4860::8888'])
@@ -60,6 +62,10 @@ export class AwfRunner {
   async run(command: string, options: AwfOptions = {}): Promise<AwfResult> {
     const args: string[] = [];
 
+    if (options.configFile) {
+      args.push('--config', options.configFile);
+    }
+
     // Add allow-domains
     if (options.allowDomains && options.allowDomains.length > 0) {
       args.push('--allow-domains', options.allowDomains.join(','));
@@ -100,6 +106,10 @@ export class AwfRunner {
       options.volumeMounts.forEach(mount => {
         args.push('--mount', mount);
       });
+    }
+
+    for (const inputDir of options.inputDirs ?? []) {
+      args.push('--input-dir', inputDir);
     }
 
     // Add container working directory
@@ -284,6 +294,10 @@ export class AwfRunner {
     // Add awf path
     args.push('node', this.awfPath);
 
+    if (options.configFile) {
+      args.push('--config', options.configFile);
+    }
+
     // runWithSudo uses the legacy iptables path
     args.push('--legacy-security');
 
@@ -327,6 +341,10 @@ export class AwfRunner {
       options.volumeMounts.forEach(mount => {
         args.push('--mount', mount);
       });
+    }
+
+    for (const inputDir of options.inputDirs ?? []) {
+      args.push('--input-dir', inputDir);
     }
 
     // Add container working directory

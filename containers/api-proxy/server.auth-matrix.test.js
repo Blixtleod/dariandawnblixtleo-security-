@@ -13,8 +13,9 @@
 const { createOpenAIAdapter } = require('./providers/openai');
 const { createAnthropicAdapter } = require('./providers/anthropic');
 const { createCopilotAdapter } = require('./providers/copilot');
-const { createGeminiAdapter } = require('./providers/gemini');
-const { createVertexAdapter } = require('./providers/vertex');
+const { GOOGLE_PROVIDER_ADAPTER_FACTORIES } = require('./providers/google-adapter');
+const { createAllAdapters } = require('./providers');
+const { gemini: createGeminiAdapter, vertex: createVertexAdapter } = GOOGLE_PROVIDER_ADAPTER_FACTORIES;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -35,6 +36,40 @@ function injectOidcToken(adapter, token = 'oidc-access-token', ttl = 600) {
   provider._expiresAt = Math.floor(Date.now() / 1000) + ttl;
   return provider;
 }
+
+describe('OpenAI WIF credential isolation', () => {
+  it('keeps native OpenAI WIF credentials scoped to the OpenAI adapter', () => {
+    const adapters = createAllAdapters({
+      AWF_AUTH_TYPE: 'github-oidc',
+      AWF_AUTH_PROVIDER: 'openai',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'runtime-token',
+      AWF_AUTH_OPENAI_IDENTITY_PROVIDER_ID: 'idp_test',
+      AWF_AUTH_OPENAI_SERVICE_ACCOUNT_ID: 'sa_test',
+      ANTHROPIC_API_KEY: 'anthropic-static-key',
+    });
+    const [openai, anthropic, copilot, gemini, vertex] = adapters;
+    const openaiProvider = openai.getOidcProvider();
+    const wifToken = 'openai-wif-token';
+
+    try {
+      expect(openaiProvider).toBeTruthy();
+      openaiProvider._cachedToken = wifToken;
+      openaiProvider._expiresAt = Math.floor(Date.now() / 1000) + 600;
+      expect(openai.getAuthHeaders(fakeReq()).Authorization).toBe('Bearer ' + wifToken);
+
+      expect(anthropic.getOidcProvider()).toBeNull();
+      expect(anthropic.getAuthHeaders(fakeReq())['x-api-key']).toBe('anthropic-static-key');
+      expect(copilot.getOidcProvider()).toBeNull();
+      expect(copilot.isEnabled()).toBe(false);
+      expect(JSON.stringify(copilot.getAuthHeaders(fakeReq()))).not.toContain(wifToken);
+      expect(gemini.getOidcProvider()).toBeNull();
+      expect(vertex.getOidcProvider()).toBeNull();
+    } finally {
+      openaiProvider?.shutdown();
+    }
+  });
+});
 
 // ---------------------------------------------------------------------------
 // OpenAI Auth Matrix
@@ -83,6 +118,7 @@ describe('Auth Matrix — OpenAI', () => {
     beforeEach(() => {
       adapter = createOpenAIAdapter({
         OPENAI_API_KEY: 'sk-placeholder',
+        OPENAI_API_TARGET: 'my-resource.openai.azure.com',
         AWF_AUTH_TYPE: 'github-oidc',
         AWF_AUTH_PROVIDER: 'azure',
         ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -103,6 +139,7 @@ describe('Auth Matrix — OpenAI', () => {
 
     it('returns empty headers when OIDC token not yet available', () => {
       const fresh = createOpenAIAdapter({
+        OPENAI_API_TARGET: 'my-resource.openai.azure.com',
         AWF_AUTH_TYPE: 'github-oidc',
         AWF_AUTH_PROVIDER: 'azure',
         ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -152,6 +189,7 @@ describe('Auth Matrix — OpenAI', () => {
       const adapter = createOpenAIAdapter({
         OPENAI_API_KEY: 'sk-test',
         AWF_OPENAI_AUTH_HEADER: 'x-custom-auth',
+        OPENAI_API_TARGET: 'my-resource.openai.azure.com',
         AWF_AUTH_TYPE: 'github-oidc',
         AWF_AUTH_PROVIDER: 'azure',
         ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -277,13 +315,13 @@ describe('Auth Matrix — Copilot', () => {
   });
 
   describe('GitHub OAuth token — GHEC (*.ghe.com)', () => {
-    it('sends Authorization: Bearer (not token) for GHEC', () => {
+    it('sends Authorization: ****** GHEC data-residency targets', () => {
       const adapter = createCopilotAdapter({
         COPILOT_GITHUB_TOKEN: 'ghu_ghec_token',
         GITHUB_SERVER_URL: 'https://mycompany.ghe.com',
       });
       const headers = adapter.getAuthHeaders(fakeReq());
-      expect(headers.Authorization).toBe('Bearer ghu_ghec_token');
+      expect(headers.Authorization).toBe(['Bearer', 'ghu_ghec_token'].join(' '));
     });
 
     it('derives correct copilot-api target for GHEC', () => {
@@ -378,6 +416,7 @@ describe('Auth Matrix — Copilot', () => {
 
     beforeEach(() => {
       adapter = createCopilotAdapter({
+        COPILOT_API_TARGET: 'aoai.example.com',
         AWF_AUTH_TYPE: 'github-oidc',
         AWF_AUTH_PROVIDER: 'azure',
         ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -407,6 +446,7 @@ describe('Auth Matrix — Copilot', () => {
   describe('GCP OIDC via Copilot', () => {
     it('creates GCP OIDC provider when AWF_AUTH_PROVIDER=gcp', () => {
       const adapter = createCopilotAdapter({
+        COPILOT_API_TARGET: 'us-central1-aiplatform.googleapis.com',
         AWF_AUTH_TYPE: 'github-oidc',
         AWF_AUTH_PROVIDER: 'gcp',
         ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -421,6 +461,7 @@ describe('Auth Matrix — Copilot', () => {
 
     it('injects Bearer token from GCP OIDC provider', () => {
       const adapter = createCopilotAdapter({
+        COPILOT_API_TARGET: 'us-central1-aiplatform.googleapis.com',
         AWF_AUTH_TYPE: 'github-oidc',
         AWF_AUTH_PROVIDER: 'gcp',
         ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -444,12 +485,30 @@ describe('Auth Matrix — Copilot', () => {
         ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'runtime-token',
         AWF_AUTH_AWS_ROLE_ARN: 'arn:aws:iam::123456:role/test',
         AWF_AUTH_AWS_REGION: 'us-east-1',
+        COPILOT_API_TARGET: 'bedrock-runtime.us-east-1.amazonaws.com',
         COPILOT_PROVIDER_BASE_URL: 'https://bedrock-runtime.us-east-1.amazonaws.com',
       });
       const awsProvider = adapter.getAwsOidcProvider();
       expect(awsProvider).toBeTruthy();
-      // AWS uses SigV4 — no static auth header returned
+      expect(adapter.getRequestSigner()).toEqual(expect.any(Function));
+      // AWS uses SigV4 at final dispatch, so no credential is exposed here.
       expect(adapter.getAuthHeaders(fakeReq())).toEqual({});
+      awsProvider._cachedCredentials = {
+        accessKeyId: 'COPILOTKEY',
+        secretAccessKey: 'secret',
+        sessionToken: 'copilot-session',
+      };
+      awsProvider._expiresAt = Math.floor(Date.now() / 1000) + 3600;
+      const signed = adapter.getRequestSigner()({
+        method: 'POST',
+        path: '/model/test/invoke',
+        headers: {},
+        body: Buffer.from('{}'),
+        targetHost: adapter.getTargetHost(),
+        now: new Date('2024-01-02T03:04:05.000Z'),
+      });
+      expect(signed.Authorization).toContain('Credential=COPILOTKEY/');
+      expect(signed['x-amz-security-token']).toBe('copilot-session');
       awsProvider.shutdown();
     });
   });
@@ -457,6 +516,7 @@ describe('Auth Matrix — Copilot', () => {
   describe('static BYOK key takes precedence over OIDC', () => {
     it('ignores OIDC when COPILOT_PROVIDER_API_KEY is set', () => {
       const adapter = createCopilotAdapter({
+        COPILOT_API_TARGET: 'aoai.example.com',
         AWF_AUTH_TYPE: 'github-oidc',
         AWF_AUTH_PROVIDER: 'azure',
         ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -594,6 +654,7 @@ describe('Auth Matrix — Credential Isolation', () => {
 describe('Auth Matrix — isEnabled with OIDC', () => {
   it('OpenAI isEnabled=false before OIDC token acquired', () => {
     const adapter = createOpenAIAdapter({
+      OPENAI_API_TARGET: 'my-resource.openai.azure.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -602,11 +663,24 @@ describe('Auth Matrix — isEnabled with OIDC', () => {
       AWF_AUTH_AZURE_CLIENT_ID: 'client',
     });
     expect(adapter.isEnabled()).toBe(false);
+    expect(adapter.getUnconfiguredResponse()).toEqual({
+      statusCode: 503,
+      body: {
+        error: {
+          message: 'OpenAI OIDC token unavailable; retry shortly',
+          type: 'provider_not_configured',
+          provider: 'openai',
+          port: 10000,
+          retryable: true,
+        },
+      },
+    });
     adapter.getOidcProvider().shutdown();
   });
 
   it('OpenAI isEnabled=true after OIDC token acquired', () => {
     const adapter = createOpenAIAdapter({
+      OPENAI_API_TARGET: 'my-resource.openai.azure.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -635,6 +709,7 @@ describe('Auth Matrix — isEnabled with OIDC', () => {
 
   it('Copilot isEnabled=false before Azure OIDC token acquired', () => {
     const adapter = createCopilotAdapter({
+      COPILOT_API_TARGET: 'aoai.example.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -649,6 +724,7 @@ describe('Auth Matrix — isEnabled with OIDC', () => {
 
   it('Copilot isEnabled=true after Azure OIDC token acquired', () => {
     const adapter = createCopilotAdapter({
+      COPILOT_API_TARGET: 'aoai.example.com',
       AWF_AUTH_TYPE: 'github-oidc',
       AWF_AUTH_PROVIDER: 'azure',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
@@ -660,5 +736,179 @@ describe('Auth Matrix — isEnabled with OIDC', () => {
     const provider = injectOidcToken(adapter, 'entra-token');
     expect(adapter.isEnabled()).toBe(true);
     provider.shutdown();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cloud OIDC credentials are bound to the explicitly configured upstream
+// ---------------------------------------------------------------------------
+
+describe('Auth Matrix — cloud OIDC target binding', () => {
+  const CLOUD_OIDC_ENVS = {
+    azure: {
+      AWF_AUTH_PROVIDER: 'azure',
+      AWF_AUTH_AZURE_TENANT_ID: 'tenant',
+      AWF_AUTH_AZURE_CLIENT_ID: 'client',
+    },
+    aws: {
+      AWF_AUTH_PROVIDER: 'aws',
+      AWF_AUTH_AWS_ROLE_ARN: 'arn:aws:iam::123456:role/test',
+      AWF_AUTH_AWS_REGION: 'us-east-1',
+    },
+    gcp: {
+      AWF_AUTH_PROVIDER: 'gcp',
+      AWF_AUTH_GCP_WORKLOAD_IDENTITY_PROVIDER: 'projects/1/locations/global/workloadIdentityPools/p/providers/gh',
+    },
+  };
+  const baseEnv = (provider, extra = {}) => ({
+    AWF_AUTH_TYPE: 'github-oidc',
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'http://localhost/token',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'test',
+    // Copilot BYOK gateway configured; OpenAI/Anthropic targets left at defaults.
+    COPILOT_PROVIDER_BASE_URL: 'https://gateway.example.com/openai',
+    ...CLOUD_OIDC_ENVS[provider],
+    ...extra,
+  });
+
+  describe.each(Object.keys(CLOUD_OIDC_ENVS))('%s OIDC', (provider) => {
+    it.each([
+      ['openai', () => createOpenAIAdapter(baseEnv(provider))],
+      ['anthropic', () => createAnthropicAdapter(baseEnv(provider))],
+      ['copilot (derived target)', () => createCopilotAdapter(baseEnv(provider))],
+    ])('%s adapter does not use the cloud OIDC credential', (_name, create) => {
+      const adapter = create();
+      expect(adapter.getOidcProvider()).toBeNull();
+      expect(adapter.getAwsOidcProvider()).toBeNull();
+      expect(adapter.isEnabled()).toBe(false);
+    });
+
+    it.each([
+      ['openai', { OPENAI_API_TARGET: 'api.openai.com' }, createOpenAIAdapter],
+      ['anthropic', { ANTHROPIC_API_TARGET: 'api.anthropic.com' }, createAnthropicAdapter],
+      ['copilot', { COPILOT_API_TARGET: 'api.githubcopilot.com' }, createCopilotAdapter],
+    ])('%s adapter refuses an explicit first-party target', (_name, extra, create) => {
+      const adapter = create(baseEnv(provider, extra));
+      expect(adapter.getOidcProvider()).toBeNull();
+      expect(adapter.getAwsOidcProvider()).toBeNull();
+      expect(adapter.isEnabled()).toBe(false);
+    });
+
+    it('does not send the BYOK credential to unrelated explicit targets', () => {
+      const env = baseEnv(provider, {
+        COPILOT_API_TARGET: 'gateway.example.com',
+        OPENAI_API_TARGET: 'other-openai.example.com',
+        OPENAI_API_KEY: 'openai-static',
+        ANTHROPIC_API_TARGET: 'other-anthropic.example.com',
+        ANTHROPIC_API_KEY: 'anthropic-static',
+        GEMINI_API_KEY: 'gemini-static',
+      });
+      const openai = createOpenAIAdapter(env);
+      const anthropic = createAnthropicAdapter(env);
+      const gemini = createGeminiAdapter(env);
+      for (const adapter of [openai, anthropic, gemini]) {
+        expect(adapter.getOidcProvider()).toBeNull();
+        expect(adapter.getAwsOidcProvider()).toBeNull();
+      }
+      expect(openai.getAuthHeaders(fakeReq()).Authorization).toBe('Bearer ' + 'openai-static');
+      expect(anthropic.getAuthHeaders(fakeReq())['x-api-key']).toBe('anthropic-static');
+      expect(gemini.getAuthHeaders(fakeReq())['x-goog-api-key']).toBe('gemini-static');
+    });
+  });
+
+  it('copilot adapter uses the credential for its explicitly configured gateway', () => {
+    const adapter = createCopilotAdapter(baseEnv('azure', { COPILOT_API_TARGET: 'gateway.example.com' }));
+    const provider = injectOidcToken(adapter, 'entra-token');
+    expect(adapter.getAuthHeaders(fakeReq()).Authorization).toBe('Bearer entra-token');
+    provider.shutdown();
+  });
+
+  it('anthropic adapter uses the credential for its configured gateway', () => {
+    const adapter = createAnthropicAdapter(baseEnv('azure', { ANTHROPIC_API_TARGET: 'gateway.example.com' }));
+    const provider = injectOidcToken(adapter, 'entra-token');
+    expect(provider).toBeTruthy();
+    expect(adapter.getAuthHeaders(fakeReq()).Authorization).toBe('Bearer ' + 'entra-token');
+    provider.shutdown();
+  });
+
+  it('fails closed when explicit targets select different origins without a BYOK URL', () => {
+    const env = baseEnv('azure', {
+      COPILOT_PROVIDER_BASE_URL: '',
+      OPENAI_API_TARGET: 'gateway.example.com',
+      ANTHROPIC_API_TARGET: 'other.example.com',
+    });
+    expect(createOpenAIAdapter(env).getOidcProvider()).toBeNull();
+    expect(createAnthropicAdapter(env).getOidcProvider()).toBeNull();
+  });
+
+  it('allows explicit targets sharing an origin without a BYOK URL', () => {
+    const env = baseEnv('azure', {
+      COPILOT_PROVIDER_BASE_URL: '',
+      OPENAI_API_TARGET: 'https://GATEWAY.example.com:443',
+      ANTHROPIC_API_TARGET: 'gateway.example.com',
+    });
+    const openai = createOpenAIAdapter(env).getOidcProvider();
+    const anthropic = createAnthropicAdapter(env).getOidcProvider();
+    expect(openai).toBeTruthy();
+    expect(anthropic).toBeTruthy();
+    openai.shutdown();
+    anthropic.shutdown();
+  });
+
+  it.each(['http://gateway.example.com', 'https://gateway.example.com:8443', 'https://other.example.com'])(
+    'does not bind a credential to an origin different from the BYOK URL: %s',
+    target => {
+      const adapter = createCopilotAdapter(baseEnv('azure', { COPILOT_API_TARGET: target }));
+      expect(adapter.getOidcProvider()).toBeNull();
+    },
+  );
+
+  it('fails closed on an invalid explicit target without a BYOK URL', () => {
+    const adapter = createOpenAIAdapter(baseEnv('azure', {
+      COPILOT_PROVIDER_BASE_URL: '',
+      OPENAI_API_TARGET: 'gateway.example.com',
+      ANTHROPIC_API_TARGET: 'http://[',
+    }));
+    expect(adapter.getOidcProvider()).toBeNull();
+  });
+
+  it('does not redirect a bound Vertex credential to a request-selected region', () => {
+    const adapter = createVertexAdapter(baseEnv('gcp', {
+      COPILOT_PROVIDER_BASE_URL: 'https://aiplatform.googleapis.com',
+    }));
+    const provider = adapter.getOidcProvider();
+    expect(provider).toBeTruthy();
+    expect(adapter.getTargetHost({
+      url: '/v1/projects/project/locations/us-central1/publishers/google/models/model:generateContent',
+    })).toBe('aiplatform.googleapis.com');
+    provider.shutdown();
+  });
+
+  it.each([
+    'https://other.example.com',
+    'http://gateway.example.com',
+    'https://gateway.example.com:8443',
+    'api.openai.com',
+  ])('does not reuse the Azure BYOK key for %s', (target) => {
+    const adapter = createOpenAIAdapter({
+      COPILOT_PROVIDER_TYPE: 'azure',
+      COPILOT_PROVIDER_BASE_URL: 'https://gateway.example.com/openai',
+      COPILOT_PROVIDER_API_KEY: 'byok-key',
+      OPENAI_API_TARGET: target,
+    });
+    expect(adapter.isEnabled()).toBe(false);
+    expect(adapter.getModelsFetchConfig()).toBeNull();
+    expect(adapter.getAuthHeaders(fakeReq()).Authorization).toBeUndefined();
+    expect(adapter.getAuthHeaders(fakeReq())['api-key']).toBeUndefined();
+  });
+
+  it('reuses the Azure BYOK key only for the same origin', () => {
+    const adapter = createOpenAIAdapter({
+      COPILOT_PROVIDER_TYPE: 'azure',
+      COPILOT_PROVIDER_BASE_URL: 'https://gateway.example.com/openai',
+      COPILOT_PROVIDER_API_KEY: 'byok-key',
+      OPENAI_API_TARGET: 'https://GATEWAY.example.com:443',
+    });
+    expect(adapter.getAuthHeaders(fakeReq())['api-key']).toBe('byok-key');
+    expect(adapter.getBasePath()).toBe('/openai');
   });
 });

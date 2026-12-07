@@ -1,0 +1,877 @@
+{
+  "schemaVersion": 1,
+  "provenance": {
+    "authority": "maintained",
+    "source": "pinned legacy compatibility capture",
+    "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+    "at": "2026-10-20T00:22:04.000Z",
+    "confidence": "estimated"
+  },
+  "models": [
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-2.5-pro",
+        "provider": "copilot",
+        "rawId": "gemini-2.5-pro",
+        "lookupId": "gemini-2-5-pro"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "tariffs": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "default",
+          "components": {
+            "input": {
+              "price": "1.25",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cachedInput": {
+              "price": "0.125",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "output": {
+              "price": "10",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "pinned legacy compatibility capture",
+            "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+            "at": "2026-10-20T00:22:04.000Z",
+            "confidence": "estimated"
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "pinned legacy compatibility capture",
+        "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+        "at": "2026-10-20T00:22:04.000Z",
+        "confidence": "estimated"
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-3-flash",
+        "provider": "copilot",
+        "rawId": "gemini-3-flash",
+        "lookupId": "gemini-3-flash"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "tariffs": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "default",
+          "components": {
+            "input": {
+              "price": "0.5",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cachedInput": {
+              "price": "0.05",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "output": {
+              "price": "3",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "pinned legacy compatibility capture",
+            "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+            "at": "2026-10-20T00:22:04.000Z",
+            "confidence": "estimated"
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "pinned legacy compatibility capture",
+        "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+        "at": "2026-10-20T00:22:04.000Z",
+        "confidence": "estimated"
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-3.1-flash",
+        "provider": "copilot",
+        "rawId": "gemini-3.1-flash",
+        "lookupId": "gemini-3-1-flash"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "tariffs": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "default",
+          "components": {
+            "input": {
+              "price": "0.75",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cachedInput": {
+              "price": "0.075",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "output": {
+              "price": "4.5",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "pinned legacy compatibility capture",
+            "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+            "at": "2026-10-20T00:22:04.000Z",
+            "confidence": "estimated"
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "pinned legacy compatibility capture",
+        "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+        "at": "2026-10-20T00:22:04.000Z",
+        "confidence": "estimated"
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-3.1-pro",
+        "provider": "copilot",
+        "rawId": "gemini-3.1-pro",
+        "lookupId": "gemini-3-1-pro",
+        "family": "gemini-3.1-pro"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "tariffs": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "default",
+          "components": {
+            "input": {
+              "price": "2",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cachedInput": {
+              "price": "0.2",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "output": {
+              "price": "12",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "pinned legacy compatibility capture",
+            "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+            "at": "2026-10-20T00:22:04.000Z",
+            "confidence": "estimated"
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "pinned legacy compatibility capture",
+        "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+        "at": "2026-10-20T00:22:04.000Z",
+        "confidence": "estimated"
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-3.1-pro-preview",
+        "provider": "copilot",
+        "rawId": "gemini-3.1-pro-preview",
+        "lookupId": "gemini-3-1-pro-preview",
+        "family": "gemini-3.1-pro"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "availability": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-cli"
+          },
+          "fact": {
+            "state": "supported",
+            "provenance": {
+              "authority": "maintained",
+              "source": "pinned legacy compatibility capture",
+              "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+              "at": "2026-10-20T00:22:04.000Z",
+              "confidence": "estimated"
+            }
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "pinned legacy compatibility capture",
+        "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+        "at": "2026-10-20T00:22:04.000Z",
+        "confidence": "estimated"
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-3.5-flash",
+        "provider": "copilot",
+        "rawId": "gemini-3.5-flash",
+        "lookupId": "gemini-3-5-flash"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "availability": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-cli"
+          },
+          "fact": {
+            "state": "supported",
+            "provenance": {
+              "authority": "maintained",
+              "source": "pinned legacy compatibility capture",
+              "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+              "at": "2026-10-20T00:22:04.000Z",
+              "confidence": "estimated"
+            }
+          }
+        }
+      ],
+      "tariffs": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "default",
+          "components": {
+            "input": {
+              "price": "1.5",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cachedInput": {
+              "price": "0.15",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            },
+            "output": {
+              "price": "9",
+              "provenance": {
+                "authority": "maintained",
+                "source": "pinned legacy compatibility capture",
+                "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+                "at": "2026-10-20T00:22:04.000Z",
+                "confidence": "estimated"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "pinned legacy compatibility capture",
+            "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+            "at": "2026-10-20T00:22:04.000Z",
+            "confidence": "estimated"
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "pinned legacy compatibility capture",
+        "revision": "bc0dd2262f448c89a70a186a2732dc526acecd9d31f77c620e200b67a7e583b4",
+        "at": "2026-10-20T00:22:04.000Z",
+        "confidence": "estimated"
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-3.8-flash",
+        "provider": "copilot",
+        "rawId": "gemini-3.8-flash",
+        "lookupId": "gemini-3-8-flash"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "tariffs": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "default",
+          "effectiveUntil": "2027-01-01T00:00:00.000Z",
+          "promotion": "Gemini 3.8 Flash published promotional pricing",
+          "components": {
+            "input": {
+              "price": "0.75",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+                "at": "2026-11-07T12:52:50.618Z",
+                "confidence": "verified"
+              }
+            },
+            "cachedInput": {
+              "price": "0.075",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+                "at": "2026-11-07T12:52:50.618Z",
+                "confidence": "verified"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+                "at": "2026-11-07T12:52:50.618Z",
+                "confidence": "verified"
+              }
+            },
+            "output": {
+              "price": "3.75",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+                "at": "2026-11-07T12:52:50.618Z",
+                "confidence": "verified"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+            "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+            "at": "2026-11-07T12:52:50.618Z",
+            "confidence": "verified"
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+        "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+        "at": "2026-11-07T12:52:50.618Z",
+        "confidence": "verified"
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-4-argon",
+        "provider": "copilot",
+        "rawId": "gemini-4-argon",
+        "lookupId": "gemini-4-argon"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "tariffs": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "default",
+          "effectiveUntil": "2026-12-01T00:00:00.000Z",
+          "promotion": "Gemini 4 Argon published promotional pricing",
+          "components": {
+            "input": {
+              "price": "2",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+                "at": "2026-11-07T12:52:50.618Z",
+                "confidence": "verified"
+              }
+            },
+            "cachedInput": {
+              "price": "0.1",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+                "at": "2026-11-07T12:52:50.618Z",
+                "confidence": "verified"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+                "at": "2026-11-07T12:52:50.618Z",
+                "confidence": "verified"
+              }
+            },
+            "output": {
+              "price": "10",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+                "at": "2026-11-07T12:52:50.618Z",
+                "confidence": "verified"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+            "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+            "at": "2026-11-07T12:52:50.618Z",
+            "confidence": "verified"
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+        "revision": "5f07cb3b59251688d15d46aca7b8e8c2e72678f8173b9337781c96b705d9129d",
+        "at": "2026-11-07T12:52:50.618Z",
+        "confidence": "verified"
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-4-hydrogen",
+        "provider": "copilot",
+        "rawId": "gemini-4-hydrogen",
+        "lookupId": "gemini-4-hydrogen"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "tariffs": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "default",
+          "components": {
+            "input": {
+              "price": "1.5",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5886b62dd2c921ca276b95f8ca6216ea520dc1ac0199f138d4dccf1342febcc1",
+                "at": "2026-11-24T03:08:13.770Z",
+                "confidence": "verified"
+              }
+            },
+            "cachedInput": {
+              "price": "0.075",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5886b62dd2c921ca276b95f8ca6216ea520dc1ac0199f138d4dccf1342febcc1",
+                "at": "2026-11-24T03:08:13.770Z",
+                "confidence": "verified"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5886b62dd2c921ca276b95f8ca6216ea520dc1ac0199f138d4dccf1342febcc1",
+                "at": "2026-11-24T03:08:13.770Z",
+                "confidence": "verified"
+              }
+            },
+            "output": {
+              "price": "7.5",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "5886b62dd2c921ca276b95f8ca6216ea520dc1ac0199f138d4dccf1342febcc1",
+                "at": "2026-11-24T03:08:13.770Z",
+                "confidence": "verified"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+            "revision": "5886b62dd2c921ca276b95f8ca6216ea520dc1ac0199f138d4dccf1342febcc1",
+            "at": "2026-11-24T03:08:13.770Z",
+            "confidence": "verified"
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+        "revision": "5886b62dd2c921ca276b95f8ca6216ea520dc1ac0199f138d4dccf1342febcc1",
+        "at": "2026-11-24T03:08:13.770Z",
+        "confidence": "verified"
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "identity": {
+        "key": "copilot/gemini-4-carbon",
+        "provider": "copilot",
+        "rawId": "gemini-4-carbon",
+        "lookupId": "gemini-4-carbon"
+      },
+      "lifecycle": {
+        "status": "active"
+      },
+      "modelType": "completion",
+      "tariffs": [
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "default",
+          "effectiveUntil": "2026-12-01T00:00:00.000Z",
+          "promotion": "Gemini 4 Carbon published promotional pricing",
+          "successor": "post_promotion",
+          "components": {
+            "input": {
+              "price": "2",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+                "at": "2026-11-24T16:52:42.277Z",
+                "confidence": "verified"
+              }
+            },
+            "cachedInput": {
+              "price": "0.1",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+                "at": "2026-11-24T16:52:42.277Z",
+                "confidence": "verified"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+                "at": "2026-11-24T16:52:42.277Z",
+                "confidence": "verified"
+              }
+            },
+            "output": {
+              "price": "10",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+                "at": "2026-11-24T16:52:42.277Z",
+                "confidence": "verified"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+            "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+            "at": "2026-11-24T16:52:42.277Z",
+            "confidence": "verified"
+          }
+        },
+        {
+          "scope": {
+            "provider": "copilot",
+            "channel": "copilot-api"
+          },
+          "currency": "USD",
+          "unit": "USD_PER_1M_TOKENS",
+          "tier": "post_promotion",
+          "effectiveFrom": "2026-12-01T00:00:00.000Z",
+          "components": {
+            "input": {
+              "price": "4",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+                "at": "2026-11-24T16:52:42.277Z",
+                "confidence": "verified"
+              }
+            },
+            "cachedInput": {
+              "price": "0.2",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+                "at": "2026-11-24T16:52:42.277Z",
+                "confidence": "verified"
+              }
+            },
+            "cacheWrite": {
+              "price": {
+                "unavailable": true
+              },
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+                "at": "2026-11-24T16:52:42.277Z",
+                "confidence": "verified"
+              }
+            },
+            "output": {
+              "price": "20",
+              "provenance": {
+                "authority": "maintained",
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+                "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+                "at": "2026-11-24T16:52:42.277Z",
+                "confidence": "verified"
+              }
+            }
+          },
+          "provenance": {
+            "authority": "maintained",
+            "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+            "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+            "at": "2026-11-24T16:52:42.277Z",
+            "confidence": "verified"
+          }
+        }
+      ],
+      "provenance": {
+        "authority": "maintained",
+        "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+        "revision": "db8e454849fc0b219a6988989928ad902051f29d14cea4d02b3b7f880f2df217",
+        "at": "2026-11-24T16:52:42.277Z",
+        "confidence": "verified"
+      }
+    }
+  ],
+  "rules": []
+}

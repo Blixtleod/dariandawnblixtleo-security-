@@ -8,14 +8,18 @@ on:
     events: [pull_request]
     remove_label: false
 permissions:
+  copilot-requests: write
   contents: read
   pull-requests: read
   issues: read
 name: Build Test Suite
-engine: copilot
+engine:
+  id: copilot
+  version: 1.0.101
+  checksums-sha256: 018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be
 runtimes:
   node:
-    version: "20"
+    version: "22"
   go:
     version: "1.22"
   rust:
@@ -44,8 +48,6 @@ tools:
   github:
     github-token: "${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN }}"
 safe-outputs:
-  threat-detection:
-    enabled: false
   add-comment:
     hide-older-comments: true
   add-labels:

@@ -60,6 +60,7 @@ awf [options] -- <command>
 | `--copilot-api-target <host>` | string | `api.githubcopilot.com` | Target hostname for Copilot API requests |
 | `--openai-api-target <host>` | string | `api.openai.com` | Target hostname for OpenAI API requests |
 | `--openai-api-base-path <path>` | string | — | Base path prefix for OpenAI API requests |
+| `--api-proxy-ca-cert <path>` | string | — | Additional CA certificate for api-proxy upstream TLS verification |
 | `--anthropic-api-target <host>` | string | `api.anthropic.com` | Target hostname for Anthropic API requests |
 | `--anthropic-api-base-path <path>` | string | — | Base path prefix for Anthropic API requests |
 | `--gemini-api-target <host>` | string | `generativelanguage.googleapis.com` | Target hostname for Gemini API requests |
@@ -68,7 +69,9 @@ awf [options] -- <command>
 | `--rate-limit-rph <n>` | number | `10000` | Max requests per hour per provider |
 | `--rate-limit-bytes-pm <n>` | number | `52428800` (~50 MB) | Max request bytes per minute per provider |
 | `--no-rate-limit` | flag | — | Disable rate limiting in API proxy |
-| `--enable-token-steering` | flag | `false` | Inject budget-warning messages at 80/90/95/99% effective token usage |
+| `--steering-budget` | flag | on | Enable AI-credit and time budget notices (on by default) |
+| `--no-steering-budget` | flag | — | Disable AI-credit and time budget notices |
+| `--enable-token-steering` | flag | — | Alias for `--steering-budget` |
 | `--difc-proxy-host <host:port>` | string | — | Connect to external DIFC proxy and enable CLI proxy sidecar |
 | `--difc-proxy-ca-cert <path>` | string | — | Path to TLS CA cert for external DIFC proxy verification |
 | `--diagnostic-logs` | flag | `false` | Collect diagnostics on non-zero exit |
@@ -562,12 +565,13 @@ Enable access to host services via `host.docker.internal`. This allows container
 
 ```bash
 # Access local development server
-sudo awf --enable-host-access --allow-domains host.docker.internal \
+sudo awf --enable-host-access --allow-host-ports 3000 \
+  --allow-domains host.docker.internal \
   -- curl http://host.docker.internal:3000
 ```
 
 :::danger[Security Warning]
-When `--enable-host-access` is enabled, containers can access services on the host machine. By default, only ports 80 and 443 are allowed. Use `--allow-host-ports` to allow additional ports.
+When `--enable-host-access` is enabled, containers can access services on the host machine. Ports 80 and 443 are allowed by default; use `--allow-host-ports` to add non-standard ports. In network-isolation mode, host HTTP/HTTPS requests go through Squid; this does not provide a direct host route for raw-protocol clients.
 :::
 
 **See also:** [Host Access Configuration](/gh-aw-firewall/docs/usage/#host-access)
@@ -589,8 +593,8 @@ sudo awf --allow-domains localhost --allow-host-ports 3000 \
 ```
 
 **Default behavior:**
-- Without `--allow-host-ports`: Only ports 80 and 443 are allowed
-- With `--allow-host-ports`: Only the specified ports are allowed
+- Ports 80 and 443 remain allowed by default
+- `--allow-host-ports` adds ports to Squid's allowed-port list; it does not replace 80 and 443
 
 ### `--allow-host-service-ports <ports>`
 
@@ -791,6 +795,23 @@ sudo -E awf --enable-api-proxy \
   -- command
 ```
 
+### `--openai-base-url-env <name>`
+
+Name of a **runner** environment variable (typically bound to a secret) whose value is the base URL of a private OpenAI-compatible endpoint. AWF reads and validates the URL on the runner before any container starts, derives the upstream host and base path for the api-proxy sidecar, adds the host to the Squid policy, excludes the variable from the agent environment, and redacts the URL/host/`host:port` forms from logs and audit artifacts.
+
+The value must be an absolute `https://` URL without credentials, query string, fragment, or a non-default port. Invalid or missing values fail before agent startup with an error that does not echo the value.
+
+Config path: `apiProxy.targets.openai.baseUrlEnv`. Takes precedence over `--openai-api-target` / `--openai-api-base-path`.
+
+- **Default:** none
+- **Requires:** `--enable-api-proxy`
+
+```bash
+sudo -E awf --enable-api-proxy \
+  --openai-base-url-env CODEX_LB_BASE_URL \
+  -- codex exec "..."
+```
+
 ### `--openai-api-base-path <path>`
 
 Base path prefix prepended to every upstream OpenAI API request path. Use this when the upstream endpoint requires a URL prefix (e.g., Databricks serving endpoints, Azure OpenAI deployments). Can also be set via the `OPENAI_API_BASE_PATH` environment variable.
@@ -804,6 +825,21 @@ sudo -E awf --enable-api-proxy \
   --openai-api-target myworkspace.cloud.databricks.com \
   --openai-api-base-path /serving-endpoints \
   --allow-domains myworkspace.cloud.databricks.com \
+  -- command
+```
+
+### `--api-proxy-ca-cert <path>`
+
+Path to an additional CA certificate used by the api-proxy sidecar when verifying TLS for custom upstream provider targets. AWF bind-mounts the file read-only into the sidecar and sets `NODE_EXTRA_CA_CERTS`; Node's built-in roots remain trusted.
+
+- **Default:** none
+- **Requires:** API proxy sidecar
+
+```bash
+sudo -E awf \
+  --openai-api-target llm-router.internal.example.com \
+  --api-proxy-ca-cert /etc/ssl/certs/corporate-ca.crt \
+  --allow-domains llm-router.internal.example.com \
   -- command
 ```
 
@@ -919,16 +955,18 @@ sudo -E awf --enable-api-proxy --no-rate-limit \
   -- command
 ```
 
-### `--enable-token-steering`
+### `--steering-budget` / `--no-steering-budget`
 
-Inject budget-warning system messages into outgoing LLM requests when cumulative effective token usage crosses 80%, 90%, 95%, or 99% of `maxEffectiveTokens`. Each threshold is injected at most once per run. Has no effect if `maxEffectiveTokens` is not configured.
+Enable advisory AI-credit and time budget notices at 80%, 90%, 95%, and 99% of their limits (config: `apiProxy.steering.budget`). Notices are injected one per eligible outbound request; they do not interrupt ongoing work or guarantee completion. AI-credit thresholds use the lower of `maxAiCredits` and the 10,000-credit hard cap. Configure `container.agentTimeout` to enable time notices. Notices are on by default; `--no-steering-budget` (config: `apiProxy.steering.budget: false`) turns them off.
 
-- **Default:** `false`
+`--enable-token-steering` (config: `apiProxy.enableTokenSteering`) is an alias for `--steering-budget`. Combining `--enable-token-steering` with `--no-steering-budget` is an error.
+
+- **Default:** on
 - **Requires:** `--enable-api-proxy`
 
 ```bash
 sudo -E awf --enable-api-proxy \
-  --enable-token-steering \
+  --steering-budget \
   --allow-domains api.anthropic.com \
   -- command
 ```
@@ -1057,6 +1095,7 @@ These variables provide an alternative to the corresponding CLI flags for config
 | `COPILOT_API_TARGET` | `api.githubcopilot.com` | Copilot API endpoint override |
 | `OPENAI_API_TARGET` | `api.openai.com` | OpenAI API endpoint override |
 | `OPENAI_API_BASE_PATH` | _(empty)_ | OpenAI API base path (e.g., `/serving-endpoints`) |
+| `OPENAI_BASE_URL_ENV` | _(unset)_ | Name of the runner variable holding a secret OpenAI-compatible base URL (see `--openai-base-url-env`) |
 | `ANTHROPIC_API_TARGET` | `api.anthropic.com` | Anthropic API endpoint override |
 | `ANTHROPIC_API_BASE_PATH` | _(empty)_ | Anthropic API base path |
 

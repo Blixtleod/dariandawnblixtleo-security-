@@ -12,6 +12,28 @@ import {
  * binaries source path.  Calls `process.exit(1)` on any failure.
  */
 export function validateInfrastructureOptions(config: WrapperConfig): void {
+  for (const { key, flag } of [
+    { key: 'maxGithubApiPointsRest', flag: 'max-github-api-points-rest' },
+    { key: 'maxGithubApiPointsGraphql', flag: 'max-github-api-points-graphql' },
+    { key: 'maxNumToolCalls', flag: 'max-num-tool-calls' },
+  ] as const) {
+    const rawValue = config[key];
+    if (rawValue === undefined) continue;
+    const value = Number(rawValue);
+    if (!Number.isInteger(value) || value <= 0) {
+      logger.error(`❌ --${flag} must be a positive integer`);
+      process.exit(1);
+    }
+    config[key] = value;
+  }
+  if ((config.maxGithubApiPointsRest !== undefined || config.maxGithubApiPointsGraphql !== undefined) && !config.difcProxyHost) {
+    logger.error('❌ GitHub API point limits require --difc-proxy-host.');
+    process.exit(1);
+  }
+  if (config.maxNumToolCalls !== undefined && !config.enclaves?.enabled) {
+    logger.error('❌ --max-num-tool-calls requires at least one configured enclave.');
+    process.exit(1);
+  }
   if (config.awfDockerHost &&
       !config.awfDockerHost.startsWith('unix://') &&
       !isLoopbackTcpDockerHostUri(config.awfDockerHost)) {
@@ -44,6 +66,18 @@ export function validateInfrastructureOptions(config: WrapperConfig): void {
       `❌ chroot.binariesSourcePath must not contain ":" or newline characters, got: ${config.chrootBinariesSourcePath}`,
     );
     logger.error('   Example (stdin config): {"chroot":{"binariesSourcePath":"/tmp/gh-aw/runner-bin"}}');
+    process.exit(1);
+  }
+  // The microVM backends (sbx, cloud-hypervisor) derive their guest network
+  // plans from the fixed policy subnet, so a relocated awf-net would silently
+  // disagree with the guest addressing. Reject the combination loudly.
+  if (
+    config.networkSubnet &&
+    (config.containerRuntime === 'sbx' || config.containerRuntime === 'cloud-hypervisor')
+  ) {
+    logger.error(
+      `❌ --network-subnet is not supported with --container-runtime ${config.containerRuntime}`,
+    );
     process.exit(1);
   }
 }
@@ -89,6 +123,11 @@ export function validateFeatureFlagCompatibility(config: WrapperConfig): void {
     process.exit(1);
   }
 
+  if (config.verifySbxEgress && config.containerRuntime !== 'sbx') {
+    logger.error('❌ --verify-sbx-egress requires --container-runtime sbx.');
+    process.exit(1);
+  }
+
   // Warn if --env-all is used
   if (config.envAll) {
     logger.warn('⚠️  Using --env-all: All host environment variables will be passed to container');
@@ -109,11 +148,13 @@ export function validateFeatureFlagCompatibility(config: WrapperConfig): void {
       logger.error('   The DoH proxy needs direct external connectivity, which the internal network does not provide.');
       process.exit(1);
     }
-    if (config.enableHostAccess) {
-      logger.error('❌ --network-isolation is not supported with --enable-host-access.');
-      logger.error('   Host access relies on host-level iptables, which network-isolation mode does not configure.');
-      process.exit(1);
-    }
+    // --enable-host-access is intentionally allowed with --network-isolation:
+    // in topology mode the agent is on an internal Docker network with no direct
+    // host route, so no host-level iptables are configured for host access.
+    // Instead, trusted services are reachable via topology peers
+    // (--topology-attach) attached to awf-net, and --enable-host-access drives
+    // Squid port ACLs and the hosts-file entry for host.docker.internal that
+    // make those peers discoverable.
   } else if (config.topologyAttach && config.topologyAttach.length > 0) {
     logger.error('❌ --topology-attach requires --network-isolation.');
     logger.error('   Trusted containers can only be attached to the internal topology network in network-isolation mode.');

@@ -7,12 +7,18 @@ on:
   workflow_dispatch:
 
 permissions:
+  copilot-requests: write
   contents: read
   issues: read
   pull-requests: read
 
 max-turns: 10
 max-ai-credits: 1000
+
+engine:
+  id: copilot
+  version: 1.0.101
+  checksums-sha256: 018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be
 
 jobs:
   fetch-awf-issues:
@@ -24,7 +30,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_AW_CROSS_REPO_PAT }}
         run: |
-          mkdir -p "${{ runner.temp }}/awf-data"
+          mkdir -p "$RUNNER_TEMP/awf-data"
           gh api graphql -f query='
             query {
               repository(owner: "github", name: "gh-aw") {
@@ -41,21 +47,19 @@ jobs:
                 }
               }
             }
-          ' > "${{ runner.temp }}/awf-data/awf-issues.json"
-      - uses: actions/upload-artifact@v7.0.1
+          ' > "$RUNNER_TEMP/awf-data/awf-issues.json"
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: awf-issues-${{ github.run_id }}
           path: ${{ runner.temp }}/awf-data/awf-issues.json
           retention-days: 1
-
-if: needs['fetch-awf-issues'].result == 'success'
 
 sandbox:
   agent:
     id: awf
 
 steps:
-  - uses: actions/download-artifact@v8.0.1
+  - uses: actions/download-artifact@v8.0.2
     with:
       name: awf-issues-${{ github.run_id }}
       path: /tmp/gh-aw/data
@@ -67,6 +71,7 @@ safe-outputs:
   create-issue:
     max: 10
     labels: [awf-triage]
+    require-temporary-id: true
   add-comment:
     max: 10
     target: "*"
@@ -95,14 +100,12 @@ For each **unprocessed** issue:
    - Title: `[awf] <component>: <summary>`
    - Body: **Problem**, **Context** (link to original), **Root Cause**, **Proposed Solution** — keep to 200 words maximum
    - Labels: `awf-triage`
+   - A unique temporary ID such as `aw_track1`
 
 2. **Comment on the original `github/gh-aw` issue** linking to the newly created tracking issue. Use this exact format:
-   > 🔗 AWF tracking issue: https://github.com/github/gh-aw-firewall/issues/{NUMBER}
+   > 🔗 AWF tracking issue: #aw_track1
 
-   `create_issue` may return a reference like `github/gh-aw-firewall#2159`. Extract only the trailing digits before composing the URL.
-   - Valid: `https://github.com/github/gh-aw-firewall/issues/2159`
-   - Invalid: `https://github.com/github/gh-aw-firewall/issues/github/gh-aw-firewall#2159`
-   - Invalid: `https://github.com/github/gh-aw-firewall/issues/#2159`
+   Use the same temporary ID as the tracking issue. The safe-output processor will resolve it to a clickable cross-repository reference such as `github/gh-aw-firewall#2159`; do not construct the issue URL yourself.
 
    Use the `add_comment` safe output tool with `repo: "github/gh-aw"` and the original issue number.
 

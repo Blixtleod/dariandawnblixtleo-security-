@@ -2,7 +2,7 @@
  * Error-path and uncovered-branch coverage for artifact-preservation.ts.
  *
  * Targets the following uncovered lines identified in the coverage report:
- *   21  – catch block in preserveIptablesAudit (fs.copyFileSync throws)
+ *   preserveIptablesAudit – safe destination open failure
  *   62  – catch block in preserveDirectory when runtimeDir chmod fails
  *   78  – catch block in preserveDirectory when no-runtimeDir renameSync fails
  *  101  – catch block for agent-logs renameSync in preserveCleanupArtifacts
@@ -23,6 +23,11 @@ jest.mock('./artifact-permissions', () => {
   };
 });
 
+jest.mock('./resolved-config-artifact', () => ({
+  ...jest.requireActual('./resolved-config-artifact'),
+  openArtifactDirectory: jest.fn(jest.requireActual('./resolved-config-artifact').openArtifactDirectory),
+}));
+
 // Wrap the fs methods we need to control with jest.fn() so individual tests
 // can inject one-shot errors without using jest.spyOn (which fails on non-
 // configurable properties in Jest's module sandbox).
@@ -41,7 +46,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { fixArtifactPermissionsForRootless } from './artifact-permissions';
+import { logger } from './logger';
+import { openArtifactDirectory } from './resolved-config-artifact';
+import { resolveEnclavePaths } from './enclave/paths';
 import { mockExecaSync } from './test-helpers/mock-execa.test-utils';
+import { expectPreserveCleanupDockerRun } from './test-helpers/docker-test-fixtures.test-utils';
 import {
   preserveIptablesAudit,
   preserveCleanupArtifacts,
@@ -76,7 +85,41 @@ describe('artifact-preservation – error paths', () => {
   // ─── preserveIptablesAudit ──────────────────────────────────────────────
 
   describe('preserveIptablesAudit', () => {
-    it('does not throw when fs.copyFileSync errors (line 21)', () => {
+    const linuxIt = process.platform === 'linux' ? it : it.skip;
+
+    linuxIt.each(['iptables-audit.txt', 'enclave.jsonl', 'runtime-telemetry.jsonl', 'enclave-host-executor.jsonl'])(
+      'retains incomplete status when %s fails but other audit copies succeed',
+      (failedFile) => {
+        const workDir = makeTempDir('awf-audit-');
+        try {
+          const initSignalDir = path.join(workDir, 'init-signal');
+          realFs.mkdirSync(initSignalDir);
+          realFs.writeFileSync(path.join(initSignalDir, 'iptables-audit.txt'), 'rules');
+          realFs.mkdirSync(resolveEnclavePaths(workDir).root, { recursive: true });
+          const auditDir = path.join(workDir, 'audit');
+          realFs.mkdirSync(auditDir);
+          if (failedFile === 'iptables-audit.txt') {
+            realFs.writeFileSync(path.join(auditDir, failedFile), 'existing rules');
+          }
+          mockExecaSync.mockImplementation((_command, args) => {
+            if (args[1].endsWith(`/${failedFile}`) || args[1].endsWith('/sessions')) {
+              return { exitCode: 1, stdout: '', stderr: 'not available' };
+            }
+            realFs.writeFileSync(args[2], 'audit', {
+              mode: args[1].endsWith('/enclave-host-executor.jsonl') ? 0o600 : 0o644,
+            });
+            return { exitCode: 0, stdout: '', stderr: '' };
+          });
+
+          expect(preserveIptablesAudit(workDir, auditDir)).toBe(false);
+          expect(mockExecaSync).toHaveBeenCalledTimes(4);
+        } finally {
+          realFs.rmSync(workDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it('reports incomplete preservation when safe destination open fails', () => {
       const workDir = makeTempDir('awf-audit-');
       try {
         const initSignalDir = path.join(workDir, 'init-signal');
@@ -86,11 +129,12 @@ describe('artifact-preservation – error paths', () => {
         const auditDir = path.join(workDir, 'audit');
         realFs.mkdirSync(auditDir);
 
-        mockCopyFileSync.mockImplementationOnce(() => {
-          throw new Error('ENOSPC: no space left on device');
+        jest.mocked(openArtifactDirectory).mockImplementationOnce(() => {
+          throw new Error('EACCES: permission denied');
         });
 
-        expect(() => preserveIptablesAudit(workDir, auditDir)).not.toThrow();
+        expect(preserveIptablesAudit(workDir, auditDir)).toBe(false);
+        expect(fs.existsSync(path.join(auditDir, 'iptables-audit.txt'))).toBe(false);
       } finally {
         realFs.rmSync(workDir, { recursive: true, force: true });
       }
@@ -125,21 +169,89 @@ describe('artifact-preservation – error paths', () => {
       }
     });
 
-    it('does not throw when runtimeDir chmod fails (line 62)', () => {
-      // proxyLogsDir squid-logs uses runtimeDirMustExist:false → chmod always called.
+    it('still reports squid logs as preserved when the post-rename chmod is denied', () => {
+      const workDir = makeTempDir();
+      const timestamp = path.basename(workDir).replace('awf-', '');
+      const destination = path.join(os.tmpdir(), `squid-logs-${timestamp}`);
+      const infoSpy = jest.spyOn(logger, 'info').mockImplementation(() => {});
+      const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const squidLogsDir = path.join(workDir, 'squid-logs');
+        realFs.mkdirSync(squidLogsDir);
+        realFs.writeFileSync(path.join(squidLogsDir, 'access.log'), 'log line');
+
+        mockExecaSync.mockImplementationOnce(() => {
+          throw Object.assign(new Error('Command failed with exit code 1: chmod -R a+rX'), {
+            stderr: `chmod: changing permissions of '${destination}': Operation not permitted`,
+            exitCode: 1,
+          });
+        });
+
+        expect(() => preserveCleanupArtifacts(workDir)).not.toThrow();
+
+        expect(realFs.existsSync(path.join(destination, 'access.log'))).toBe(true);
+        expect(infoSpy).toHaveBeenCalledWith(
+          expect.stringContaining(`Squid logs preserved at: ${destination}`),
+        );
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        infoSpy.mockRestore();
+        warnSpy.mockRestore();
+        realFs.rmSync(workDir, { recursive: true, force: true });
+        realFs.rmSync(destination, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps the primary failure as the last visible diagnostic when runtimeDir chmod is denied', () => {
+      // proxyLogsDir squid-logs repairs the shared root before inspecting direct files.
       // With no api-proxy-logs or cli-proxy-logs subdirs, squid-logs chmod is first.
       const externalDir = makeTempDir();
       const workDir = makeTempDir();
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
       try {
         const proxyLogsDir = path.join(externalDir, 'proxy-logs');
         realFs.mkdirSync(proxyLogsDir);
 
         mockExecaSync.mockImplementationOnce(() => {
-          throw new Error('chmod: operation not permitted');
+          throw Object.assign(new Error('Command failed with exit code 1: chmod -R a+rX'), {
+            stderr: `chmod: changing permissions of '${proxyLogsDir}': Operation not permitted`,
+            exitCode: 1,
+          });
         });
 
+        logger.error('Fatal error: primary topology startup failure');
         expect(() => preserveCleanupArtifacts(workDir, { proxyLogsDir })).not.toThrow();
+        expect(errorSpy.mock.calls[errorSpy.mock.calls.length - 1]?.[0]).toEqual(
+          expect.stringContaining('[ERROR] Fatal error: primary topology startup failure'),
+        );
+        expect(errorSpy.mock.calls.flat().join('\n')).not.toContain(
+          'Could not fix squid log permissions',
+        );
       } finally {
+        errorSpy.mockRestore();
+        realFs.rmSync(externalDir, { recursive: true, force: true });
+        realFs.rmSync(workDir, { recursive: true, force: true });
+      }
+    });
+
+    it('warns when runtimeDir chmod fails unexpectedly', () => {
+      const externalDir = makeTempDir();
+      const workDir = makeTempDir();
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const proxyLogsDir = path.join(externalDir, 'proxy-logs');
+        realFs.mkdirSync(proxyLogsDir);
+        mockExecaSync.mockImplementationOnce(() => {
+          throw new Error('chmod: input/output error');
+        });
+
+        preserveCleanupArtifacts(workDir, { proxyLogsDir });
+
+        expect(errorSpy.mock.calls.flat().join('\n')).toContain(
+          '[WARN] Could not fix squid log permissions:',
+        );
+      } finally {
+        errorSpy.mockRestore();
         realFs.rmSync(externalDir, { recursive: true, force: true });
         realFs.rmSync(workDir, { recursive: true, force: true });
       }
@@ -180,30 +292,46 @@ describe('artifact-preservation – error paths', () => {
       }
     });
 
+    it('keeps the primary failure as the last visible diagnostic when auditDir chmod is denied', () => {
+      const auditDir = makeTempDir('awf-audit-');
+      const workDir = makeTempDir();
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        getuidSpy = jest.spyOn(process, 'getuid').mockReturnValue(0);
+        mockExecaSync.mockImplementationOnce(() => {
+          throw Object.assign(new Error('Command failed with EACCES: chmod -R a+rX'), {
+            code: 'EACCES',
+          });
+        });
+
+        logger.error('Fatal error: primary topology startup failure');
+        expect(() => preserveCleanupArtifacts(workDir, { auditDir })).not.toThrow();
+        expect(errorSpy.mock.calls[errorSpy.mock.calls.length - 1]?.[0]).toEqual(
+          expect.stringContaining('[ERROR] Fatal error: primary topology startup failure'),
+        );
+        expect(errorSpy.mock.calls.flat().join('\n')).not.toContain(
+          'Could not fix audit dir permissions as non-root user',
+        );
+      } finally {
+        errorSpy.mockRestore();
+        realFs.rmSync(auditDir, { recursive: true, force: true });
+        realFs.rmSync(workDir, { recursive: true, force: true });
+      }
+    });
+
     it('runs rootless permission repair with translated mount paths', () => {
       const auditDir = makeTempDir('awf-audit-');
       const workDir = makeTempDir();
       try {
         getuidSpy = jest.spyOn(process, 'getuid').mockReturnValue(1001);
-        expect(() => preserveCleanupArtifacts(workDir, {
+        const options = {
           auditDir,
           dockerHostPathPrefix: '/host',
           imageRegistry: 'ghcr.io/github/gh-aw-firewall',
           imageTag: 'latest',
-        })).not.toThrow();
-
-        expect(mockExecaSync).toHaveBeenCalledWith(
-          'docker',
-          expect.arrayContaining([
-            'run',
-            '--pull',
-            'never',
-            '-v',
-            `/host${path.resolve(auditDir)}:/fix:rw`,
-            'ghcr.io/github/gh-aw-firewall/agent:latest',
-          ]),
-          expect.objectContaining({ reject: false }),
-        );
+        };
+        expect(() => preserveCleanupArtifacts(workDir, options)).not.toThrow();
+        expectPreserveCleanupDockerRun(mockExecaSync, options);
       } finally {
         realFs.rmSync(auditDir, { recursive: true, force: true });
         realFs.rmSync(workDir, { recursive: true, force: true });
@@ -365,6 +493,8 @@ describe('artifact-preservation – error paths', () => {
           'ghcr.io/github/gh-aw-firewall',
           'latest',
           'act',
+          undefined,
+          undefined,
         );
         expect(chrootHomeRemovalAttempts).toBe(2);
         expect(realFs.existsSync(chrootHomeDir)).toBe(false);

@@ -12,8 +12,17 @@
 const { createOpenAIAdapter } = require('./openai');
 const { createAnthropicAdapter } = require('./anthropic');
 const { createCopilotAdapter } = require('./copilot');
-const { createGeminiAdapter } = require('./gemini');
-const { createVertexAdapter } = require('./vertex');
+const { GOOGLE_PROVIDER_ADAPTER_FACTORIES } = require('./google-adapter');
+const { createFoundryAdapter } = require('./foundry');
+
+const PROVIDER_ADAPTER_FACTORIES = [
+  [createOpenAIAdapter, 'openaiBodyTransform'],
+  [createAnthropicAdapter, 'anthropicBodyTransform'],
+  [createCopilotAdapter, 'copilotBodyTransform'],
+  [GOOGLE_PROVIDER_ADAPTER_FACTORIES.gemini, 'geminiBodyTransform'],
+  [GOOGLE_PROVIDER_ADAPTER_FACTORIES.vertex, 'vertexBodyTransform'],
+  [createFoundryAdapter, 'foundryBodyTransform'],
+];
 
 /**
  * @typedef {Object} ProbeConfig
@@ -32,6 +41,8 @@ const { createVertexAdapter } = require('./vertex');
  * @property {string} url - URL to fetch
  * @property {{ method: string, headers: Record<string,string> }} opts - Request options
  * @property {string} cacheKey - Key in cachedModels to store the result
+ * @property {string} [modelMetadataFormat] - Provider-specific response format
+ * @property {string} [apiVersion] - API version used to obtain model metadata
  */
 
 /**
@@ -73,14 +84,20 @@ const { createVertexAdapter } = require('./vertex');
  * @property {boolean} participatesInValidation - Whether counted in the startup latch
  *
  * @property {() => boolean} isEnabled - Whether this provider is configured (has credentials)
+ * @property {(req: import('http').IncomingMessage) => boolean} [isRequestAllowed] - Optional inference-route authorization before credential acquisition
  * @property {(req?: import('http').IncomingMessage) => string} getTargetHost - Upstream hostname
  * @property {(req?: import('http').IncomingMessage) => string} getBasePath - Base path prefix
- * @property {(req: import('http').IncomingMessage) => Record<string,string>} getAuthHeaders - Auth headers
+ * @property {(req: import('http').IncomingMessage) => Record<string,string>|Promise<Record<string,string>>} getAuthHeaders - Auth headers (renewable auth is asynchronous)
+ * @property {boolean} [renewableAuth] - Resolve authentication at each upstream attempt; WebSockets are unsupported
+ * @property {() => boolean} [isReady] - Broker-only passive readiness; never performs token acquisition
+ * @property {(success: boolean) => void} [recordAuthReadiness] - Record startup credential validation outcomes
+ * @property {() => void} [shutdown] - Dispose of renewable credentials
+ * @property {() => (((request: object) => Record<string,string>)|null)} [getRequestSigner] - Optional final-request signer
  * @property {((url: string) => string) | undefined} transformRequestUrl - Optional URL transform
  * @property {() => ((body: Buffer) => Buffer|null)|null} getBodyTransform - Optional body transform
  *
- * @property {() => ProbeConfig|SkipProbeConfig|null} getValidationProbe - Startup validation probe
- * @property {() => ModelsFetchConfig|null} getModelsFetchConfig - Startup model fetch config
+ * @property {() => ProbeConfig|SkipProbeConfig|null|Promise<ProbeConfig|null>} getValidationProbe - Startup validation probe
+ * @property {() => ModelsFetchConfig|null|Promise<ModelsFetchConfig|null>} getModelsFetchConfig - Startup model fetch config
  * @property {() => ReflectionInfo} getReflectionInfo - Reflection endpoint metadata
  * @property {() => UnconfiguredResponse} [getUnconfiguredResponse] - Response when not configured (alwaysBind adapters)
  * @property {() => UnconfiguredResponse} [getUnconfiguredHealthResponse] - /health response when not configured
@@ -93,18 +110,13 @@ const { createVertexAdapter } = require('./vertex');
  * which providers appear in /reflect and models.json output.
  *
  * @param {Record<string, string|undefined>} env - Environment variables (typically process.env)
- * @param {{ openaiBodyTransform, anthropicBodyTransform, copilotBodyTransform, geminiBodyTransform, vertexBodyTransform }} deps
+ * @param {{ openaiBodyTransform, anthropicBodyTransform, copilotBodyTransform, geminiBodyTransform, vertexBodyTransform, foundryBodyTransform }} deps
  *   Body-transform functions produced by server.js (to avoid circular dependencies).
  * @returns {ProviderAdapter[]}
  */
 function createAllAdapters(env, deps = {}) {
-  const openai    = createOpenAIAdapter(env,    { bodyTransform: deps.openaiBodyTransform    || null });
-  const anthropic = createAnthropicAdapter(env, { bodyTransform: deps.anthropicBodyTransform || null });
-  const copilot   = createCopilotAdapter(env,   { bodyTransform: deps.copilotBodyTransform   || null });
-  const gemini    = createGeminiAdapter(env,    { bodyTransform: deps.geminiBodyTransform    || null });
-  const vertex    = createVertexAdapter(env,    { bodyTransform: deps.vertexBodyTransform    || null });
-
-  return [openai, anthropic, copilot, gemini, vertex];
+  return PROVIDER_ADAPTER_FACTORIES.map(([createAdapter, bodyTransformKey]) =>
+    createAdapter(env, { bodyTransform: deps[bodyTransformKey] || null }));
 }
 
 module.exports = {

@@ -8,7 +8,7 @@ jest.mock('execa', () => require('../test-helpers/mock-execa.test-utils').execaM
 const { getConfig } = useAgentVolumesTestConfig();
 
 describe('agent service', () => {
-  it('should mount workspace directory under /host', () => {
+  it('should keep the workspace writable while protecting the running AWF runtime', () => {
     const result = generateDockerCompose(getConfig(), mockNetworkConfig);
     const agent = result.services.agent;
     const volumes = agent.volumes as string[];
@@ -19,6 +19,12 @@ describe('agent service', () => {
   });
 
   describe('containerWorkDir option', () => {
+    it('never remounts the host temporary root as a working directory', () => {
+      const result = generateDockerCompose({ ...getConfig(), containerWorkDir: '/tmp/' }, mockNetworkConfig);
+      const volumes = result.services.agent.volumes as string[];
+      expect(volumes.some((volume) => volume.startsWith('/tmp:'))).toBe(false);
+    });
+
     it('should not set working_dir when containerWorkDir is not specified', () => {
       const result = generateDockerCompose(getConfig(), mockNetworkConfig);
 

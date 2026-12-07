@@ -1,0 +1,826 @@
+# Grype vulnerability scanner configuration for gh-aw-firewall container images.
+#
+# This file is mounted into the grype container by the supply-chain-scan workflow
+# so that known-accepted / unresolvable findings do not block every PR.
+#
+# Each entry must include a justification comment explaining:
+#   1. Why the finding cannot be fixed in the image layer we control.
+#   2. What the risk acceptance decision is and who should revisit it.
+#
+# Format reference: https://github.com/anchore/grype?tab=readme-ov-file#configuration
+
+ignore:
+  # ── Go stdlib and BusyBox findings in Alpine's docker-cli base ───────────────
+  #
+  # Alpine's current stable docker-cli package embeds Go 1.26.3 and BusyBox
+  # 1.37.0-r31. These findings are reported by the vulnerability database before
+  # fixes are available in the pinned Alpine 3.24 packages. The enclave MCP
+  # server uses docker only with its local Unix socket and does not expose
+  # BusyBox utilities or the affected remote/network code paths to callers.
+  # Revisit these exceptions when Alpine publishes fixed v3.24 packages.
+  - vulnerability: GO-2026-6218
+    package:
+      name: stdlib
+      version: "go1.26.3"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-5856
+    package:
+      name: stdlib
+      version: "go1.26.3"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-5039
+    package:
+      name: stdlib
+      version: "go1.26.3"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: CVE-2025-60876
+    package:
+      name: busybox
+      version: "1.37.0-r31"
+      type: apk
+  - vulnerability: CVE-2025-60876
+    package:
+      name: busybox-binsh
+      version: "1.37.0-r31"
+      type: apk
+  - vulnerability: CVE-2025-60876
+    package:
+      name: ssl_client
+      version: "1.37.0-r31"
+      type: apk
+
+  # ── Go 1.26.8 stdlib findings in Alpine's docker-cli ───────────────────────
+  #
+  # The Alpine 3.24 docker-cli package embeds Go 1.26.8 and currently reports
+  # these findings with fixes in Go 1.26.9 / 1.27.2. The enclave MCP server
+  # invokes docker only through its local Unix socket using fixed lifecycle
+  # commands; it does not expose a Docker API listener or allow callers to
+  # supply arbitrary Docker CLI arguments. Revisit these exceptions when Alpine
+  # publishes a v3.24 docker-cli package built with a fixed Go release.
+  - vulnerability: GO-2026-6603
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6604
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6605
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6607
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6608
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6610
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6611
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6612
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6613
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6617
+    package:
+      name: stdlib
+      version: "go1.26.8"
+      type: go-module
+      location: "/usr/bin/docker"
+
+  # ── Node.js 22.23.2 Permission Model false positive ───────────────────────────
+  #
+  # CVE-2026-58043 (Node.js Permission Model path matching, HIGH):
+  #   Grype reports this against Node.js 22.23.2 because its advisory record has
+  #   no affected-version bounds. It also reports the finding against the patched
+  #   24.18.1 and 26.5.1 security releases.
+  #
+  #   Node.js 22.23.2 is the official July 29, 2026 security release for the 22.x
+  #   line. The Node.js security announcement lists CVE-2026-58043 among the
+  #   issues fixed by the newly available 22.x, 24.x, and 26.x updates:
+  #   https://nodejs.org/en/blog/vulnerability/july-2026-security-releases
+  #
+  #   Defense in depth: the vulnerable code is only active under Node's
+  #   experimental `--permission` model. AWF does not invoke Node with
+  #   `--permission`, `--allow-fs-read`, or `--allow-fs-write`; filesystem
+  #   isolation is enforced by the container/chroot and bind-mount policy.
+  #
+  #   This exception is scoped to the patched Node.js 22.23.2 binary only. Delete
+  #   it once Grype publishes corrected affected-version metadata.
+  - vulnerability: CVE-2026-58043
+    package:
+      name: node
+      version: "22.23.2"
+      type: binary
+  - vulnerability: CVE-2026-58043
+    package:
+      name: node
+      version: "24.18.1"
+      type: binary
+
+  # ── SQLite 3.53.4-r0 in Python Alpine v3.24 ────────────────────────────────
+  #
+  # Alpine v3.24 currently publishes sqlite-libs 3.53.4-r0; the FTS5/session
+  # fixes require SQLite 3.54.0 or later, and apk upgrade cannot remediate the
+  # pinned stable repository. FTS5 is reachable through Python's sqlite3 module,
+  # so these findings are not considered unreachable. The enclave-script image
+  # is single-use, has no network, and runs read-only under seccomp; accept this
+  # bounded exposure temporarily rather than ship a modified SQLite build.
+  # CVE-2026-119586 affects the sqlite3 CLI's .recover command; that CLI is not
+  # present in this image. Revisit with the enclave maintainers when Alpine
+  # publishes a fixed v3.24 package, then remove these version-scoped entries.
+  - vulnerability: CVE-2026-119373
+    package:
+      name: sqlite-libs
+      version: "3.53.4-r0"
+      type: apk
+  - vulnerability: CVE-2026-119374
+    package:
+      name: sqlite-libs
+      version: "3.53.4-r0"
+      type: apk
+  - vulnerability: CVE-2026-119379
+    package:
+      name: sqlite-libs
+      version: "3.53.4-r0"
+      type: apk
+  - vulnerability: CVE-2026-119586
+    package:
+      name: sqlite-libs
+      version: "3.53.4-r0"
+      type: apk
+
+  # ── CPython 3.14.7 corrected affected-version metadata ──────────────────────
+  #
+  # The Python CNA records for these findings mark 3.14.0 through 3.14.6 as
+  # affected and 3.14.7 as fixed. Grype v0.116.0 instead reports 3.14.7 as
+  # vulnerable and lists only 3.15 prereleases as fixes. Keep these exceptions
+  # scoped to the patched 3.14.7 binary and remove them after Grype corrects its
+  # affected-version ranges.
+  - vulnerability: CVE-2026-11940
+    package:
+      name: python
+      version: "3.14.7"
+      type: binary
+  - vulnerability: CVE-2026-15308
+    package:
+      name: python
+      version: "3.14.7"
+      type: binary
+  - vulnerability: CVE-2026-11972
+    package:
+      name: python
+      version: "3.14.7"
+      type: binary
+
+  # CVE-2026-119586 affects the SQLite CLI's `.recover` output, not sqlite-libs.
+  # The enclave-script image uses sqlite-libs only for Python's optional sqlite3
+  # module and asserts that the sqlite3 CLI is absent. Revisit if that CLI is added.
+  - vulnerability: CVE-2026-119586
+    package:
+      name: sqlite-libs
+      version: "3.54.1-r0"
+      type: apk
+
+  # ── OpenSSL 3.5.9 Alpine backport exceptions ────────────────────────────────
+  #
+  # Grype v0.116.0 still matches OpenSSL's upstream <3.5.10 range against Alpine's
+  # 3.5.9-r0/r1 packages. Alpine's security tracker marks 3.5.9-r1 fixed for
+  # these advisories; accept only these exact package/CVE/version combinations
+  # until Grype recognizes Alpine's backport.
+  - vulnerability: CVE-2026-95692
+    package:
+      name: libcrypto3
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-95692
+    package:
+      name: libssl3
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-95692
+    package:
+      name: openssl
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-107496
+    package:
+      name: libcrypto3
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-107496
+    package:
+      name: libssl3
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-107496
+    package:
+      name: openssl
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-95691
+    package:
+      name: libcrypto3
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-95691
+    package:
+      name: libssl3
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-95691
+    package:
+      name: openssl
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-88823
+    package:
+      name: libcrypto3
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-88823
+    package:
+      name: libssl3
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-88823
+    package:
+      name: openssl
+      version: "3.5.9-r0"
+      type: apk
+  - vulnerability: CVE-2026-95692
+    package:
+      name: libcrypto3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-95692
+    package:
+      name: libssl3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-95692
+    package:
+      name: openssl
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-107496
+    package:
+      name: libcrypto3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-107496
+    package:
+      name: libssl3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-107496
+    package:
+      name: openssl
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-95691
+    package:
+      name: libcrypto3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-95691
+    package:
+      name: libssl3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-95691
+    package:
+      name: openssl
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-88823
+    package:
+      name: libcrypto3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-88823
+    package:
+      name: libssl3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-88823
+    package:
+      name: openssl
+      version: "3.5.9-r1"
+      type: apk
+
+  # ── OpenSSL 3.5.9-r1/r2 findings awaiting the 3.5.10 release ────────────────
+  #
+  # OpenSSL has published fixes for these advisories in 3.5.10, but that release
+  # is not available in Alpine 3.24 yet. AWF's container services do not expose
+  # the affected QUIC, DANE, CMS/CRL, or PEM-processing paths to untrusted input.
+  # Accept these exact findings until Alpine publishes the fixed package, then
+  # remove the exceptions and rebuild. Supply-chain maintainers should revisit.
+  - vulnerability: CVE-2026-124709
+    package:
+      name: libcrypto3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-124709
+    package:
+      name: libssl3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-124709
+    package:
+      name: openssl
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-107494
+    package:
+      name: libcrypto3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-107494
+    package:
+      name: libssl3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-107494
+    package:
+      name: openssl
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-121482
+    package:
+      name: libcrypto3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-121482
+    package:
+      name: libssl3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-121482
+    package:
+      name: openssl
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-84786
+    package:
+      name: libcrypto3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-84786
+    package:
+      name: libssl3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-84786
+    package:
+      name: openssl
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-107493
+    package:
+      name: libcrypto3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-107493
+    package:
+      name: libssl3
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-107493
+    package:
+      name: openssl
+      version: "3.5.9-r1"
+      type: apk
+  - vulnerability: CVE-2026-124709
+    package:
+      name: libcrypto3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-124709
+    package:
+      name: libssl3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-124709
+    package:
+      name: openssl
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-107494
+    package:
+      name: libcrypto3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-107494
+    package:
+      name: libssl3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-107494
+    package:
+      name: openssl
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-121482
+    package:
+      name: libcrypto3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-121482
+    package:
+      name: libssl3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-121482
+    package:
+      name: openssl
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-84786
+    package:
+      name: libcrypto3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-84786
+    package:
+      name: libssl3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-84786
+    package:
+      name: openssl
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-107493
+    package:
+      name: libcrypto3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-107493
+    package:
+      name: libssl3
+      version: "3.5.9-r2"
+      type: apk
+  - vulnerability: CVE-2026-107493
+    package:
+      name: openssl
+      version: "3.5.9-r2"
+      type: apk
+
+  # ── Withdrawn picomatch advisory still present in Grype's database ───────────
+  #
+  # GitHub withdrew GHSA-fc5q-39xc-vjpf on 2026-11-18, but Grype v0.116.0 still
+  # reports picomatch 4.0.5 as HIGH. The same advisory is temporarily accepted by
+  # the time-bounded npm audit allowlist; keep this Grype exception scoped to the
+  # exact version and remove it when the scanner database drops the withdrawn
+  # record. Supply-chain maintainers should revisit this exception at that point.
+  - vulnerability: GHSA-fc5q-39xc-vjpf
+    package:
+      name: picomatch
+      version: "4.0.5"
+      type: npm
+
+  # ── stdlib@go1.26.3 embedded in Alpine docker-cli ───────────────────────────
+  #
+  # GO-2026-5037 (crypto/x509 VerifyHostname quadratic processing, HIGH):
+  #   A certificate with many DNS SAN entries can make hostname verification
+  #   disproportionately expensive.
+  #
+  #   Risk acceptance — NOT REACHABLE in this image:
+  #     The enclave MCP server invokes /usr/bin/docker only through the local
+  #     Docker Unix socket. It never configures a TCP/TLS Docker endpoint, so the
+  #     affected x509 hostname-verification path cannot execute.
+  #
+  #   No fixed Alpine package is available today: docker-cli 29.5.3-r0 is the
+  #   latest alpine3.24 package and was built with Go 1.26.3. Revisit when Alpine
+  #   publishes a docker-cli build using Go >= 1.26.6.
+  - vulnerability: GO-2026-5037
+    package:
+      name: stdlib
+      version: "go1.26.3"
+      type: go-module
+      location: "/usr/bin/docker"
+  # GO-2026-5026, GO-2026-5942, GO-2026-6090, and GO-2026-5972 affect
+  # hostname normalization, DNS resource parsing, TLS server handshakes, and
+  # ASN.1 parsing respectively. None are reachable in the enclave MCP server:
+  # /usr/bin/docker is invoked only against the mounted local Unix socket, so
+  # it performs no DNS lookup, TLS handshake, certificate parsing, or remote
+  # hostname authorization. Keep these exceptions scoped to Alpine's
+  # docker-cli binary and remove them with the GO-2026-5037 exception once
+  # Alpine publishes docker-cli built with Go >= 1.26.6.
+  - vulnerability: GO-2026-5026
+    package:
+      name: stdlib
+      version: "go1.26.3"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-5942
+    package:
+      name: stdlib
+      version: "go1.26.3"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-6090
+    package:
+      name: stdlib
+      version: "go1.26.3"
+      type: go-module
+      location: "/usr/bin/docker"
+  - vulnerability: GO-2026-5972
+    package:
+      name: stdlib
+      version: "go1.26.3"
+      type: go-module
+      location: "/usr/bin/docker"
+
+  # ── Alpine docker-cli 29.5.3 CopyEscape ──────────────────────────────────────
+  #
+  # CVE-2026-17106 (Docker CLI archive extraction path escape, HIGH):
+  #   A malicious container can race `docker cp` archive creation so that the
+  #   CLI follows an attacker-controlled symlink while extracting onto the host.
+  #
+  #   Risk acceptance — NOT REACHABLE in the enclave MCP server:
+  #     The server invokes a fixed set of Docker lifecycle commands (`run`,
+  #     `rm`, `ps`, `inspect`, `network inspect`, and `info`). It never invokes
+  #     `docker cp` or any other Docker archive extraction command, and callers
+  #     cannot supply arbitrary Docker CLI arguments.
+  #
+  #   No fixed Alpine 3.24 package is available today: docker-cli 29.5.3-r1 is
+  #   current in v3.24/community. Alpine edge has 29.7.2-r0, but mixing an
+  #   unpinned rolling repository into the stable runtime would weaken build
+  #   reproducibility. Revisit when Alpine backports docker-cli >= 29.7.2 to
+  #   v3.24, then rebuild the image and delete this version-scoped exception.
+  #   Advisory: https://security.alpinelinux.org/vuln/CVE-2026-17106
+  - vulnerability: CVE-2026-17106
+    package:
+      name: docker-cli
+      version: "29.5.3-r1"
+      type: apk
+
+  # ── Alpine zlib 1.3.2-r0 in enclave images ─────────────────────────────────
+  #
+  # CVE-2026-85091 (zlib, HIGH):
+  #   Alpine 3.22, 3.23, and 3.24 currently ship only zlib 1.3.2-r0, so
+  #   `apk upgrade` cannot remediate this finding in the pinned stable bases.
+  #
+  #   Risk acceptance — NOT REACHABLE in the enclave MCP server:
+  #     The server runs a JSON/stdio MCP control plane and invokes Docker through
+  #     a local Unix socket. Its sources do not import Node's `zlib` module or
+  #     expose compressed request/body handling to callers.
+  #
+  #   Revisit this exception when Alpine publishes a fixed stable zlib package
+  #   or an official Node alpine image based on a stable Alpine release with the
+  #   fix becomes available.
+  - vulnerability: CVE-2026-85091
+    package:
+      name: zlib
+      version: "1.3.2-r0"
+      type: apk
+  # zlib 1.3.2-r1 is Alpine's fixed package: the v3.24 security database
+  # (https://secdb.alpinelinux.org/v3.24/main.json) lists CVE-2026-85091 under
+  # secfixes "1.3.2-r1", and `apk upgrade` installs it in the enclave image.
+  # Grype v0.116.0 still reports 1.3.2-r1 as vulnerable with no fixed version,
+  # so this false positive is scoped to the patched revision only. Delete it
+  # once Grype's database records 1.3.2-r1 as fixed.
+  - vulnerability: CVE-2026-85091
+    package:
+      name: zlib
+      version: "1.3.2-r1"
+      type: apk
+
+  # ── SQLite 3.53.4-r0 in the enclave-script Python base ─────────────────────
+  #
+  # Alpine v3.24 has no fixed sqlite-libs package yet; the PR scan's Grype
+  # findings list no fixed versions. CVE-2026-119586 affects the SQLite CLI,
+  # which is not installed. The enclave-script entrypoint does not use SQLite;
+  # its user-supplied scripts already run with the same restricted, disposable,
+  # no-network privileges that a SQLite exploit would obtain. Keep these
+  # exceptions scoped to this exact package version and remove them when Alpine
+  # publishes a fixed v3.24 package.
+  - vulnerability: CVE-2026-119586
+    package:
+      name: sqlite-libs
+      version: "3.53.4-r0"
+      type: apk
+  - vulnerability: CVE-2026-119374
+    package:
+      name: sqlite-libs
+      version: "3.53.4-r0"
+      type: apk
+  - vulnerability: CVE-2026-119379
+    package:
+      name: sqlite-libs
+      version: "3.53.4-r0"
+      type: apk
+  - vulnerability: CVE-2026-119373
+    package:
+      name: sqlite-libs
+      version: "3.53.4-r0"
+      type: apk
+
+  # ── stdlib@go1.24.6 embedded in gosu binary ──────────────────────────────────
+  #
+  # GO-2026-4337 (stdlib go1.24.6 -> 1.24.13 / 1.25.7 / 1.26.0-rc.3, CRITICAL):
+  #   During TLS session resumption, changes to ClientCAs or RootCAs between
+  #   the original and resumed handshakes may be ignored, allowing a peer
+  #   whose certificate is no longer trusted to resume the session.
+  #
+  #   Risk acceptance — NOT REACHABLE in gosu:
+  #     gosu is a minimal setuid/exec privilege-drop binary (github.com/tianon/gosu
+  #     v1.19.0). It accepts a user specification and a command, sets up credentials
+  #     via setuid(2)/setgid(2), and calls execve(2). It contains no network code,
+  #     opens no TLS connections, and never calls any crypto/tls function. The
+  #     affected TLS resumption path is entirely unreachable in this binary.
+  #     govulncheck analysis confirms: gosu does not import or exercise any
+  #     crypto/tls code paths (upstream tracking: tianon/gosu#176).
+  #
+  #   No fix is shippable today:
+  #     gosu 1.19.0 is the latest upstream release; no newer official release
+  #     rebuilt with Go >= 1.24.13 exists as of 2026-07-27. Building gosu from
+  #     unreleased source would ship an untagged, unofficial binary (worse
+  #     supply-chain posture than accepting a non-reachable CVE finding).
+  #
+  #   Revisit: once a new official gosu release (> 1.19.0) built with Go >= 1.24.13
+  #   is published, update the GOSU_VERSION pin and per-architecture SHA256
+  #   checksums in containers/agent/Dockerfile and DELETE this entry.
+  #   Tracked in github/gh-aw-firewall#6640.
+  - vulnerability: GO-2026-4337
+    package:
+      name: stdlib
+      version: "go1.24.6"
+      type: go-module
+      location: "/usr/local/bin/gosu"
+
+  # ── tar bundled inside the vendored npm CLI ──────────────────────────────────
+  #
+  # GHSA-r292-9mhp-454m (tar <=7.5.20 -> 7.5.21, HIGH):
+  #   Listing or extracting selected members from a crafted archive can recurse
+  #   once per path segment and terminate the Node.js process with stack
+  #   exhaustion.
+  #
+  #   Risk acceptance — NOT REACHABLE through npm's archive extraction:
+  #     This tar copy is npm's private dependency, not an AWF application
+  #     dependency or request handler. npm extracts complete package archives;
+  #     it does not pass an attacker-controlled member-selection list, which is
+  #     required to install the vulnerable filesFilter/mapHas path. The impact
+  #     is process-only denial of service, not code execution or path escape.
+  #
+  #   No official npm distribution contains the fix today: npm 12.0.2 is the
+  #   latest release and still bundles tar 7.5.19. Replacing a dependency inside
+  #   npm's verified tarball would create a locally modified npm distribution.
+  #   Revisit when npm publishes a release bundling tar >= 7.5.21, then update
+  #   the npm pin in all four Dockerfiles and delete this version-scoped entry.
+  #   Advisory: https://github.com/advisories/GHSA-r292-9mhp-454m
+  - vulnerability: GHSA-r292-9mhp-454m
+    package:
+      name: tar
+      version: "7.5.19"
+      type: npm
+
+  # GHSA-25mm-r35j-6hgm (tar >=7.5.22 <8.0.0 -> 8.0.0, HIGH):
+  #   UnpackSync never completes sync-stream extraction after a failing entry.
+  #
+  #   Risk acceptance — NOT REACHABLE through npm's archive extraction:
+  #     npm 12.2.1 (pinned in the Dockerfiles) bundles tar 7.5.22 as a private
+  #     dependency. npm extracts package archives with tar's asynchronous
+  #     Unpack stream, not UnpackSync; the impact is a process-only hang, not
+  #     code execution or path escape.
+  #
+  #   No fix is shippable today: tar 8.0.0 is not published on npm as of
+  #   2026-12-02 (latest 7.5.23), and npm 12.2.3 still depends on ^7.5.22.
+  #   Revisit when npm bundles tar >= 8.0.0, then update the npm pin and
+  #   delete this version-scoped entry.
+  #   Advisory: https://github.com/advisories/GHSA-25mm-r35j-6hgm
+  - vulnerability: GHSA-25mm-r35j-6hgm
+    package:
+      name: tar
+      version: "7.5.22"
+      type: npm
+
+  # ── brace-expansion bundled inside the vendored npm CLI ──────────────────────
+  #
+  # GHSA-mh99-v99m-4gvg (brace-expansion <=5.0.7 -> 5.0.8, HIGH):
+  #   DoS via unbounded brace expansion length causing an out-of-memory crash.
+  #
+  #   Risk acceptance — BOUNDED DoS in a build-time CLI tool, no other impact:
+  #     This brace-expansion is NOT an application dependency. The agent,
+  #     api-proxy, and cli-proxy images all vendor the npm CLI (pinned
+  #     npm@11.18.0, extracted into /usr/local/lib/node_modules/npm), and npm
+  #     bundles brace-expansion inside its own node_modules. The sidecars build
+  #     with `npm ci --omit=dev`, which prunes their app-level dev copies, so the
+  #     only brace-expansion left in the runtime images is npm's bundled one.
+  #     The worst case is that an `npm` invocation over a hostile brace pattern
+  #     hangs/OOMs that npm process — no privilege escalation, data exfiltration,
+  #     or RCE. npm is a trusted build tool here, not exposed to untrusted input.
+  #
+  #   No fix is shippable today: npm 11.18.0 is the latest npm release and still
+  #   bundles brace-expansion <=5.0.7. brace-expansion 5.0.8 (the patched
+  #   version) exists on the registry but no npm release ships it yet, and
+  #   hand-patching npm's internal bundle would produce a non-official npm.
+  #   Revisit: once an npm release bundling brace-expansion >= 5.0.8 is
+  #   available, bump the npm pin (NPM_TGZ_URL / sha256) in agent/Dockerfile,
+  #   api-proxy/Dockerfile, and cli-proxy/Dockerfile and DELETE this entry.
+  #   Tracked in github/gh-aw-firewall.
+  - vulnerability: GHSA-mh99-v99m-4gvg
+    package:
+      name: brace-expansion
+      type: npm
+
+  # GHSA-rgw5-rvv9-x895 (brace-expansion <5.0.9, HIGH) is a follow-on DoS
+  # affecting the same npm-vendored package and threat surface described above.
+  # AWF does not pass remote input to npm's brace expansion code. npm 12.0.1,
+  # the latest official release as of 2026-08-04, still bundles 5.0.7; retain
+  # this acceptance only until an official npm release bundles >=5.0.9.
+  - vulnerability: GHSA-rgw5-rvv9-x895
+    package:
+      name: brace-expansion
+      type: npm
+
+  # ── ip-address bundled inside the vendored npm CLI ───────────────────────────
+  #
+  # GHSA-mwp4-54f8-5fhr (ip-address <=10.3.0 -> 10.3.1, HIGH):
+  #   IPv4 octets with leading zeroes can be interpreted inconsistently, which
+  #   can bypass an SSRF guard that trusts ip-address classification.
+  #
+  #   Risk acceptance — NOT USED AS A SECURITY BOUNDARY:
+  #     This copy is bundled inside the npm CLI, not an AWF application
+  #     dependency. AWF's proxy, firewall, and network policy do not use it for
+  #     address classification or SSRF decisions. npm is a local CLI in these
+  #     images and its vendored copy is not exposed as a request handler.
+  #
+  #   No official npm release contains the fix yet: npm 12.0.1, the latest
+  #   release as of 2026-08-04, still bundles ip-address 10.2.0. Hand-patching
+  #   npm's internal dependency tree would replace a verified upstream artifact
+  #   with a locally modified distribution.
+  #
+  #   Revisit: once an official npm release bundles ip-address >=10.3.1, update
+  #   the npm tarball pin and SHA256 in all four container Dockerfiles and DELETE
+  #   this entry.
+  - vulnerability: GHSA-mwp4-54f8-5fhr
+    package:
+      name: ip-address
+      type: npm
+
+  # ── http-cache-semantics bundled inside the vendored npm CLI ──────────────────
+  #
+  # GHSA-ch52-4w7c-c8xp (http-cache-semantics <=4.2.0, HIGH):
+  #   max-stale handling can disclose cross-user cached responses.
+  #
+  #   This is npm's private HTTP-cache dependency, not an AWF application
+  #   dependency. Runtime proxy services execute their Node.js applications
+  #   directly; they do not invoke npm or expose its local package cache to
+  #   callers. No fixed release is published yet, and replacing npm's bundled
+  #   copy without an upstream release would modify the verified npm artifact.
+  #   Revisit when npm ships a release bundling a fixed version.
+  - vulnerability: GHSA-ch52-4w7c-c8xp
+    package:
+      name: http-cache-semantics
+      version: "4.2.0"
+      type: npm
+
+  # ── SQLite CLI-only vulnerability in enclave-script ───────────────────────────
+  #
+  # CVE-2026-119586 affects the SQLite shell's `.recover` command, not the
+  # SQLite library. Grype associates it with sqlite-libs, but Alpine packages
+  # the shell separately as sqlite-tools; enclave-script installs only
+  # sqlite-libs for Python's sqlite3 module and contains no sqlite3 executable.
+  # Keep this exception scoped to the pinned library version and remove it when
+  # Grype distinguishes the shell package from the library.
+  - vulnerability: CVE-2026-119586
+    package:
+      name: sqlite-libs
+      version: "3.54.1-r0"
+      type: apk

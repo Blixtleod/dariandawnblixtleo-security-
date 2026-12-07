@@ -1,10 +1,12 @@
 import { isValidIPv4, isValidIPv6 } from '../domain-utils';
+import { parseDomainWithProtocol } from '../domain-patterns';
 
 const DEFAULT_DOH_RESOLVER = 'https://dns.google/dns-query';
 
 interface LocalhostProcessingResult {
   allowedDomains: string[];
   localhostDetected: boolean;
+  hostGatewayDetected: boolean;
   shouldEnableHostAccess: boolean;
   defaultPorts?: string;
 }
@@ -48,43 +50,48 @@ export function parseDnsOverHttps(
 }
 
 /**
- * Processes the localhost keyword in the allowed domains list.
+ * Processes host-gateway keywords in the allowed domains list.
  */
 export function processLocalhostKeyword(
   allowedDomains: string[],
   enableHostAccess: boolean,
   allowHostPorts: string | undefined
 ): LocalhostProcessingResult {
-  const localhostIndex = allowedDomains.findIndex(d =>
-    d === 'localhost' || d === 'http://localhost' || d === 'https://localhost'
-  );
+  const parsedDomains = allowedDomains.map(parseDomainWithProtocol);
+  const localhostIndex = parsedDomains.findIndex(d => d.domain === 'localhost');
+  const hostGatewayIndex = localhostIndex === -1
+    ? parsedDomains.findIndex(d => d.domain === 'host.docker.internal')
+    : localhostIndex;
 
-  if (localhostIndex === -1) {
+  if (hostGatewayIndex === -1) {
     return {
       allowedDomains,
       localhostDetected: false,
+      hostGatewayDetected: false,
       shouldEnableHostAccess: false,
     };
   }
 
-  // Remove localhost and replace with host.docker.internal
-  const localhostValue = allowedDomains[localhostIndex];
+  const localhostDetected = localhostIndex !== -1;
+
+  // Normalize localhost to host.docker.internal. An explicit
+  // host.docker.internal entry is already normalized.
+  const { protocol } = parsedDomains[hostGatewayIndex];
   const updatedDomains = [...allowedDomains];
-  updatedDomains.splice(localhostIndex, 1);
+  updatedDomains.splice(hostGatewayIndex, 1);
 
   // Preserve protocol if specified
-  if (localhostValue.startsWith('http://')) {
-    updatedDomains.push('http://host.docker.internal');
-  } else if (localhostValue.startsWith('https://')) {
-    updatedDomains.push('https://host.docker.internal');
-  } else {
+  if (protocol === 'both') {
     updatedDomains.push('host.docker.internal');
+  } else {
+    updatedDomains.push(`${protocol}://host.docker.internal`);
   }
 
   return {
     allowedDomains: updatedDomains,
-    localhostDetected: true,
+    localhostDetected,
+    hostGatewayDetected: true,
     shouldEnableHostAccess: !enableHostAccess,
-    defaultPorts: allowHostPorts ? undefined : '3000,3001,4000,4200,5000,5173,8000,8080,8081,8888,9000,9090',
+    defaultPorts: localhostDetected && !allowHostPorts ? '3000,3001,4000,4200,5000,5173,8000,8080,8081,8888,9000,9090' : undefined,
   };
 }

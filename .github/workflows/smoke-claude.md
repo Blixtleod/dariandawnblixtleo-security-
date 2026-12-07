@@ -16,27 +16,25 @@ permissions:
   
 name: Smoke Claude
 max-turns: 8
+model: claude-haiku-4-5
 engine:
   id: claude
-  model: claude-haiku-4-5
-sandbox:
-  mcp:
-    version: v0.3.32
+  version: 2.1.280
 strict: false
 jobs:
   verify_token_usage:
     needs: agent
-    if: always() && needs.agent.result != 'skipped' && needs.agent.result != 'cancelled'
+    if: needs.agent.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: Download agent artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: agent
           path: /tmp/gh-aw-agent
@@ -56,8 +54,11 @@ safe-outputs:
     messages:
       run-success: "✅ [{workflow_name}]({run_url}) passed"
       run-failure: "❌ [{workflow_name}]({run_url}) {status}"
-timeout-minutes: 10
+timeout-minutes: 20
 steps:
+  - name: Build local AWF smoke images
+    timeout-minutes: 35
+    run: bash "${RUNNER_TEMP}/awf-smoke/build-smoke-images.sh"
   - name: Create smoke test file
     env:
       EXPR_GITHUB_RUN_ID: ${{ github.run_id }}
@@ -112,8 +113,9 @@ steps:
       echo "Pre-computed result: $TOTAL (API=$API_STATUS, GH=$CHECK_STATUS, File=$FILE_STATUS)"
 post-steps:
   - name: Validate safe outputs were invoked
+    env:
+      OUTPUTS_FILE: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}
     run: |
-      OUTPUTS_FILE="${GH_AW_SAFE_OUTPUTS:-${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl}"
       if [ ! -s "$OUTPUTS_FILE" ]; then
         echo "::error::No safe outputs were invoked. Smoke tests require the agent to call safe output tools."
         exit 1
@@ -135,6 +137,11 @@ post-steps:
 ---
 
 # Smoke Test: Claude Engine Validation
+
+The host preparation step builds the checked-out Squid, agent, API proxy, and router
+images with a separate 35-minute budget. Repository post-processing selects
+those run-specific local images with `--skip-pull`, leaving the 20-minute Claude
+execution budget for startup and the smoke checks rather than cold builds.
 
 <!--
   The `${{ github.run_id }}` reference below is intentional and load-bearing.

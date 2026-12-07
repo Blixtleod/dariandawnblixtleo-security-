@@ -28,6 +28,7 @@ describe('registerSignalHandlers — SIGTERM keepContainers=true (line 46 false 
       keepContainers: true,
       fastKillAgentContainer: fastKill,
       performCleanup,
+      cleanupRouting: jest.fn(),
     });
 
     harness.handlers['SIGTERM']();
@@ -47,6 +48,7 @@ describe('registerSignalHandlers — SIGTERM keepContainers=true (line 46 false 
       keepContainers: false,
       fastKillAgentContainer: fastKill,
       performCleanup,
+      cleanupRouting: jest.fn(),
     });
 
     harness.handlers['SIGTERM']();
@@ -74,9 +76,11 @@ jest.mock('./api-proxy-config');
 
 import {
   applyConfigFilePrecedence,
-  parseDomainOptions,
   resolveBlockedDomains,
+  testHelpers,
 } from './commands/preflight';
+
+const { parseDomainOptions } = testHelpers;
 import { logger } from './logger';
 import * as configFile from './config-file';
 import * as domainUtils from './domain-utils';
@@ -103,7 +107,7 @@ describe('applyConfigFilePrecedence — String(error) branch (line 51)', () => {
 
   it('formats error via String(error) when a non-Error object is thrown', () => {
     // Throwing a plain string exercises the `String(error)` branch at line 51.
-    mockedConfigFile.loadAwfFileConfig.mockImplementation(() => {
+    mockedConfigFile.loadAwfConfig.mockImplementation(() => {
       // eslint-disable-next-line @typescript-eslint/only-throw-error
       throw 'plain-string-config-error';
     });
@@ -259,7 +263,32 @@ describe('redactDockerComposeSecrets — service without environment (line 152)'
     expect((result.services['plain-service'] as any).environment).toBeUndefined();
     // Service with sensitive key is redacted
     expect((result.services['secret-service'] as any).environment['SECRET_KEY']).toBe('[REDACTED]');
-    expect((result.services['secret-service'] as any).environment['NORMAL_VAR']).toBe('kept');
+    expect((result.services['secret-service'] as any).environment['NORMAL_VAR']).toBe('[REDACTED]');
+  });
+});
+
+describe('redactDockerComposeSecrets — secret-derived endpoint values', () => {
+  it('redacts sensitive endpoint values from non-secret-named env vars', () => {
+    const compose = {
+      services: {
+        'api-proxy': {
+          image: 'api-proxy:latest',
+          environment: {
+            OPENAI_API_TARGET: 'lb.internal.example.com',
+            OPENAI_ENDPOINT_OVERRIDE: 'https://lb.internal.example.com/v1',
+            NORMAL_VAR: 'kept',
+          },
+        },
+      },
+      networks: {},
+    };
+
+    const result = redactDockerComposeSecrets(compose as any);
+
+    const environment = (result.services['api-proxy'] as any).environment;
+    expect(environment['OPENAI_API_TARGET']).toBe('[REDACTED]');
+    expect(environment['OPENAI_ENDPOINT_OVERRIDE']).not.toContain('lb.internal.example.com');
+    expect(environment['NORMAL_VAR']).toBe('[REDACTED]');
   });
 });
 

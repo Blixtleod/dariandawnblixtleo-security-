@@ -2,6 +2,7 @@
  * Tests for stats-formatter module
  */
 
+import chalk from 'chalk';
 import { formatStats } from './stats-formatter';
 import { AggregatedStats, DomainStats } from './log-aggregator';
 import { RuleStats } from './audit-enricher';
@@ -19,6 +20,19 @@ describe('stats-formatter', () => {
       expect(parsed.uniqueDomains).toBe(0);
       expect(parsed.timeRange).toBeNull();
       expect(parsed.byDomain).toEqual({});
+    });
+
+    it('should include startup diagnostics in JSON', () => {
+      const stats = createEmptyStats();
+      stats.startupDiagnostics = [{
+        timestamp: '2026-09-02T12:45:57.000Z',
+        phase: 'startup',
+        message: 'Refusing to use symlink as bind mountpoint: /usr/local/bin/npm',
+      }];
+
+      const parsed = JSON.parse(formatStats(stats, 'json'));
+
+      expect(parsed.startupDiagnostics).toEqual(stats.startupDiagnostics);
     });
 
     it('should format stats with domains as JSON', () => {
@@ -66,6 +80,20 @@ describe('stats-formatter', () => {
       expect(output).toContain('0 unique domains');
     });
 
+    it('should surface startup diagnostics in markdown when no access log entries exist', () => {
+      const stats = createEmptyStats();
+      stats.startupDiagnostics = [{
+        timestamp: '2026-09-02T12:45:57.000Z',
+        phase: 'startup',
+        message: 'Refusing to use symlink as bind mountpoint: /usr/local/bin/npm',
+      }];
+
+      const output = formatStats(stats, 'markdown');
+
+      expect(output).toContain('AWF startup diagnostics were captured');
+      expect(output).toContain('startup: Refusing to use symlink as bind mountpoint: /usr/local/bin/npm');
+    });
+
     it('should format stats with domains as markdown', () => {
       const stats = createSampleStats();
       const output = formatStats(stats, 'markdown');
@@ -76,8 +104,8 @@ describe('stats-formatter', () => {
       expect(output).toContain('2 blocked');
       expect(output).toContain('2 unique domains');
       expect(output).toContain('| Domain | Allowed | Denied |');
-      expect(output).toContain('| github.com |');
-      expect(output).toContain('| evil.com |');
+      expect(output).toContain('| github.com | 5 | 0 |');
+      expect(output).toContain('| evil.com | 3 | 2 |');
     });
 
     it('should use collapsible details section with title in summary', () => {
@@ -134,6 +162,20 @@ describe('stats-formatter', () => {
       expect(output).toContain('Unique Domains:  0');
     });
 
+    it('should surface startup diagnostics in pretty output', () => {
+      const stats = createEmptyStats();
+      stats.startupDiagnostics = [{
+        timestamp: '2026-09-02T12:45:57.000Z',
+        phase: 'startup',
+        message: 'Refusing to use symlink as bind mountpoint: /usr/local/bin/npm',
+      }];
+
+      const output = formatStats(stats, 'pretty', false);
+
+      expect(output).toContain('Startup Diagnostics:');
+      expect(output).toContain('startup: Refusing to use symlink as bind mountpoint: /usr/local/bin/npm');
+    });
+
     it('should format stats with percentages', () => {
       const stats = createSampleStats();
       const output = formatStats(stats, 'pretty', false);
@@ -163,9 +205,20 @@ describe('stats-formatter', () => {
 
     it('should work with colorize enabled', () => {
       const stats = createSampleStats();
-      // Just verify it doesn't throw with colorize enabled
-      const output = formatStats(stats, 'pretty', true);
-      expect(output).toBeTruthy();
+      const originalLevel = chalk.level;
+      chalk.level = 1; // force ANSI output even when stdout is not a TTY
+      try {
+        const ESC = String.fromCharCode(27);
+        const colored = formatStats(stats, 'pretty', true);
+        const plain = formatStats(stats, 'pretty', false);
+
+        expect(plain).not.toContain('\u001b[');
+        expect(colored).toContain('\u001b[');
+        // Colorizing must not alter the text content, only add escape codes
+        expect(colored.replace(new RegExp(`${ESC}\\[[0-9;]*m`, 'g'), '')).toBe(plain);
+      } finally {
+        chalk.level = originalLevel;
+      }
     });
   });
 

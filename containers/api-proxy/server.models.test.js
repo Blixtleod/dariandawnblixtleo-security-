@@ -4,8 +4,85 @@
  * Extracted from server.test.js during test-file refactoring.
  */
 
-const { cachedModels, resetModelCacheState, makeModelBodyTransform, MODEL_ALIASES, buildModelsJson, writeModelsJson } = require('./server');
+const {
+  cachedModels,
+  resetModelCacheState,
+  makeModelBodyTransform,
+  MODEL_ALIASES,
+  buildModelsJson,
+  writeModelsJson,
+  getConfiguredModelCacheKeys,
+} = require('./server');
+const { buildModelsJson: buildModelsPayload } = require('./model-discovery');
 const { composeBodyTransforms } = require('./proxy-utils');
+
+async function resolveDetectionAlias(models, maxCredits, defaultPricing) {
+  const previous = {
+    aliases: process.env.AWF_MODEL_ALIASES,
+    maxCredits: process.env.AWF_MAX_AI_CREDITS,
+    defaultPricing: process.env.AWF_DEFAULT_AI_CREDITS_PRICING,
+    fallback: process.env.AWF_MODEL_FALLBACK,
+    anthropicKey: process.env.ANTHROPIC_API_KEY,
+  };
+  process.env.AWF_MODEL_ALIASES = JSON.stringify({
+    models: {
+      detection: ['small'],
+      small: ['mini'],
+      mini: ['haiku', 'gpt-5-mini', 'gpt-5-nano', 'gemini-flash-lite'],
+      haiku: ['copilot/*haiku*', 'anthropic/*haiku*'],
+      'gpt-5-mini': ['copilot/gpt-5*mini*', 'openai/gpt-5*mini*'],
+      'gpt-5-nano': ['copilot/gpt-5*nano*', 'openai/gpt-5*nano*'],
+      'gemini-flash-lite': ['copilot/gemini-*flash*lite*', 'gemini/gemini-*flash*lite*'],
+    },
+  });
+  if (maxCredits === undefined) delete process.env.AWF_MAX_AI_CREDITS;
+  else process.env.AWF_MAX_AI_CREDITS = maxCredits;
+  if (defaultPricing === undefined) delete process.env.AWF_DEFAULT_AI_CREDITS_PRICING;
+  else process.env.AWF_DEFAULT_AI_CREDITS_PRICING = defaultPricing;
+  process.env.AWF_MODEL_FALLBACK = JSON.stringify({ enabled: false });
+  process.env.ANTHROPIC_API_KEY = 'test-key';
+  const stdoutSpy = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+  try {
+    let isolatedServer;
+    let checkModelPricing;
+    jest.isolateModules(() => {
+      isolatedServer = require('./server');
+      ({ checkModelPricing } = require('./guards/ai-credits-guard'));
+    });
+    isolatedServer.resetModelCacheState();
+    isolatedServer.cachedModels.anthropic = models;
+    const req = {};
+    const transform = isolatedServer.makeModelBodyTransform('anthropic');
+    const rewritten = await transform(Buffer.from(JSON.stringify({
+      model: 'detection',
+      messages: [],
+    })), req);
+    const records = stdoutSpy.mock.calls
+      .map(([line]) => String(line).trim())
+      .filter(Boolean)
+      .map(line => JSON.parse(line));
+    const resolvedModel = JSON.parse(rewritten.toString('utf8')).model;
+    return {
+      resolvedModel,
+      candidates: req.awfModelCandidates,
+      records,
+      pricingCheck: checkModelPricing(resolvedModel, 'anthropic'),
+    };
+  } finally {
+    stdoutSpy.mockRestore();
+    for (const [key, value] of Object.entries({
+      AWF_MODEL_ALIASES: previous.aliases,
+      AWF_MAX_AI_CREDITS: previous.maxCredits,
+      AWF_DEFAULT_AI_CREDITS_PRICING: previous.defaultPricing,
+      AWF_MODEL_FALLBACK: previous.fallback,
+      ANTHROPIC_API_KEY: previous.anthropicKey,
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
 
 describe('makeModelBodyTransform', () => {
   beforeEach(() => {
@@ -16,15 +93,16 @@ describe('makeModelBodyTransform', () => {
     resetModelCacheState();
   });
 
-  it('should return null when MODEL_ALIASES is not configured', () => {
-    // When AWF_MODEL_ALIASES is not set, MODEL_ALIASES is null and
-    // makeModelBodyTransform returns null (no transform applied).
+  it('should leave ordinary models unchanged when MODEL_ALIASES is not configured', async () => {
     if (MODEL_ALIASES) {
       // If the env var happens to be set in this test environment, skip.
       return;
     }
     const transform = makeModelBodyTransform('copilot');
-    expect(transform).toBeNull();
+    await expect(transform(
+      Buffer.from('{"model":"gpt-4o"}'),
+      { method: 'POST', url: '/chat/completions' },
+    )).resolves.toBeNull();
   });
 
   it('should rewrite model field in POST body when aliases are configured', () => {
@@ -161,6 +239,45 @@ describe('makeModelBodyTransform', () => {
     }
   });
 
+  it('resolves detection to the highest-versioned Haiku regardless of pricing with the AI-credit guard active', async () => {
+    const result = await resolveDetectionAlias([
+      'claude-haiku-4-5-20251001',
+      'claude-haiku-9-9',
+    ], '400');
+    expect(result.resolvedModel).toBe('claude-haiku-9-9');
+    expect(result.candidates).toEqual(['claude-haiku-9-9']);
+    expect(result.pricingCheck).toBeNull();
+    expect(result.records.some(record =>
+      record.event === 'model_resolution' &&
+      record.message.includes('claude-haiku-9-9') &&
+      record.message.includes('"haiku"') &&
+      record.message.includes('no AI-credit price on this provider')
+    )).toBe(false);
+  });
+
+  it('allows the highest-versioned alias candidate when none is priced', async () => {
+    const result = await resolveDetectionAlias(['claude-haiku-8-8', 'claude-haiku-9-9'], '400');
+    expect(result.resolvedModel).toBe('claude-haiku-9-9');
+    expect(result.candidates).toEqual(['claude-haiku-9-9']);
+    expect(result.pricingCheck).toBeNull();
+  });
+
+  it.each([
+    ['guard off', undefined, undefined],
+    ['default pricing configured', '400', JSON.stringify({ input: 1, output: 1 })],
+  ])('keeps highest-version alias resolution without price filtering when %s', async (_label, maxCredits, defaultPricing) => {
+    const result = await resolveDetectionAlias([
+      'claude-haiku-4-5-20251001',
+      'claude-haiku-9-9',
+    ], maxCredits, defaultPricing);
+    expect(result.resolvedModel).toBe('claude-haiku-9-9');
+    expect(result.candidates).toEqual(['claude-haiku-9-9']);
+    expect(result.records.some(record =>
+      record.event === 'model_resolution' &&
+      record.message.includes('no AI-credit price on this provider')
+    )).toBe(false);
+  });
+
   it('should write structured model alias diagnostics to token-diag.jsonl', async () => {
     const fs = require('fs');
     const os = require('os');
@@ -170,10 +287,12 @@ describe('makeModelBodyTransform', () => {
     const prevDebugTokens = process.env.AWF_DEBUG_TOKENS;
     const prevLogDir = process.env.AWF_TOKEN_LOG_DIR;
     const prevAliases = process.env.AWF_MODEL_ALIASES;
+    const prevCopilotToken = process.env.COPILOT_GITHUB_TOKEN;
 
     process.env.AWF_DEBUG_TOKENS = '1';
     process.env.AWF_TOKEN_LOG_DIR = tmpDir;
     process.env.AWF_MODEL_ALIASES = JSON.stringify({ models: { sonnet: ['copilot/*sonnet*'] } });
+    process.env.COPILOT_GITHUB_TOKEN = 'test-token';
 
     let isolatedServer;
     let tokenPersistence;
@@ -221,54 +340,76 @@ describe('makeModelBodyTransform', () => {
 
       if (prevAliases === undefined) delete process.env.AWF_MODEL_ALIASES;
       else process.env.AWF_MODEL_ALIASES = prevAliases;
+      if (prevCopilotToken === undefined) delete process.env.COPILOT_GITHUB_TOKEN;
+      else process.env.COPILOT_GITHUB_TOKEN = prevCopilotToken;
 
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   });
 
-  it('emits model_fallback_activated and model_fallback_candidates logs when middle fallback is used', async () => {
+  it('does not synthesize a middle-power fallback when an alias matches no models and emits a deprecated strategy warning at startup', async () => {
     const prevAliases = process.env.AWF_MODEL_ALIASES;
     const prevFallback = process.env.AWF_MODEL_FALLBACK;
+    const prevOpenAiKey = process.env.OPENAI_API_KEY;
     process.env.AWF_MODEL_ALIASES = JSON.stringify({ models: { sonnet: ['openai/*sonnet*'] } });
     process.env.AWF_MODEL_FALLBACK = JSON.stringify({ enabled: true, strategy: 'middle_power' });
+    process.env.OPENAI_API_KEY = 'test-key';
 
     const stdoutSpy = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
 
     try {
-      let isolatedServer;
+      const refreshModels = jest.fn().mockResolvedValue(undefined);
+      let transform;
       jest.isolateModules(() => {
-        isolatedServer = require('./server');
+        const { makeModelBodyTransform: makeTransform } = require('./model-config');
+        transform = makeTransform(
+          'openai',
+          { openai: ['gpt-5.2', 'gpt-4.1', 'gpt-3.5-turbo'] },
+          refreshModels,
+          () => new Set(['openai']),
+        );
       });
 
+      const startupRecords = stdoutSpy.mock.calls
+        .map(([line]) => String(line).trim())
+        .filter(Boolean)
+        .map(line => JSON.parse(line));
+      expect(startupRecords).toContainEqual(expect.objectContaining({
+        event: 'model_fallback_strategy_deprecated',
+        level: 'warn',
+        strategy: 'middle_power',
+      }));
+
       stdoutSpy.mockClear();
-      isolatedServer.resetModelCacheState();
-      isolatedServer.cachedModels.openai = ['gpt-5.2', 'gpt-4.1', 'gpt-3.5-turbo'];
-
-      const transform = isolatedServer.makeModelBodyTransform('openai');
       const transformed = await transform(Buffer.from(JSON.stringify({ model: 'sonnet', messages: [] })));
-      expect(transformed).toBeInstanceOf(Buffer);
+      expect(transformed).toBeNull();
+      expect(refreshModels).toHaveBeenCalledWith('openai');
 
-      const records = stdoutSpy.mock.calls
+      const requestRecords = stdoutSpy.mock.calls
         .map(([line]) => String(line).trim())
         .filter(Boolean)
         .map(line => JSON.parse(line));
 
-      expect(records.some(r => r.event === 'model_fallback_activated' && r.level === 'warn')).toBe(true);
-      expect(records.some(r => r.event === 'model_fallback_candidates' && r.level === 'debug')).toBe(true);
+      expect(requestRecords.some(r => r.event === 'model_fallback_activated')).toBe(false);
+      expect(requestRecords.some(r => r.event === 'model_fallback_candidates')).toBe(false);
     } finally {
       stdoutSpy.mockRestore();
       if (prevAliases === undefined) delete process.env.AWF_MODEL_ALIASES;
       else process.env.AWF_MODEL_ALIASES = prevAliases;
       if (prevFallback === undefined) delete process.env.AWF_MODEL_FALLBACK;
       else process.env.AWF_MODEL_FALLBACK = prevFallback;
+      if (prevOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAiKey;
     }
   });
 
-  it('emits model_fallback_skipped log when normal resolution succeeds', async () => {
+  it('rewrites model-less custom gateway requests via explicit apiProxy.models[""]', async () => {
     const prevAliases = process.env.AWF_MODEL_ALIASES;
     const prevFallback = process.env.AWF_MODEL_FALLBACK;
-    process.env.AWF_MODEL_ALIASES = JSON.stringify({ models: { sonnet: ['openai/*sonnet*'] } });
-    process.env.AWF_MODEL_FALLBACK = JSON.stringify({ enabled: true, strategy: 'middle_power' });
+    const prevOpenAiKey = process.env.OPENAI_API_KEY;
+    process.env.AWF_MODEL_ALIASES = JSON.stringify({ models: { '': ['openai/gateway-default'] } });
+    process.env.AWF_MODEL_FALLBACK = JSON.stringify({ enabled: false });
+    process.env.OPENAI_API_KEY = 'test-key';
 
     const stdoutSpy = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
 
@@ -280,24 +421,28 @@ describe('makeModelBodyTransform', () => {
 
       stdoutSpy.mockClear();
       isolatedServer.resetModelCacheState();
-      isolatedServer.cachedModels.openai = ['claude-sonnet-4.6', 'claude-haiku-4.5'];
+      isolatedServer.cachedModels.openai = ['gateway-default', 'other-model'];
 
       const transform = isolatedServer.makeModelBodyTransform('openai');
-      const transformed = await transform(Buffer.from(JSON.stringify({ model: 'sonnet', messages: [] })));
+      const transformed = await transform(Buffer.from(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })));
       expect(transformed).toBeInstanceOf(Buffer);
+      expect(JSON.parse(transformed.toString('utf8')).model).toBe('gateway-default');
 
       const records = stdoutSpy.mock.calls
         .map(([line]) => String(line).trim())
         .filter(Boolean)
         .map(line => JSON.parse(line));
 
-      expect(records.some(r => r.event === 'model_fallback_skipped' && r.level === 'info')).toBe(true);
+      expect(records.some(r => r.event === 'model_rewrite' && r.resolved_model === 'gateway-default')).toBe(true);
+      expect(records.some(r => r.event === 'model_substitution_deprecated')).toBe(false);
     } finally {
       stdoutSpy.mockRestore();
       if (prevAliases === undefined) delete process.env.AWF_MODEL_ALIASES;
       else process.env.AWF_MODEL_ALIASES = prevAliases;
       if (prevFallback === undefined) delete process.env.AWF_MODEL_FALLBACK;
       else process.env.AWF_MODEL_FALLBACK = prevFallback;
+      if (prevOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAiKey;
     }
   });
 
@@ -359,17 +504,17 @@ describe('buildModelsJson', () => {
     expect(result).toHaveProperty('model_aliases');
   });
 
-  it('should include all five providers', () => {
+  it('should include all six providers', () => {
     const result = buildModelsJson();
     const providerKeys = Object.keys(result.providers);
-    expect(providerKeys).toHaveLength(5);
-    expect(providerKeys).toEqual(expect.arrayContaining(['openai', 'anthropic', 'copilot', 'gemini', 'vertex']));
+    expect(providerKeys).toHaveLength(6);
+    expect(providerKeys).toEqual(expect.arrayContaining(['openai', 'anthropic', 'copilot', 'gemini', 'vertex', 'foundry']));
   });
 
   it('should set models to null for uncached providers', () => {
     const result = buildModelsJson();
     // Without populating cachedModels, all models fields should be null
-    for (const provider of ['openai', 'anthropic', 'copilot', 'gemini', 'vertex']) {
+    for (const provider of ['openai', 'anthropic', 'copilot', 'gemini', 'vertex', 'foundry']) {
       expect(result.providers[provider].models).toBeNull();
     }
   });
@@ -410,6 +555,7 @@ describe('buildModelsJson', () => {
     // This test requires an isolated module with specific AWF_MODEL_ALIASES config.
     const prevAliases = process.env.AWF_MODEL_ALIASES;
     const prevFallback = process.env.AWF_MODEL_FALLBACK;
+    const prevCopilotToken = process.env.COPILOT_GITHUB_TOKEN;
     process.env.AWF_MODEL_ALIASES = JSON.stringify({
       models: {
         sonnet: ['copilot/*sonnet*'],
@@ -417,6 +563,7 @@ describe('buildModelsJson', () => {
       },
     });
     process.env.AWF_MODEL_FALLBACK = JSON.stringify({ enabled: false });
+    process.env.COPILOT_GITHUB_TOKEN = 'test-token';
 
     try {
       let isolatedServer;
@@ -436,17 +583,21 @@ describe('buildModelsJson', () => {
       else process.env.AWF_MODEL_ALIASES = prevAliases;
       if (prevFallback === undefined) delete process.env.AWF_MODEL_FALLBACK;
       else process.env.AWF_MODEL_FALLBACK = prevFallback;
+      if (prevCopilotToken === undefined) delete process.env.COPILOT_GITHUB_TOKEN;
+      else process.env.COPILOT_GITHUB_TOKEN = prevCopilotToken;
     }
   });
 
   it('should keep all model_aliases when no provider has model data yet', () => {
     const prevAliases = process.env.AWF_MODEL_ALIASES;
+    const prevCopilotToken = process.env.COPILOT_GITHUB_TOKEN;
     process.env.AWF_MODEL_ALIASES = JSON.stringify({
       models: {
         sonnet: ['copilot/*sonnet*'],
         'no-match': ['copilot/nonexistent-model'],
       },
     });
+    process.env.COPILOT_GITHUB_TOKEN = 'test-token';
 
     try {
       let isolatedServer;
@@ -462,9 +613,71 @@ describe('buildModelsJson', () => {
     } finally {
       if (prevAliases === undefined) delete process.env.AWF_MODEL_ALIASES;
       else process.env.AWF_MODEL_ALIASES = prevAliases;
+      if (prevCopilotToken === undefined) delete process.env.COPILOT_GITHUB_TOKEN;
+      else process.env.COPILOT_GITHUB_TOKEN = prevCopilotToken;
     }
   });
 
+  it('filters aliases by configured reflection slots before model data is available', () => {
+    const previous = {
+      aliases: process.env.AWF_MODEL_ALIASES,
+      anthropicKey: process.env.ANTHROPIC_API_KEY,
+    };
+    process.env.AWF_MODEL_ALIASES = JSON.stringify({
+      models: {
+        'copilot-only': ['copilot/*sonnet*'],
+        'anthropic-only': ['anthropic/*sonnet*'],
+      },
+    });
+    process.env.ANTHROPIC_API_KEY = 'test-key';
+
+    try {
+      let isolatedServer;
+      jest.isolateModules(() => { isolatedServer = require('./server'); });
+      isolatedServer.resetModelCacheState();
+
+      expect(isolatedServer.buildModelsJson().model_aliases).toEqual({
+        'anthropic-only': ['anthropic/*sonnet*'],
+      });
+    } finally {
+      if (previous.aliases === undefined) delete process.env.AWF_MODEL_ALIASES;
+      else process.env.AWF_MODEL_ALIASES = previous.aliases;
+      if (previous.anthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = previous.anthropicKey;
+    }
+  });
+
+});
+
+describe('getConfiguredModelCacheKeys', () => {
+  it('uses reflected configuration rather than transient adapter readiness', () => {
+    const pendingOidcAdapter = {
+      isEnabled: () => false,
+      getReflectionInfo: () => ({
+        configured: true,
+        models_cache_key: 'copilot',
+      }),
+    };
+
+    expect(getConfiguredModelCacheKeys([pendingOidcAdapter])).toEqual(new Set(['copilot']));
+  });
+});
+
+describe('model discovery configuration', () => {
+  it('reports reflected OIDC configuration while the token is still pending', () => {
+    const pendingOidcAdapter = {
+      name: 'copilot',
+      isEnabled: () => false,
+      getTargetHost: () => 'api.githubcopilot.com',
+      getReflectionInfo: () => ({
+        configured: true,
+        models_cache_key: 'copilot',
+      }),
+    };
+
+    expect(buildModelsPayload([pendingOidcAdapter], { copilot: null }, null).providers.copilot)
+      .toMatchObject({ configured: true, models: null });
+  });
 });
 
 // ── writeModelsJson ────────────────────────────────────────────────────────
@@ -505,9 +718,39 @@ describe('writeModelsJson', () => {
     expect(typeof data.timestamp).toBe('string');
     expect(typeof data.providers).toBe('object');
     const providerKeys = Object.keys(data.providers);
-    expect(providerKeys).toHaveLength(5);
-    expect(providerKeys).toEqual(expect.arrayContaining(['openai', 'anthropic', 'copilot', 'gemini', 'vertex']));
+    expect(providerKeys).toHaveLength(6);
+    expect(providerKeys).toEqual(expect.arrayContaining(['openai', 'anthropic', 'copilot', 'gemini', 'vertex', 'foundry']));
     expect(data).toHaveProperty('model_aliases');
+  });
+
+  it('should persist the same filtered aliases as the in-memory snapshot', () => {
+    const previousAliases = process.env.AWF_MODEL_ALIASES;
+    const previousOpenAiKey = process.env.OPENAI_API_KEY;
+    process.env.AWF_MODEL_ALIASES = JSON.stringify({
+      models: {
+        available: ['openai/gpt-4o'],
+        unavailable: ['openai/gpt-5'],
+      },
+    });
+    process.env.OPENAI_API_KEY = 'test-key';
+
+    try {
+      let isolatedServer;
+      jest.isolateModules(() => { isolatedServer = require('./server'); });
+      isolatedServer.cachedModels.openai = ['gpt-4o'];
+
+      const snapshot = isolatedServer.buildModelsJson();
+      isolatedServer.writeModelsJson(tmpDir);
+      const persisted = JSON.parse(fs.readFileSync(path.join(tmpDir, 'models.json'), 'utf8'));
+
+      expect(persisted.model_aliases).toEqual(snapshot.model_aliases);
+      expect(persisted.model_aliases).toEqual({ available: ['openai/gpt-4o'] });
+    } finally {
+      if (previousAliases === undefined) delete process.env.AWF_MODEL_ALIASES;
+      else process.env.AWF_MODEL_ALIASES = previousAliases;
+      if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = previousOpenAiKey;
+    }
   });
 
   it('should create the directory if it does not exist', () => {
@@ -577,5 +820,14 @@ describe('composeBodyTransforms', () => {
     const composed = composeBodyTransforms(asyncUpper, exclaim);
     const out = await composed(Buffer.from('hello'));
     expect(out.toString()).toBe('HELLO!');
+  });
+
+  it('forwards request context to every composed transform', () => {
+    const req = { url: '/v1/alpha/search' };
+    const first = jest.fn(() => null);
+    const second = jest.fn(() => null);
+    composeBodyTransforms(first, second)(Buffer.from('hello'), req);
+    expect(first).toHaveBeenCalledWith(expect.any(Buffer), req);
+    expect(second).toHaveBeenCalledWith(expect.any(Buffer), req);
   });
 });

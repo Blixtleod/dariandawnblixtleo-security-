@@ -1,4 +1,4 @@
-import { detectHostDnsServers, DEFAULT_DNS_SERVERS } from './dns-resolver';
+import { detectHostDnsServers, DEFAULT_DNS_SERVERS, filterForNetworkIsolation } from './dns-resolver';
 import * as fs from 'fs';
 
 jest.mock('fs');
@@ -82,6 +82,42 @@ describe('detectHostDnsServers', () => {
     expect(mockLogger.warn).toHaveBeenCalled();
   });
 
+  it('uses usable servers from the secondary file when the primary file is only loopback', () => {
+    mockedFs.readFileSync.mockImplementation((filePath: any) => {
+      if (filePath === '/run/systemd/resolve/resolv.conf') {
+        return 'nameserver 127.0.0.53\n';
+      }
+      if (filePath === '/etc/resolv.conf') {
+        return 'nameserver 127.0.0.53\nnameserver 9.9.9.9\n';
+      }
+      throw new Error('ENOENT');
+    });
+    const result = detectHostDnsServers(mockLogger as any);
+    // Only the secondary file holds a usable upstream, so this proves it was consulted
+    expect(result).toEqual(['9.9.9.9']);
+    expect(mockLogger.warn).not.toHaveBeenCalled();
+    expect(mockLogger.info).toHaveBeenCalledWith(
+      expect.stringContaining('/etc/resolv.conf')
+    );
+  });
+
+  it('falls back to DEFAULT_DNS_SERVERS when every file contains only loopback resolvers', () => {
+    mockedFs.readFileSync.mockImplementation((filePath: any) => {
+      if (filePath === '/run/systemd/resolve/resolv.conf') {
+        return 'nameserver 127.0.0.53\n';
+      }
+      if (filePath === '/etc/resolv.conf') {
+        return 'nameserver 127.0.0.11\nnameserver ::1\n';
+      }
+      throw new Error('ENOENT');
+    });
+    const result = detectHostDnsServers(mockLogger as any);
+    expect(result).toEqual(DEFAULT_DNS_SERVERS);
+    expect(mockLogger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('falling back to')
+    );
+  });
+
   it('returns DEFAULT_DNS_SERVERS when no files are readable', () => {
     mockedFs.readFileSync.mockImplementation(() => {
       throw new Error('ENOENT');
@@ -119,5 +155,60 @@ describe('detectHostDnsServers', () => {
 describe('DEFAULT_DNS_SERVERS', () => {
   it('should have correct default DNS servers', () => {
     expect(DEFAULT_DNS_SERVERS).toEqual(['8.8.8.8', '8.8.4.4']);
+  });
+});
+
+describe('filterForNetworkIsolation', () => {
+  it('returns public DNS servers unchanged', async () => {
+    const result = await filterForNetworkIsolation(['8.8.8.8', '8.8.4.4'], mockLogger as any);
+    expect(result).toEqual(['8.8.8.8', '8.8.4.4']);
+    expect(mockLogger.warn).not.toHaveBeenCalled();
+  });
+
+  it('preserves Azure DHCP DNS in network-isolation mode', async () => {
+    const result = await filterForNetworkIsolation(['168.63.129.16'], mockLogger as any);
+    expect(result).toEqual(['168.63.129.16']);
+    expect(mockLogger.warn).not.toHaveBeenCalled();
+  });
+
+  it('preserves Tailscale Magic DNS in network-isolation mode', async () => {
+    const result = await filterForNetworkIsolation(['100.100.100.100'], mockLogger as any);
+    expect(result).toEqual(['100.100.100.100']);
+    expect(mockLogger.warn).not.toHaveBeenCalled();
+  });
+
+  it('preserves link-local DNS addresses', async () => {
+    const result = await filterForNetworkIsolation(['169.254.1.1'], mockLogger as any);
+    expect(result).toEqual(['169.254.1.1']);
+    expect(mockLogger.warn).not.toHaveBeenCalled();
+  });
+
+  it('preserves GKE NodeLocal DNS', async () => {
+    const result = await filterForNetworkIsolation(['169.254.20.10'], mockLogger as any);
+    expect(result).toEqual(['169.254.20.10']);
+    expect(mockLogger.warn).not.toHaveBeenCalled();
+  });
+
+  it('preserves mixed resolver lists without substituting public DNS', async () => {
+    const result = await filterForNetworkIsolation(
+      ['168.63.129.16', '8.8.8.8', '1.1.1.1'],
+      mockLogger as any
+    );
+    expect(result).toEqual(['168.63.129.16', '8.8.8.8', '1.1.1.1']);
+    expect(mockLogger.warn).not.toHaveBeenCalled();
+  });
+
+  it('keeps RFC1918 corporate DNS servers intact', async () => {
+    const result = await filterForNetworkIsolation(
+      ['10.0.0.1', '192.168.1.1'],
+      mockLogger as any
+    );
+    expect(result).toEqual(['10.0.0.1', '192.168.1.1']);
+    expect(mockLogger.warn).not.toHaveBeenCalled();
+  });
+
+  it('uses default logger when no logger is provided', async () => {
+    // Should not throw when called without a logger
+    await expect(filterForNetworkIsolation(['8.8.8.8'])).resolves.toEqual(['8.8.8.8']);
   });
 });

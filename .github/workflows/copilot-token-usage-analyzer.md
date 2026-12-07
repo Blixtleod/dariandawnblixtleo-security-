@@ -4,6 +4,7 @@ on:
   schedule: daily
   workflow_dispatch:
 permissions:
+  copilot-requests: write
   contents: read
   actions: read
   issues: read
@@ -29,11 +30,12 @@ safe-outputs:
     title-prefix: "\U0001F4CA Copilot Token Usage Report"
     labels: [token-usage-report]
     close-older-issues: true
+model: router
 engine:
   id: copilot
-  model: gpt-5.4-mini
+  version: "1.0.98"
 max-ai-credits: 2500
-timeout-minutes: 15
+timeout-minutes: 25
 steps:
   - name: Download Copilot workflow logs
     env:

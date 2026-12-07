@@ -7,12 +7,17 @@ on:
     branches: [main]
   workflow_dispatch:
 permissions:
+  copilot-requests: write
   contents: read
   actions: read
   issues: read
   pull-requests: read
 imports:
   - uses: shared/mcp/gh-aw.md
+engine:
+  id: copilot
+  version: 1.0.101
+  checksums-sha256: 018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be
 network:
   allowed:
     - github
@@ -27,7 +32,11 @@ safe-outputs:
     title-prefix: "\u26a1 Claude Token Optimization"
     labels: [claude-token-optimization]
     close-older-issues: true
-timeout-minutes: 15
+  noop:
+    max: 1
+    report-as-issue: false
+model: router
+timeout-minutes: 25
 sandbox:
   agent:
     id: awf
@@ -59,9 +68,25 @@ steps:
       gh aw logs \
         --engine claude \
         --start-date -7d \
+        --artifacts agent \
         --json \
         -c 50 \
+        -o /tmp/gh-aw/token-audit/logs \
         > /tmp/gh-aw/token-audit/claude-logs.json || LOGS_EXIT=$?
+
+      GRAPH_EXIT=0
+      gh aw logs \
+        --engine claude \
+        --start-date -7d \
+        --artifacts agent \
+        --tool-graph \
+        --format console \
+        -c 50 \
+        -o /tmp/gh-aw/token-audit/tool-graphs \
+        > /tmp/gh-aw/token-audit/claude-tool-graphs.mmd || GRAPH_EXIT=$?
+      if [ "$GRAPH_EXIT" -ne 0 ]; then
+        echo "⚠️ Unable to generate Claude tool graphs (exit code $GRAPH_EXIT); continuing with transcripts"
+      fi
 
       if [ -s /tmp/gh-aw/token-audit/claude-logs.json ]; then
         TOTAL=$(jq '.runs | length' /tmp/gh-aw/token-audit/claude-logs.json)
@@ -158,15 +183,26 @@ You are an AI agent that reads the latest Claude token usage report and produces
 
 **IMPORTANT:** Stay focused on the task. Follow these steps in order. Do not read or explore unrelated workflow files. You may use: (1) the pre-downloaded run data at `/tmp/gh-aw/token-audit/`, (2) the latest token usage report issue if one exists, and (3) the staged target workflow file at `/tmp/gh-aw/token-audit/target-workflow.md`.
 
+Every successful run must end with exactly one terminal safe output: create the optimization issue when recommendations are ready, or call `noop` with a brief explanation when no issue should be created. Never finish with only a text response or log message.
+
 The pre-agent step already selected the top workflow candidate as `$TOP_WORKFLOW` and resolved its source path as `$WORKFLOW_FILE`. Read `/tmp/gh-aw/token-audit/target-workflow.md` directly. Do **not** search `.github/workflows` for the workflow file again.
 
-If `$TOP_WORKFLOW` is empty or `$TARGET_NOT_FOUND` is `1`, log that no eligible workflow file could be staged, exit immediately, and do not call any safe-output tools.
+If `$TOP_WORKFLOW` is empty or `$TARGET_NOT_FOUND` is `1`, log that no eligible workflow file could be staged, then call `noop` with that explanation instead of creating an issue.
+
+Perform this check before Step 1. If the staged target file is empty, also call `noop` immediately. Do not query report issues, scan run directories, or try to reconstruct a target when none was staged.
+
+## Execution Budget and Completion
+
+- Spend at most 15 minutes on discovery and analysis; reserve the remaining 10 minutes for writing and submitting the terminal safe output.
+- Batch metric and tool-call extraction into one pass per usable successful target-workflow transcript. Do not repeatedly rescan transcripts to reconcile the same metrics.
+- If report and trace metrics disagree, label their sources and the discrepancy, leave unresolved values unknown, and continue. Once there is evidence for one to three actionable recommendations, stop investigating and proceed to Step 6.
+- When the analysis budget is reached or a timeout warning arrives, stop optional investigation. Create the issue using only supported findings and explicitly note evidence gaps; if no actionable recommendation is supported, call `report_incomplete` with the blocker and stop. Do not debug or repair unavailable tools or MCP connections.
 
 ## Step 1: Find the Latest Token Usage Report
 
 Use `gh issue list --repo "$GITHUB_REPOSITORY" --label claude-token-usage-report --state all --limit 1 --json number,title,body,createdAt,url` to fetch the most recent Claude token usage report issue.
 
-If no report exists, do **not** create an issue. Simply log a message noting that no token usage report was found and that the `claude-token-usage-analyzer` workflow should run first. Then stop without calling any safe-output tools.
+If no report exists, do **not** create an optimization issue. Log that no token usage report was found and that the `claude-token-usage-analyzer` workflow should run first, then call `noop` with that explanation.
 
 Read the full issue body to extract per-workflow statistics.
 
@@ -202,6 +238,22 @@ Read **only** the staged target workflow file. Do not open or read other workflo
 The pre-agent step downloaded the last 7 days of Claude workflow logs to `/tmp/gh-aw/token-audit/claude-logs.json`. Filter that file for `$TOP_WORKFLOW` to inspect only the selected workflow's runs.
 
 Determine per-run token breakdown, average turns, error patterns, cache write vs read ratio, and which tools are actually used vs loaded (`tool_usage` and `mcp_tool_usage` fields).
+
+### Trace-level redundancy hypotheses
+
+Use the Mermaid graph at `/tmp/gh-aw/token-audit/claude-tool-graphs.mmd` to orient the analysis, then inspect only successful target-workflow run transcripts under `/tmp/gh-aw/token-audit/logs/`. Locate transcript/tool-call files with `find`/`jq`; do not assume a fixed artifact layout. Count non-final tool calls per run, excluding the final response and failed run setup, and retain run ID, turn number, call index, tool name, normalized arguments, and result status.
+
+Flag only evidence-backed **hypotheses**, citing the run ID and turn/call index:
+- repeated reads of the same resource with identical arguments and no intervening write;
+- retries with identical arguments after a failure or timeout;
+- broad exploratory calls later superseded by a more specific call for the same goal;
+- calls whose result is not reflected in later reasoning or the final response.
+
+Do not infer redundancy from aggregate counts alone. If transcripts are unavailable or ambiguous, say so and do not manufacture evidence.
+
+### Empirical tool-call cap
+
+For successful target-workflow runs with usable traces, calculate the non-final tool-call count per run and report p50 and p95 using nearest-rank percentiles, including sample size and supporting run IDs. Recommend `--max-num-tool-calls` as p95 + 2, with the exact integer, only when there are at least 3 usable runs, p95 is no more than twice p50, and fewer than 20% of runs are within two calls of the observed maximum. Otherwise flag high variance or ceiling risk and request more data. Explain how the proposed cap bounds retries/runaways without changing the observed happy path.
 
 ## Step 5: Generate Optimization Recommendations
 

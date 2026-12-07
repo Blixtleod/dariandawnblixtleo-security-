@@ -97,6 +97,43 @@ describe('API proxy split builders', () => {
     }
   });
 
+  it('buildProviderTargetEnv preserves an explicit http:// scheme for API targets', () => {
+    const env = buildProviderTargetEnv({
+      ...baseConfig,
+      workDir: '/tmp/awf-test',
+      anthropicApiTarget: 'http://gateway.example.com',
+    });
+
+    expect(env.ANTHROPIC_API_TARGET).toBe('http://gateway.example.com');
+  });
+
+  it('buildProviderTargetEnv strips an explicit https:// scheme for API targets', () => {
+    const env = buildProviderTargetEnv({
+      ...baseConfig,
+      workDir: '/tmp/awf-test',
+      anthropicApiTarget: 'https://gateway.example.com',
+    });
+
+    expect(env.ANTHROPIC_API_TARGET).toBe('gateway.example.com');
+  });
+
+  it('exposes in-network proxy URLs without requiring provider credentials', () => {
+    const env = buildAgentCredentialEnv({
+      config: { ...baseConfig, workDir: '/tmp/awf-test', enableApiProxy: true },
+      networkConfig: { ...networkConfig, proxyIp: '172.42.0.30' },
+    });
+
+    expect(env).toMatchObject({
+      AWF_API_PROXY_IP: '172.42.0.30',
+      AWF_API_PROXY_OPENAI_URL: 'http://172.42.0.30:10000',
+      AWF_API_PROXY_ANTHROPIC_URL: 'http://172.42.0.30:10001',
+      AWF_API_PROXY_COPILOT_URL: 'http://172.42.0.30:10002',
+      AWF_API_PROXY_GEMINI_URL: 'http://172.42.0.30:10003',
+      AWF_API_PROXY_VERTEX_URL: 'http://172.42.0.30:10004',
+      AWF_API_PROXY_FOUNDRY_URL: 'http://172.42.0.30:10005',
+    });
+  });
+
   it('buildAgentCredentialEnv builds isolated agent credentials', () => {
     const agentEnvAdditions = buildAgentCredentialEnv({
       config: {

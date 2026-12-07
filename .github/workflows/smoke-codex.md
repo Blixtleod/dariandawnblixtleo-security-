@@ -15,36 +15,95 @@ permissions:
   pull-requests: read
   discussions: read
 name: Smoke Codex
+model: gpt-5.4
 engine:
   id: codex
-  model: gpt-5.4
-sandbox:
-  mcp:
-    version: latest
+  version: "0.163.0"
 strict: false
 jobs:
+  verify_playwright:
+    needs: activation
+    if: needs.activation.outputs.daily_ai_credits_exceeded != 'true' && needs.activation.outputs.daily_ai_credits_guardrail_status != 'quota_blocked'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted browser check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.workflow_sha }}
+          persist-credentials: false
+      - name: Setup Node.js for browser check
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build trusted AWF
+        run: npm ci && npm run build
+      - name: Build trusted AWF smoke images
+        timeout-minutes: 35
+        run: bash scripts/ci/build-smoke-images.sh squid agent api-proxy
+      - name: Locate trusted browser check
+        id: browser_check_source
+        run: |
+          if [ -f .github/workflows/shared/check-codex-playwright.cjs ]; then
+            echo "path=.github/workflows/shared/check-codex-playwright.cjs" >> "$GITHUB_OUTPUT"
+            echo "bootstrap=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=.codex-browser-bootstrap/.github/workflows/shared/check-codex-playwright.cjs" >> "$GITHUB_OUTPUT"
+            echo "bootstrap=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Bootstrap only until the helper is present on the trusted base.
+      - name: Checkout pinned browser check
+        if: steps.browser_check_source.outputs.bootstrap == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: github/gh-aw-firewall
+          ref: 6d417bd1558331f1c4bff44660630f9a2198b3ca
+          path: .codex-browser-bootstrap
+          sparse-checkout: .github/workflows/shared/check-codex-playwright.cjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Provision Playwright Chromium
+        env:
+          NPM_CONFIG_MIN_RELEASE_AGE: '3'
+          BROWSER_CHECK_PATH: ${{ steps.browser_check_source.outputs.path }}
+        run: |
+          tools="$RUNNER_TEMP/codex-browser"
+          npm install --ignore-scripts --prefix "$tools" @playwright/cli@0.1.21
+          PLAYWRIGHT_BROWSERS_PATH="$tools/browsers" node "$tools/node_modules/playwright/cli.js" install chromium
+          cp "$BROWSER_CHECK_PATH" "$tools/"
+      - name: Check GitHub title through AWF
+        run: |
+          tools="$RUNNER_TEMP/codex-browser"
+          node dist/cli.js --image-registry awf-smoke --image-tag "${AWF_SMOKE_IMAGE_TAG:?}" --skip-pull --allow-domains github.com,githubassets.com \
+            --mount "$tools:$tools:ro" -- /usr/bin/env \
+            "PATH=$tools/node_modules/.bin:$PATH" "PLAYWRIGHT_BROWSERS_PATH=$tools/browsers" \
+            node "$tools/check-codex-playwright.cjs"
+  agent:
+    needs: verify_playwright
+    if: needs.verify_playwright.result == 'success'
   verify_token_usage:
     needs: agent
-    if: always() && needs.agent.result != 'skipped' && needs.agent.result != 'cancelled'
+    if: needs.agent.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: Download agent artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: agent
           path: /tmp/gh-aw-agent
       - name: Token-usage sanity check
         run: node scripts/ci/check-token-usage.js --artifact-root /tmp/gh-aw-agent --engine codex
 imports:
-  - shared/gh.md
   - shared/reporting.md
-  - shared/github-queries-safe-input.md
 network:
   allowed:
     - defaults
@@ -56,6 +115,7 @@ tools:
   github:
     mode: gh-proxy
   playwright:
+    version: "0.1.21"
   edit:
   bash:
     - "*"
@@ -65,6 +125,8 @@ safe-outputs:
     add-comment:
       hide-older-comments: true
       max: 2
+      target: "*"
+      discussions: true
     create-issue:
       expires: 2h
       close-older-issues: true
@@ -76,12 +138,16 @@ safe-outputs:
       run-started: "🔮 The ancient spirits stir... [{workflow_name}]({run_url}) awakens to divine this {event_type}..."
       run-success: "✨ The prophecy is fulfilled... [{workflow_name}]({run_url}) has completed its mystical journey. The stars align. 🌟"
       run-failure: "🌑 The shadows whisper... [{workflow_name}]({run_url}) {status}. The oracle requires further meditation..."
-timeout-minutes: 15
+timeout-minutes: 20
+steps:
+  - name: Build local AWF smoke images
+    timeout-minutes: 35
+    run: bash "${RUNNER_TEMP}/awf-smoke/build-smoke-images.sh" squid agent api-proxy cli-proxy
 post-steps:
   - name: Validate safe outputs were invoked
+    env:
+      OUTPUTS_FILE: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}
     run: |
-      OUTPUTS_FILE="${GH_AW_SAFE_OUTPUTS:-${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl}"
-
       # Detect permission-blocked writes (PR runs with read-only permissions)
       PERMISSION_BLOCKED=false
       for LOG_FILE in "/tmp/gh-aw/agent-stdio.log" "${RUNNER_TEMP}/gh-aw/agent-stdio.log"; do
@@ -121,19 +187,27 @@ post-steps:
 
 # Smoke Test: Codex Engine Validation
 
+Each job prepares its own run-tagged local AWF images with a separate 35-minute
+build budget. The browser job builds from the trusted base checkout; the Codex
+job builds from the checked-out code using the helper preserved before PR
+checkout. Both AWF calls select those images with `--skip-pull`, leaving the
+20-minute Codex execution budget for startup and smoke checks rather than cold
+image builds. The browser check remains a required gate for the Codex job.
+
 **IMPORTANT: Keep all outputs extremely short and concise. Use single-line responses where possible. No verbose explanations.**
 
 ## Test Requirements
 
 1. **GitHub MCP Testing**: Review the last 2 merged pull requests in `__GH_AW_GITHUB_REPOSITORY__`
-2. **Safe Inputs GH CLI Testing**: Use the `safeinputs-gh` tool to query 2 pull requests from `__GH_AW_GITHUB_REPOSITORY__` (use args: `pr list --repo __GH_AW_GITHUB_REPOSITORY__ --limit 2 --json number,title,author`)
-3. **Playwright Testing**: Use the playwright tools to navigate to https://github.com and verify the page title contains "GitHub" (do NOT try to install playwright - use the provided MCP tools)
+2. **GitHub PR Detail Testing**: Use the GitHub tools to retrieve the number, title, and author of 2 pull requests from `__GH_AW_GITHUB_REPOSITORY__`
+3. **Playwright Testing**: This job only starts after a separate, trusted AWF job verifies that the provisioned Chromium can read the GitHub page title and close its isolated session. Include that completed check in the report; do not rerun it or create evidence files.
+   - The check disables only Chromium's nested sandbox because AWF's chroot and `no-new-privileges` prevent it from working. This smoke-only exception does not change AWF defaults or grant the browser access to the Codex job's workspace or credentials.
 4. **File Writing Testing**: Create a test file `/tmp/gh-aw/agent/smoke-test-codex-${{ github.run_id }}.txt` with content "Smoke test passed for Codex at $(date)" (create the directory if it doesn't exist)
 5. **Bash Tool Testing**: Execute bash commands to verify file creation was successful (use `cat` to read the file back)
 6. **Discussion Interaction Testing**: 
-   - Use the `github-discussion-query` safe-input tool with params: `limit=1, jq=".[0]"` to get the latest discussion from `__GH_AW_GITHUB_REPOSITORY__`
+   - Use the GitHub tools to get the latest discussion from `__GH_AW_GITHUB_REPOSITORY__`
    - Extract the discussion number from the result (e.g., if the result is `{"number": 123, "title": "...", ...}`, extract 123) and validate it is a positive integer (>0)
-   - Only if a valid discussion number exists, use the `add_comment` tool with `discussion_number: <extracted_number>` to add a mystical, oracle-themed comment stating that the smoke test agent was here
+   - Only if a valid discussion number exists, use the `add_comment` tool with `item_number: <extracted_number>` to add a mystical, oracle-themed comment stating that the smoke test agent was here
    - If no valid discussion number is available, skip the discussion comment and continue (do not call `add_comment` with empty or null targets)
 8. **Build AWF**: Run `npm ci && npm run build` to verify the agent can successfully build the AWF project. If the command fails, mark this test as ❌ and report the failure.
 
@@ -146,7 +220,11 @@ post-steps:
 
 If step 7 produced a valid discussion number (>0), use the `add_comment` tool to add a **mystical oracle-themed comment** to that discussion - be creative and use mystical language like "🔮 The ancient spirits stir..."
 
+For safe-output comment calls, use the `safeoutputs` CLI from a login shell (`/bin/bash -lc`); non-login shells may not include it in `PATH`. Pass each `add_comment` payload as one positional JSON argument outside the `-lc` command string, for example: `/bin/bash -lc 'safeoutputs add_comment "$1"' -- '{"item_number": 123, "body": "Smoke Codex result: PASS"}'`. Keep PR titles and other untrusted comment text out of the `-lc` command string; JSON-escape it and encode apostrophes as `\u0027` before placing it in the single-quoted payload. Do not build comment payloads with `jq`, pipe JSON through stdin, or retry from a non-login shell.
+
 If all tests pass on a pull request trigger:
 - Use the `add_labels` safe-output tool to add the label `smoke-codex` to the pull request
 
 **If triggered by workflow_dispatch or schedule** (no PR context), call `noop` with a concise PASS/FAIL summary instead. Do NOT attempt to add pull request comments or labels when there is no pull request.
+
+If any required check fails, report overall FAIL and call `report_incomplete`; never label the run as passing or treat a failed browser check as an optional skip.

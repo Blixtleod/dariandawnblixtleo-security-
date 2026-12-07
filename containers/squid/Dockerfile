@@ -1,71 +1,70 @@
-FROM ubuntu/squid:latest
+FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS squid-builder
 
-# Optionally switch to Azure apt mirror for faster package fetches in CI
-# Only rewrite if azure.archive.ubuntu.com is resolvable (BuildKit DNS can fail)
-# Falls back to default archive.ubuntu.com which is universally reachable
-RUN if getent hosts azure.archive.ubuntu.com >/dev/null 2>&1; then \
-      echo "Using Azure apt mirror (DNS resolved successfully)"; \
-      if [ -f /etc/apt/sources.list ]; then \
-        sed -i 's|http://archive.ubuntu.com|http://azure.archive.ubuntu.com|g' /etc/apt/sources.list; \
-        sed -i 's|http://security.ubuntu.com|http://azure.archive.ubuntu.com|g' /etc/apt/sources.list; \
-      fi; \
-      if [ -d /etc/apt/sources.list.d ]; then \
-        find /etc/apt/sources.list.d -name '*.sources' -exec \
-          sed -i 's|http://archive.ubuntu.com|http://azure.archive.ubuntu.com|g' {} + 2>/dev/null || true; \
-        find /etc/apt/sources.list.d -name '*.sources' -exec \
-          sed -i 's|http://security.ubuntu.com|http://azure.archive.ubuntu.com|g' {} + 2>/dev/null || true; \
-      fi; \
-    else \
-      echo "Azure apt mirror not reachable, using default archive.ubuntu.com"; \
-    fi
+# Keep the source version aligned with the runtime package below.
+ARG SQUID_VERSION=7.6
+RUN apk add --no-cache build-base autoconf automake libtool heimdal-dev \
+    libcap-dev linux-headers openssl-dev perl-dev curl
+WORKDIR /build
+RUN curl -fsSL "https://github.com/squid-cache/squid/archive/refs/tags/SQUID_$(echo "$SQUID_VERSION" | tr . _).tar.gz" -o squid.tar.gz && \
+    echo "f58060a8bb6299f4753af7f02aebe210317258fc79632b43de2f4ef2b5b832f3df9054e906d13f2e45af7e012f8c6254e456ef3513414d8239a2d7b4e2e7f368  squid.tar.gz" | sha512sum -c - && \
+    tar -xzf squid.tar.gz --strip-components=1
+COPY clienthello-eof.patch /build/clienthello-eof.patch
+# Remove this downstream guard once the packaged Squid handles pre-ClientHello EOF.
+RUN patch -p1 < clienthello-eof.patch && \
+    autoreconf -fiv && \
+    CFLAGS="-Os -fstack-clash-protection -Wformat -Werror=format-security -fno-plt" \
+    CXXFLAGS="-O2 -fstack-clash-protection -Wformat -Werror=format-security -fno-plt -D_GLIBCXX_ASSERTIONS=1" \
+    LDFLAGS="-Wl,--as-needed,-O1,--sort-common -Wl,-z,pack-relative-relocs" \
+    ./configure \
+      --prefix=/usr --datadir=/usr/share/squid --sysconfdir=/etc/squid \
+      --libexecdir=/usr/lib/squid --localstatedir=/var --with-logdir=/var/log/squid \
+      --disable-strict-error-checking --disable-arch-native \
+      --enable-removal-policies=lru,heap --enable-storeio=aufs,ufs,diskd,rock \
+      --enable-auth-basic --enable-auth-digest --enable-auth-negotiate \
+      --disable-mit --enable-heimdal --enable-delay-pools \
+      --enable-openssl --enable-ssl-crtd --enable-linux-netfilter \
+      --enable-ident-lookups --enable-useragent-log --enable-cache-digests \
+      --enable-referer-log --enable-async-io --enable-truncate --enable-arp-acl \
+      --enable-htcp --enable-carp --enable-poll --enable-epoll \
+      --enable-follow-x-forwarded-for --with-large-files \
+      --with-default-user=squid --with-openssl && \
+    make -j2 && \
+    make DESTDIR=/install install-strip
 
-# Install additional tools for debugging, healthcheck, and SSL Bump
-# apt_update_retry: retries up to 3 times with backoff; if all fail, reverts to archive.ubuntu.com
+FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+ARG SQUID_VERSION=7.6
+
+# Install Squid and supporting tools needed by runtime health checks and diagnostics.
+# Keep bash + shadow so the compose preflight can continue to drop privileges with:
+#   su -s /bin/bash proxy -c ...
 RUN set -eux; \
-    force_archive_mirror() { \
-      echo "Falling back to archive.ubuntu.com mirror..." >&2; \
-      if [ -f /etc/apt/sources.list ]; then \
-        sed -i 's|http://azure.archive.ubuntu.com|http://archive.ubuntu.com|g' /etc/apt/sources.list; \
-        sed -i 's|http://security.ubuntu.com|http://archive.ubuntu.com|g' /etc/apt/sources.list 2>/dev/null || true; \
-      fi; \
-      if [ -d /etc/apt/sources.list.d ]; then \
-        find /etc/apt/sources.list.d -name '*.sources' -exec \
-          sed -i -e 's|http://azure.archive.ubuntu.com|http://archive.ubuntu.com|g' \
-                 -e 's|http://security.ubuntu.com|http://archive.ubuntu.com|g' {} + 2>/dev/null || true; \
-      fi; \
-      rm -rf /var/lib/apt/lists/* && apt-get update; \
-    }; \
-    apt_update_retry() { \
-      local i; for i in 1 2 3; do \
-        rm -rf /var/lib/apt/lists/*; \
-        if apt-get update > /tmp/apt-update.log 2>&1; then \
-          cat /tmp/apt-update.log; \
-          if ! grep -q "Failed to fetch" /tmp/apt-update.log; then return 0; fi; \
-        else \
-          cat /tmp/apt-update.log; \
-        fi; \
-        echo "apt-get update attempt $i/3 failed or had fetch failures, retrying in $((i*10))s..." >&2; sleep $((i*10)); \
-      done; \
-      echo "All apt-get update retries failed, falling back to archive.ubuntu.com..." >&2; \
-      force_archive_mirror; \
-    }; \
-    apt_install_retry() { \
-      apt-get install -y --no-install-recommends "$@" && return 0; \
-      echo "apt-get install failed (likely mirror fetch timeout), forcing archive.ubuntu.com and retrying..." >&2; \
-      force_archive_mirror; \
-      apt-get install -y --no-install-recommends "$@"; \
-    }; \
-    PKGS="curl dnsutils net-tools netcat-openbsd openssl squid-openssl"; \
-    apt_update_retry && \
-    apt-get install -y --only-upgrade gpgv && \
-    apt_install_retry $PKGS && \
-    rm -rf /var/lib/apt/lists/*
+    apk add --no-cache \
+      bash \
+      bind-tools \
+      curl \
+      net-tools \
+      netcat-openbsd \
+      openssl \
+      shadow \
+      "squid~${SQUID_VERSION}"; \
+    # Alpine base assigns GID 13 to the 'news' group (and UID 9 to the 'news' user).
+    # AWF requires proxy user/group at UID/GID 13 for log-dir ownership compatibility.
+    # Remove the 'news' account first so those IDs are free to assign to 'proxy'.
+    userdel news 2>/dev/null || true; \
+    groupdel news 2>/dev/null || true; \
+    groupadd -r -g 13 proxy; \
+    useradd -r -u 13 -g proxy -M -s /sbin/nologin proxy
+
+# Preserve Alpine's runtime dependencies, helpers, and error pages.
+COPY --from=squid-builder /install/usr/sbin/squid /usr/sbin/squid
 
 # Create log directory and SSL database directory, ensure proxy user owns them
 RUN mkdir -p /var/log/squid /var/spool/squid /var/run/squid && \
     chown -R proxy:proxy /var/log/squid /var/spool/squid /var/run/squid /etc/squid
 
 # Copy entrypoint script
+COPY trust/ /opt/awf/trust/
+RUN sh /opt/awf/trust/install-system-trust.sh
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 

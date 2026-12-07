@@ -22,12 +22,14 @@ describe('API proxy sidecar: service configuration', () => {
       it('should not include api-proxy service when enableApiProxy is false', () => {
         const result = generateDockerCompose(mockConfig, mockNetworkConfigWithProxy);
         expect(result.services['api-proxy']).toBeUndefined();
+        expect(result.services.agent.environment).not.toHaveProperty('AWF_API_PROXY_COPILOT_URL');
       });
 
       it('should not include api-proxy service when enableApiProxy is true but no proxyIp', () => {
         const configWithProxy = { ...mockConfig, enableApiProxy: true, openaiApiKey: 'sk-test-key' };
         const result = generateDockerCompose(configWithProxy, mockNetworkConfig);
         expect(result.services['api-proxy']).toBeUndefined();
+        expect(result.services.agent.environment).not.toHaveProperty('AWF_API_PROXY_COPILOT_URL');
       });
 
       it('should include api-proxy service when enableApiProxy is true with OpenAI key', () => {
@@ -38,6 +40,53 @@ describe('API proxy sidecar: service configuration', () => {
         expect(proxy.container_name).toBe('awf-api-proxy');
         expect(proxy.user).toBe(`${getSafeHostUid()}:${getSafeHostGid()}`);
         expect((proxy.networks as any)['awf-net'].ipv4_address).toBe('172.30.0.30');
+      });
+
+      it('binds only the primary proxy to the selected command and per-run observation environment', () => {
+        const config = {
+          ...mockConfig, agentCommand: 'copilot --model x', enableApiProxy: true, openaiApiKey: 'fixture',
+          additionalEnv: { AWF_HARNESS_ENVIRONMENT: 'host:forged', AWF_SELECTED_HARNESS: 'forged' },
+        };
+        const generated = generateDockerCompose(config, mockNetworkConfigWithProxy);
+        const env = generated.services['api-proxy'].environment;
+        if (!env) throw new Error('Missing primary proxy environment');
+        expect(env).toMatchObject({ AWF_SELECTED_HARNESS: 'copilot-cli', AWF_HARNESS_BINARY: 'copilot' });
+        expect(env.AWF_HARNESS_ENVIRONMENT).toMatch(/^docker:/);
+        expect(generateDockerCompose(config, mockNetworkConfigWithProxy).services['api-proxy'].environment)
+          .toMatchObject({ AWF_HARNESS_ENVIRONMENT: env.AWF_HARNESS_ENVIRONMENT });
+        expect(generateDockerCompose({ ...config }, mockNetworkConfigWithProxy).services['api-proxy'].environment
+          ?.AWF_HARNESS_ENVIRONMENT).not.toBe(env.AWF_HARNESS_ENVIRONMENT);
+      });
+
+      it.each([false, true])('keeps Copilot proxy routing in-network with host access %s', (enableHostAccess) => {
+        const configWithProxy = {
+          ...mockConfig,
+          enableApiProxy: true,
+          enableHostAccess,
+          ...(enableHostAccess ? { allowHostServicePorts: '5432' } : {}),
+          copilotGithubToken: 'ghu_test_token',
+          additionalEnv: {
+            AWF_API_PROXY_COPILOT_URL: 'http://host.docker.internal:10002',
+          },
+        };
+        const result = generateDockerCompose(configWithProxy, mockNetworkConfigWithProxy);
+        const env = result.services.agent.environment as Record<string, string>;
+        const proxy = result.services['api-proxy'];
+
+        expect(env.AWF_API_PROXY_IP).toBe('172.30.0.30');
+        expect(env.AWF_API_PROXY_COPILOT_URL).toBe('http://172.30.0.30:10002');
+        expect(env.COPILOT_API_URL).toBe(env.AWF_API_PROXY_COPILOT_URL);
+        expect(env.NO_PROXY.split(',')).toContain('172.30.0.30');
+        expect(proxy.networks).toMatchObject({
+          'awf-net': { ipv4_address: '172.30.0.30' },
+        });
+        expect(result.services.agent.networks).toHaveProperty('awf-net');
+        expect(proxy.ports).toBeUndefined();
+        expect(proxy.network_mode).toBeUndefined();
+        if (enableHostAccess) {
+          expect(result.services.agent.extra_hosts).toHaveProperty(['host.docker.internal'], 'host-gateway');
+          expect(env.AWF_HOST_SERVICE_PORTS).toBe('5432');
+        }
       });
 
       it('should include api-proxy service when enableApiProxy is true with Anthropic key', () => {
@@ -112,6 +161,21 @@ describe('API proxy sidecar: service configuration', () => {
         expect(healthcheck.start_period).toBe('30s');
       });
 
+      it.each([
+        { openaiApiKey: 'sk-test-key' },
+        { authType: 'github-oidc', authProvider: 'anthropic' },
+      ])('should wait for healthy Squid before starting api-proxy with %o', (credentials) => {
+        const configWithProxy = { ...mockConfig, enableApiProxy: true, ...credentials };
+        const result = generateDockerCompose(configWithProxy, mockNetworkConfigWithProxy);
+        expect(result.services['api-proxy'].depends_on).toEqual({
+          'squid-proxy': { condition: 'service_healthy' },
+        });
+        expect(result.services['squid-proxy'].healthcheck).toBeDefined();
+        expect(result.services.agent.depends_on).toMatchObject({
+          'api-proxy': { condition: 'service_healthy' },
+        });
+      });
+
       it('should drop all capabilities', () => {
         const configWithProxy = { ...mockConfig, enableApiProxy: true, openaiApiKey: 'sk-test-key' };
         const result = generateDockerCompose(configWithProxy, mockNetworkConfigWithProxy);
@@ -173,6 +237,48 @@ describe('API proxy sidecar: service configuration', () => {
         const env = proxy.environment as Record<string, string>;
         expect(env.HTTP_PROXY).toBe('http://172.30.0.10:3128');
         expect(env.HTTPS_PROXY).toBe('http://172.30.0.10:3128');
+      });
+
+      it('should mount API proxy CA cert read-only and set NODE_EXTRA_CA_CERTS', () => {
+        const configWithProxy = {
+          ...mockConfig,
+          enableApiProxy: true,
+          openaiApiKey: 'sk-test-key',
+          apiProxyCaCert: '/etc/hosts',
+        };
+        const result = generateDockerCompose(configWithProxy, mockNetworkConfigWithProxy);
+        const proxy = result.services['api-proxy'];
+        const env = proxy.environment as Record<string, string>;
+        const caPath = '/usr/local/share/ca-certificates/awf-upstream-ca.crt';
+        expect(env.NODE_EXTRA_CA_CERTS).toBe(caPath);
+        expect(proxy.volumes).toContain(`/etc/hosts:${caPath}:ro`);
+      });
+
+      it('should resolve relative CA cert paths from the invocation directory', () => {
+        const configWithProxy = {
+          ...mockConfig,
+          enableApiProxy: true,
+          openaiApiKey: 'sk-test-key',
+          apiProxyCaCert: 'src/services/api-proxy-service-config.test.ts',
+        };
+        const result = generateDockerCompose(configWithProxy, mockNetworkConfigWithProxy);
+        expect(result.services['api-proxy'].volumes).toContain(
+          `${process.cwd()}/src/services/api-proxy-service-config.test.ts:/usr/local/share/ca-certificates/awf-upstream-ca.crt:ro`,
+        );
+      });
+
+      it.each([
+        ['', 'must be a non-empty path'],
+        ['/path/that/does/not/exist', 'file does not exist'],
+        ['/tmp', 'must refer to a file'],
+      ])('should reject invalid CA cert path %s', (caCert, message) => {
+        const configWithProxy = {
+          ...mockConfig,
+          enableApiProxy: true,
+          openaiApiKey: 'sk-test-key',
+          apiProxyCaCert: caCert,
+        };
+        expect(() => generateDockerCompose(configWithProxy, mockNetworkConfigWithProxy)).toThrow(message);
       });
 
       it('should set ANTHROPIC_BASE_URL in agent when Anthropic key is provided', () => {

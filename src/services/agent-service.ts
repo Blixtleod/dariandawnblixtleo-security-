@@ -1,15 +1,25 @@
 import * as path from 'path';
 import {
   AGENT_CONTAINER_NAME,
+  INIT_SIGNAL_DIR,
   IPTABLES_INIT_CONTAINER_NAME,
+  LEGACY_INIT_SIGNAL_DIR,
   SQUID_PORT,
 } from '../constants';
 import { ACT_PRESET_BASE_IMAGE, getSafeHostUid, getSafeHostGid } from '../host-identity';
-import { buildRuntimeImageRef } from '../image-tag';
-import { resolveDockerRuntime, runtimeNeedsStaticDns } from '../container-runtime';
+import { agentImageRole, resolveRuntimeImage } from '../image-resolver';
+import { resolveDockerRuntime, runtimeNeedsStaticDns, runtimeUsesComposeAgent } from '../container-runtime';
+import { buildInternalServiceHosts } from './internal-service-hosts';
 import { logger } from '../logger';
+import { dockerSensitiveTmpfs } from '../sensitive-paths';
 import { WrapperConfig } from '../types';
 import { NetworkConfig, ImageBuildConfig } from './squid-service';
+import { withInputPreflight } from '../input-preflight';
+import { harnessContext } from '../harness-observation';
+import {
+  supportsDockerHarnessObservation, withDockerHarnessObservation, dockerHarnessTmpfs,
+  DOCKER_HARNESS_ENVIRONMENT_LABEL,
+} from '../docker-harness-observation';
 
 // Re-export functions for backwards compatibility
 export { buildAgentEnvironment } from './agent-environment/environment-builder';
@@ -35,22 +45,9 @@ interface AgentServiceParams {
  */
 function buildAgentSecurityConfig(config: WrapperConfig): any {
   return {
-    // SECURITY: Hide sensitive directories from agent using tmpfs overlays (empty in-memory filesystems)
-    //
-    // 1. MCP logs: tmpfs over /tmp/gh-aw/mcp-logs prevents the agent from reading
-    //    MCP server logs inside the container. The host can still write to its own
-    //    /tmp/gh-aw/mcp-logs directory since tmpfs only affects the container's view.
-    //
-    // 2. WorkDir: tmpfs over workDir (e.g., /tmp/awf-<timestamp>) prevents the agent
-    //    from reading docker-compose.yml which contains environment variables (tokens,
-    //    API keys) in plaintext. Without this overlay, code inside the container could
-    //    extract secrets via: cat /tmp/awf-*/docker-compose.yml
-    //    Note: volume mounts of workDir subdirectories (agent-logs, squid-logs, etc.)
-    //    are mapped to different container paths (e.g., ~/.copilot/logs, /var/log/squid)
-    //    so they are unaffected by the tmpfs overlay on workDir.
-    //
-    // Hide both normal and /host-prefixed paths since /tmp is mounted at both
-    // /tmp and /host/tmp in chroot mode (which is always on)
+    // SECURITY: /tmp and the chroot-visible /host/tmp must be private filesystems.
+    // Binding the runner's /tmp exposes host IPC endpoints, including unauthenticated
+    // CoreCLR debug pipes created by GitHub Runner processes.
     //
     // /host/dev/shm: /dev is bind-mounted read-only (/dev:/host/dev:ro), which makes
     // /dev/shm read-only after chroot /host. POSIX semaphores and shared memory
@@ -58,12 +55,14 @@ function buildAgentSecurityConfig(config: WrapperConfig): any {
     // A tmpfs overlay at /host/dev/shm provides a writable, isolated in-memory filesystem.
     // Security: Docker containers use their own IPC namespace (no --ipc=host), so shared
     // memory is fully isolated from the host and other containers. Size is capped at 64MB
-    // (Docker's default). noexec and nosuid flags restrict abuse vectors.
+    // (Docker's default). Private tmpfs mounts retain nosuid; sensitive overlays are noexec.
     tmpfs: [
-      '/tmp/gh-aw/mcp-logs:rw,noexec,nosuid,size=1m',
-      '/host/tmp/gh-aw/mcp-logs:rw,noexec,nosuid,size=1m',
-      `${config.workDir}:rw,noexec,nosuid,size=1m`,
-      `/host${config.workDir}:rw,noexec,nosuid,size=1m`,
+      // Never share the host temporary root: same-UID host runtime IPC (including
+      // endpoints created after startup) must remain outside the agent mount tree.
+      // Executable temporary files are required by compilers and setup tools.
+      '/tmp:rw,exec,nosuid,nodev,size=2097152k',
+      '/host/tmp:rw,exec,nosuid,nodev,size=2097152k',
+      ...dockerSensitiveTmpfs(config.workDir),
       '/host/dev/shm:rw,noexec,nosuid,nodev,size=65536k',
     ],
     // SECURITY: NET_ADMIN is NOT granted to the agent container.
@@ -98,7 +97,11 @@ function buildAgentSecurityConfig(config: WrapperConfig): any {
     // instead of immediately OOM-killing the agent process.
     mem_limit: config.memoryLimit || '6g',
     memswap_limit: config.memoryLimit ? config.memoryLimit : '-1',  // Disable swap when user specifies limit
-    pids_limit: 1000,          // Max 1000 processes
+    // Default 1000 matches the historical hardcoded ceiling; configurable via
+    // --pids-limit / container.pidsLimit for JVM-heavy builds (javac, Android
+    // manifest merger) that spawn many threads and hit "unable to create native
+    // thread" errors under concurrent load. See github/gh-aw-firewall#7148.
+    pids_limit: config.pidsLimit || 1000,
     cpu_shares: 1024,          // Default CPU share
   };
 }
@@ -108,7 +111,6 @@ function buildAgentSecurityConfig(config: WrapperConfig): any {
  */
 export function buildAgentService(params: AgentServiceParams): any {
   const { config, networkConfig, environment, agentVolumes, dnsServers, imageConfig } = params;
-
   // Agent service configuration
   const agentService: any = {
     container_name: AGENT_CONTAINER_NAME,
@@ -144,8 +146,17 @@ export function buildAgentService(params: AgentServiceParams): any {
       start_period: '1s',
     },
     // Escape $ with $$ for Docker Compose variable interpolation
-    command: ['/bin/bash', '-c', config.agentCommand.replace(/\$/g, '$$$$')],
+    command: ['/bin/bash', '-c', withDockerHarnessObservation(
+      config, harnessContext(config), withInputPreflight(config.agentCommand, config.inputDirs),
+    ).replace(/\$/g, '$$$$')],
   };
+  if (supportsDockerHarnessObservation(config)) {
+    agentService.tmpfs.push(...dockerHarnessTmpfs(
+      environment.AWF_CHROOT_IDENTITY_UID || environment.AWF_USER_UID,
+      environment.AWF_CHROOT_IDENTITY_GID || environment.AWF_USER_GID,
+    ));
+    agentService.labels = { [DOCKER_HARNESS_ENVIRONMENT_LABEL]: harnessContext(config).environment };
+  }
 
   // Set working directory if specified (overrides Dockerfile WORKDIR)
   if (config.containerWorkDir) {
@@ -154,7 +165,9 @@ export function buildAgentService(params: AgentServiceParams): any {
   }
 
   // Enable host.docker.internal for agent when --enable-host-access is set
-  if (config.enableHostAccess) {
+  const shouldInjectHostGateway = config.enableHostAccess &&
+    !(config.networkIsolation && runtimeUsesComposeAgent(config.containerRuntime));
+  if (shouldInjectHostGateway) {
     agentService.extra_hosts = { 'host.docker.internal': 'host-gateway' };
     environment.AWF_ENABLE_HOST_ACCESS = '1';
   }
@@ -175,13 +188,14 @@ export function buildAgentService(params: AgentServiceParams): any {
     // compose-internal services the agent may need to reach by hostname.
     // See: https://github.com/google/gvisor/issues/7469
     if (runtimeNeedsStaticDns(config.containerRuntime)) {
-      if (!agentService.extra_hosts) {
-        agentService.extra_hosts = {};
-      }
-      agentService.extra_hosts['squid-proxy'] = networkConfig.squidIp;
-      if (networkConfig.proxyIp) {
-        agentService.extra_hosts['api-proxy'] = networkConfig.proxyIp;
-      }
+      agentService.extra_hosts = {
+        ...agentService.extra_hosts,
+        ...buildInternalServiceHosts({
+          squidIp: networkConfig.squidIp,
+          apiProxyIp: networkConfig.proxyIp,
+          cliProxyIp: networkConfig.cliProxyIp,
+        }),
+      };
       logger.debug('Injected compose-internal service hosts for static DNS compatibility');
     }
   }
@@ -196,9 +210,7 @@ export function buildAgentService(params: AgentServiceParams): any {
  *
  * Priority: GHCR preset images > local build (when requested or non-preset) > custom image passthrough
  *
- * Returns either `{ image: string }` (pull from registry) or
- * `{ build: { context, dockerfile, args } }` (local build), suitable for
- * spreading onto a Docker Compose service object.
+ * Returns either an image reference or a local build definition.
  */
 function resolveAgentImageConfig(
   config: WrapperConfig,
@@ -210,8 +222,7 @@ function resolveAgentImageConfig(
 
   if (useGHCR && isPreset && !config.buildLocal) {
     // The GHCR images already have the necessary setup for chroot mode
-    const imageName = agentImage === 'act' ? 'agent-act' : 'agent';
-    const image = buildRuntimeImageRef(registry, imageName, parsedTag);
+    const image = resolveRuntimeImage(config, agentImageRole(agentImage), registry, parsedTag);
     logger.debug(`Using GHCR image ${image}`);
     return { image };
   }
@@ -287,13 +298,30 @@ interface IptablesInitServiceParams {
  */
 export function buildIptablesInitService(params: IptablesInitServiceParams): any {
   const { agentService, environment, networkConfig, initSignalDir, dockerHostPathPrefix, hostGatewayIp } = params;
+  const setupCommand = [
+    'mkdir -p "$$AWF_INIT_SIGNAL_DIR"',
+    '/usr/local/bin/setup-iptables.sh > "$$AWF_INIT_SIGNAL_DIR/output.log" 2>&1',
+    'touch "$$AWF_INIT_SIGNAL_DIR/ready"',
+  ].join(' && ');
 
   // The init-signal mount must use the same source path that the agent container uses,
   // otherwise the two containers bind to different daemon-side directories and the
   // ready-file handshake fails. buildAgentVolumes() applies dockerHostPathPrefix to its
   // mounts, so do the same here via the shared helper.
-  const [initSignalMount] = applyHostPathPrefixToVolumes(
-    [`${initSignalDir}:/tmp/awf-init:rw`],
+  //
+  // The legacy path is bound here as well, and read-write. This container has its
+  // own mount namespace, so the agent-side legacy bind is invisible to it and
+  // cannot help. It matters because setup-iptables.sh in agent images released
+  // before the signal directory moved to /run writes its audit dump to a
+  // hardcoded LEGACY_INIT_SIGNAL_DIR path, under `set -e`: with the directory
+  // absent the redirection fails, the script exits non-zero before the `touch`
+  // above, and the agent waits out its full ready timeout and then fails. Both
+  // paths are the same host directory, so a new image simply ignores this one.
+  const [initSignalMount, legacyInitSignalMount] = applyHostPathPrefixToVolumes(
+    [
+      `${initSignalDir}:${INIT_SIGNAL_DIR}:rw`,
+      `${initSignalDir}:${LEGACY_INIT_SIGNAL_DIR}:rw`,
+    ],
     dockerHostPathPrefix,
   );
 
@@ -307,6 +335,7 @@ export function buildIptablesInitService(params: IptablesInitServiceParams): any
     // Only mount the init signal volume and the iptables setup script
     volumes: [
       initSignalMount,
+      legacyInitSignalMount,
     ],
     environment: {
       // Pass through environment variables needed by setup-iptables.sh
@@ -330,6 +359,7 @@ export function buildIptablesInitService(params: IptablesInitServiceParams): any
       AWF_SSL_BUMP_ENABLED: environment.AWF_SSL_BUMP_ENABLED || '',
       AWF_SSL_BUMP_INTERCEPT_PORT: environment.AWF_SSL_BUMP_INTERCEPT_PORT || '',
       AWF_HOST_GATEWAY_IP: hostGatewayIp || '',
+      AWF_INIT_SIGNAL_DIR: INIT_SIGNAL_DIR,
     },
     depends_on: {
       'agent': {
@@ -345,7 +375,7 @@ export function buildIptablesInitService(params: IptablesInitServiceParams): any
     // The init container only needs to run setup-iptables.sh directly.
     entrypoint: ['/bin/bash'],
     // Run setup-iptables.sh then signal readiness; log output to shared volume for diagnostics
-    command: ['-c', '/usr/local/bin/setup-iptables.sh > /tmp/awf-init/output.log 2>&1 && touch /tmp/awf-init/ready'],
+    command: ['-c', setupCommand],
     // Resource limits (init container exits quickly)
     mem_limit: '128m',
     pids_limit: 50,

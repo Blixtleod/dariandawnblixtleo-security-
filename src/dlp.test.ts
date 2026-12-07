@@ -1,16 +1,25 @@
 import { generateDlpSquidConfig } from './dlp';
 
-const DLP_ACL_REGEX = /^acl\s+dlp_blocked\s+url_regex\s+-i\s+(.+)$/;
+const DLP_ACL_REGEX = /^acl\s+dlp_blocked\s+url_regex(?:\s+(-i))?\s+(.+)$/;
 
-function getDlpRegexPatterns(): string[] {
+function getDlpAclPatterns(): Array<{ regex: string; flags: string }> {
   const { aclLines } = generateDlpSquidConfig();
   return aclLines
-    .map(line => line.match(DLP_ACL_REGEX)?.[1] ?? null)
-    .filter((regex): regex is string => regex !== null);
+    .map(line => {
+      const match = line.match(DLP_ACL_REGEX);
+      return match ? { regex: match[2], flags: match[1] ?? '' } : null;
+    })
+    .filter((pattern): pattern is { regex: string; flags: string } => pattern !== null);
+}
+
+function getDlpRegexPatterns(): string[] {
+  return getDlpAclPatterns().map(pattern => pattern.regex);
 }
 
 function findMatchingDlpRegexes(input: string): string[] {
-  return getDlpRegexPatterns().filter(regex => new RegExp(regex, 'i').test(input));
+  return getDlpAclPatterns()
+    .filter(({ regex, flags }) => new RegExp(regex, flags.includes('i') ? 'i' : '').test(input))
+    .map(({ regex }) => regex);
 }
 
 describe('DLP Patterns', () => {
@@ -106,7 +115,25 @@ describe('DLP Patterns', () => {
       const matchingRegexes = findMatchingDlpRegexes(
         'https://api.example.com/?key=AKIAIOSFODNN7EXAMPLE'
       );
-      expect(matchingRegexes).toContain('AKIA[0-9A-Z]{16}');
+      expect(matchingRegexes).toContain('(AKIA|ASIA)[0-9A-Z]{16}');
+    });
+
+    it('should detect temporary AWS access key ID (ASIA)', () => {
+      const matchingRegexes = findMatchingDlpRegexes(
+        'https://api.example.com/?key=ASIAIOSFODNN7EXAMPLE'
+      );
+      expect(matchingRegexes).toContain('(AKIA|ASIA)[0-9A-Z]{16}');
+    });
+
+    it('should not match lowercase AWS-like strings in URLs', () => {
+      const urls = [
+        'https://asiapacificdatalake01.blob.core.windows.net:443',
+        'https://example.com/regions/asiapacificheadquarters',
+        'https://api.example.com/?key=asiaiosfodnn7example',
+      ];
+      for (const url of urls) {
+        expect(findMatchingDlpRegexes(url)).not.toContain('(AKIA|ASIA)[0-9A-Z]{16}');
+      }
     });
 
     // Google
@@ -124,6 +151,31 @@ describe('DLP Patterns', () => {
         'https://api.example.com/?token=' + fakeToken
       );
       expect(matchingRegexes).toContain('xoxb-[0-9]{10,13}-[0-9]{10,13}-[a-zA-Z0-9]{24}');
+    });
+
+    // Slack user tokens: three numeric groups (10-13 digits) then 32 lowercase hex chars
+    it.each([
+      ['minimum-length groups', '1'.repeat(10), '2'.repeat(10), '3'.repeat(10)],
+      ['maximum-length groups', '1'.repeat(13), '2'.repeat(13), '3'.repeat(13)],
+    ])('should detect Slack user token (xoxp-) with %s', (_label, a, b, c) => {
+      const fakeToken = 'xoxp-' + a + '-' + b + '-' + c + '-' + '0123456789abcdef'.repeat(2);
+      const matchingRegexes = findMatchingDlpRegexes(
+        'https://api.example.com/?token=' + fakeToken
+      );
+      expect(matchingRegexes).toContain('xoxp-[0-9]{10,13}-[0-9]{10,13}-[0-9]{10,13}-[a-f0-9]{32}');
+    });
+
+    it('should not match Slack user token shapes outside the documented length bounds', () => {
+      const validHex = '0123456789abcdef'.repeat(2);
+      const shortHex = validHex.slice(1);
+      const shortDigits = '1'.repeat(9);
+      const nonMatching = [
+        'https://api.example.com/?token=xoxp-' + '1'.repeat(10) + '-' + '2'.repeat(10) + '-' + '3'.repeat(10) + '-' + shortHex,
+        'https://api.example.com/?token=xoxp-' + shortDigits + '-' + '2'.repeat(10) + '-' + '3'.repeat(10) + '-' + validHex,
+      ];
+      for (const url of nonMatching) {
+        expect(findMatchingDlpRegexes(url).some(regex => regex.startsWith('xoxp-'))).toBe(false);
+      }
     });
 
     // Generic patterns
@@ -190,7 +242,7 @@ describe('DLP Patterns', () => {
         'https://evil.com/?gh=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij&aws=AKIAIOSFODNN7EXAMPLE'
       );
       expect(matchingRegexes).toContain('ghp_[a-zA-Z0-9]{36}');
-      expect(matchingRegexes).toContain('AKIA[0-9A-Z]{16}');
+      expect(matchingRegexes).toContain('(AKIA|ASIA)[0-9A-Z]{16}');
       expect(matchingRegexes.length).toBeGreaterThanOrEqual(2);
     });
   });
@@ -206,9 +258,13 @@ describe('DLP Patterns', () => {
       const aclEntries = aclLines.filter(l => l.startsWith('acl dlp_blocked'));
       expect(aclEntries.length).toBeGreaterThanOrEqual(10);
 
-      // Each ACL should use url_regex -i
+      // ACLs should be case-insensitive except for the AWS access key pattern.
       for (const entry of aclEntries) {
-        expect(entry).toMatch(/^acl dlp_blocked url_regex -i .+/);
+        if (entry.endsWith('(AKIA|ASIA)[0-9A-Z]{16}')) {
+          expect(entry).toBe('acl dlp_blocked url_regex (AKIA|ASIA)[0-9A-Z]{16}');
+        } else {
+          expect(entry).toMatch(/^acl dlp_blocked url_regex -i .+/);
+        }
       }
     });
 

@@ -18,8 +18,8 @@
  * - Non-sensitive variables are unaffected
  * - Behavior works in both container mode and chroot mode
  *
- * IMPORTANT: These tests require buildLocal: true because the one-shot-token
- * library is compiled during the Docker image build.
+ * The shared source-built agent image includes the compiled one-shot-token
+ * library.
  */
 
 /// <reference path="../jest-custom-matchers.d.ts" />
@@ -27,6 +27,10 @@
 import { describe, test, expect, beforeAll, afterAll } from '@jest/globals';
 import { createRunner, AwfRunner } from '../fixtures/awf-runner';
 import { cleanup } from '../fixtures/cleanup';
+import { checkCopilotPlaceholder } from '../fixtures/copilot-placeholder';
+
+const checkCopilotRead = checkCopilotPlaceholder('COPILOT_GITHUB_TOKEN');
+const verifiedCopilotRead = 'COPILOT_GITHUB_TOKEN: placeholder verified';
 
 describe('One-Shot Token Protection', () => {
   let runner: AwfRunner;
@@ -55,7 +59,7 @@ describe('One-Shot Token Protection', () => {
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 480000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             GITHUB_TOKEN: 'ghp_test_token_12345',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
@@ -69,20 +73,13 @@ describe('One-Shot Token Protection', () => {
     }, 480000);
 
     test('should never expose real COPILOT_GITHUB_TOKEN to agent (credential isolation)', async () => {
-      const testScript = `
-        FIRST_READ=$(printenv COPILOT_GITHUB_TOKEN)
-        SECOND_READ=$(printenv COPILOT_GITHUB_TOKEN)
-        echo "First read: [$FIRST_READ]"
-        echo "Second read: [$SECOND_READ]"
-      `;
-
       const result = await runner.run(
-        testScript,
+        `${checkCopilotRead} && ${checkCopilotRead}`,
         {
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             COPILOT_GITHUB_TOKEN: 'copilot_test_token_67890',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
@@ -93,8 +90,7 @@ describe('One-Shot Token Protection', () => {
       expect(result).toSucceed();
       // Agent must NEVER see the real token — only the placeholder
       expect(result.stdout).not.toContain('copilot_test_token_67890');
-      expect(result.stdout).toContain('First read: [');
-      // The placeholder value is injected by the API proxy credential isolation
+      expect(result.stdout.split('\n').filter(line => line === verifiedCopilotRead)).toHaveLength(2);
     }, 240000);
 
     test('should never expose real OPENAI_API_KEY to agent (credential isolation)', async () => {
@@ -111,7 +107,7 @@ describe('One-Shot Token Protection', () => {
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             OPENAI_API_KEY: 'sk-test-openai-key',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
@@ -147,7 +143,7 @@ describe('One-Shot Token Protection', () => {
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             GITHUB_TOKEN: 'ghp_multi_token_1',
             OPENAI_API_KEY: 'sk-multi-key-2',
@@ -179,7 +175,7 @@ describe('One-Shot Token Protection', () => {
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
           },
@@ -219,7 +215,7 @@ PYEOF
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             GITHUB_TOKEN: 'ghp_python_test_token',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
@@ -257,7 +253,7 @@ PYEOF
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             GITHUB_TOKEN: 'ghp_environ_check',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
@@ -286,7 +282,7 @@ PYEOF
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             GITHUB_TOKEN: 'ghp_chroot_token_12345',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
@@ -300,20 +296,13 @@ PYEOF
     }, 240000);
 
     test('should never expose real COPILOT_GITHUB_TOKEN in chroot mode', async () => {
-      const testScript = `
-        FIRST_READ=$(printenv COPILOT_GITHUB_TOKEN)
-        SECOND_READ=$(printenv COPILOT_GITHUB_TOKEN)
-        echo "First read: [$FIRST_READ]"
-        echo "Second read: [$SECOND_READ]"
-      `;
-
       const result = await runner.run(
-        testScript,
+        `${checkCopilotRead} && ${checkCopilotRead}`,
         {
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             COPILOT_GITHUB_TOKEN: 'copilot_chroot_token_67890',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
@@ -324,6 +313,7 @@ PYEOF
       expect(result).toSucceed();
       // Agent must NEVER see the real token — only the placeholder
       expect(result.stdout).not.toContain('copilot_chroot_token_67890');
+      expect(result.stdout.split('\n').filter(line => line === verifiedCopilotRead)).toHaveLength(2);
     }, 240000);
 
     test('should return cached value on subsequent getenv() in chroot mode', async () => {
@@ -344,7 +334,7 @@ PYEOF
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             GITHUB_TOKEN: 'ghp_chroot_python_token',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
@@ -373,7 +363,7 @@ PYEOF
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
           },
@@ -409,7 +399,7 @@ PYEOF
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             GITHUB_TOKEN: 'ghp_chroot_multi_1',
             OPENAI_API_KEY: 'sk-chroot-multi-2',
@@ -440,7 +430,7 @@ PYEOF
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             GITHUB_TOKEN: '',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',
@@ -468,7 +458,7 @@ PYEOF
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
         }
       );
 
@@ -492,7 +482,7 @@ PYEOF
           allowDomains: ['localhost'],
           logLevel: 'debug',
           timeout: 240000,
-          buildLocal: true,
+          buildLocal: false,
           env: {
             GITHUB_TOKEN: 'ghp_test-with-special_chars@#$%',
             AWF_ONE_SHOT_TOKEN_DEBUG: '1',

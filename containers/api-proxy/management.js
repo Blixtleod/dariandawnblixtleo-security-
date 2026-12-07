@@ -7,7 +7,8 @@
  *   1. /health — aggregate health and key-validation status
  *   2. /metrics — raw metrics snapshot
  *   3. /reflect — list all proxy endpoints with their models cache
- *   4. handleManagementEndpoint — route the above on the designated management port
+ *   4. POST /select-model — bounded, read-only tier-fallback model selection
+ *   5. handleManagementEndpoint — route the above on the designated management port
  *
  * All functions are returned by createManagementHandlers(), which accepts
  * getter callbacks for the shared server state (adapters, models cache, etc.)
@@ -15,23 +16,31 @@
  */
 
 const metrics = require('./metrics');
-const { getModelApiMappingReflect } = require('./model-api-mapping');
+const { createHealthResponse } = require('./management/health');
+const { buildRoutingModelMetadata, createReflectEndpoints } = require('./management/reflection');
+const { createSelectModelHandler, writeJson } = require('./management/select-model-handler');
 
 /**
  * @typedef {object} ManagementDeps
  * @property {() => Array<object>}  getAdapters           - Returns registered adapters array
  * @property {() => Record<string, string[]|null>} getCachedModels - Returns model cache object
+ * @property {() => Record<string, object[]>} getRuntimeModelMetadata - Returns sanitized runtime metadata
+ * @property {() => Record<string, object[]>} [getRoutingModelMetadata] - Returns private runtime metadata for routing normalization
  * @property {() => boolean}        isModelFetchComplete  - Whether startup model fetch has run
  * @property {() => { complete: boolean, results: Record<string, object> }} getKeyValidationState
  * @property {() => import('./rate-limiter').RateLimiter} getLimiter
  * @property {string|undefined}     httpsProxy            - Value of HTTPS_PROXY env var at startup
  * @property {() => object|null}    getModelAliases       - Returns parsed MODEL_ALIASES (or null)
- * @property {() => { enabled: boolean, strategy: string }} getModelFallback - Returns fallback config
- * @property {() => Record<string, { enabled: boolean, strategy: string, suppressed: boolean, suppression_reason?: string }>} getEffectiveModelFallback - Returns provider-effective fallback summary
+ * @property {() => { enabled: boolean, excludeEngines: string[] }} getModelFallback - Returns fallback config
+ * @property {() => Record<string, { enabled: boolean, excludeEngines: string[], suppressed: boolean, suppression_reason?: string }>} getEffectiveModelFallback - Returns provider-effective fallback summary
  * @property {() => object}         getAiCreditsUsage     - Returns AI credits usage summary
+ * @property {() => object}         [getTimeoutSteeringUsage] - Returns runtime steering state
  * @property {() => object}         getMaxRunsUsage        - Returns max-runs usage summary
  * @property {() => object}         getMaxCacheMissesUsage - Returns max-cache-misses usage summary
  * @property {() => object}         getPermissionDeniedUsage - Returns permission-denied usage summary
+ * @property {{ allowedModels?: string[]|null, disallowedModels?: string[]|null }|null} [modelPolicy]
+ * @property {() => object[]|null} [getRecentModelDecisions] - Bounded, management-safe local outcomes
+ * @property {'primary-agent'|'dedicated-enclave'|'unknown'} [diagnosticsContext] - Trusted proxy context
  */
 
 /**
@@ -46,76 +55,56 @@ function createManagementHandlers(deps) {
   const {
     getAdapters,
     getCachedModels,
-    isModelFetchComplete,
-    getKeyValidationState,
-    getLimiter,
-    httpsProxy,
-    getModelAliases,
-    getModelFallback,
-    getEffectiveModelFallback,
-    getAiCreditsUsage,
-    getMaxRunsUsage,
-    getMaxCacheMissesUsage,
-    getPermissionDeniedUsage,
+    getRuntimeModelMetadata = () => ({}),
+    getRoutingModelMetadata,
+    modelPolicy = null,
   } = deps;
+  const getPrivateRoutingModelMetadata = getRoutingModelMetadata || getRuntimeModelMetadata;
+  const healthResponse = createHealthResponse({
+    getAdapters,
+    getKeyValidationState: deps.getKeyValidationState,
+    getLimiter: deps.getLimiter,
+    httpsProxy: deps.httpsProxy,
+    isModelFetchComplete: deps.isModelFetchComplete,
+    modelBudgetEnabled: deps.modelBudgetEnabled,
+  });
+  const reflectEndpoints = createReflectEndpoints({
+    getAdapters,
+    getCachedModels,
+    getRuntimeModelMetadata,
+    getRoutingModelMetadata: getPrivateRoutingModelMetadata,
+    modelPolicy,
+    getModelAliases: deps.getModelAliases,
+    getRoutingEndpointScope: deps.getRoutingEndpointScope,
+    isModelFetchComplete: deps.isModelFetchComplete,
+    getModelFallback: deps.getModelFallback,
+    getEffectiveModelFallback: deps.getEffectiveModelFallback,
+    getAiCreditsUsage: deps.getAiCreditsUsage,
+    getTimeoutSteeringUsage: deps.getTimeoutSteeringUsage,
+    getMaxRunsUsage: deps.getMaxRunsUsage,
+    getMaxCacheMissesUsage: deps.getMaxCacheMissesUsage,
+    getPermissionDeniedUsage: deps.getPermissionDeniedUsage,
+    getRoutingState: deps.getRoutingState,
+    diagnosticsContext: deps.diagnosticsContext,
+    getRecentModelDecisions: deps.getRecentModelDecisions,
+  });
+  const handleSelectModel = createSelectModelHandler({
+    getAdapters,
+    getCachedModels,
+    getRoutingModelMetadata: getPrivateRoutingModelMetadata,
+    modelPolicy,
+    getProviderDiscoveryState: deps.getProviderDiscoveryState,
+    waitForProviderDiscovery: deps.waitForProviderDiscovery,
+    waitForPricingCatalogue: deps.waitForPricingCatalogue,
+    selectModelDiscoveryWaitMs: deps.selectModelDiscoveryWaitMs,
+    selectModelBodyReadTimeoutMs: deps.selectModelBodyReadTimeoutMs,
+    selectModelMaxBodyBytes: deps.selectModelMaxBodyBytes,
+    codingTiers: deps.codingTiers,
+    eligibilityStore: deps.eligibilityStore,
+  });
 
   /**
-   * Build the health response payload.
-   *
-   * @returns {object}
-   */
-  function healthResponse() {
-    const providers = {};
-    for (const adapter of getAdapters()) {
-      providers[adapter.name] = adapter.isEnabled();
-    }
-    const { complete: kvComplete, results: kvResults } = getKeyValidationState();
-    return {
-      status: 'healthy',
-      service: 'awf-api-proxy',
-      squid_proxy: httpsProxy || 'not configured',
-      providers,
-      key_validation: { complete: kvComplete, results: kvResults },
-      models_fetch_complete: isModelFetchComplete(),
-      metrics_summary: metrics.getSummary(),
-      rate_limits: getLimiter().getAllStatus(),
-    };
-  }
-
-  /**
-   * Build the reflection response describing all proxy endpoints and their available models.
-   *
-   * @returns {{ endpoints: Array<object>, models_fetch_complete: boolean, model_aliases: object|null }}
-   */
-  function reflectEndpoints() {
-    const cachedModels = getCachedModels();
-    const modelAliases = getModelAliases();
-    return {
-      endpoints: getAdapters().map(adapter => {
-        const info = adapter.getReflectionInfo();
-        return {
-          provider:   info.provider,
-          port:       info.port,
-          base_url:   info.base_url,
-          configured: info.configured,
-          models:     info.models_cache_key !== null ? (cachedModels[info.models_cache_key] || null) : null,
-          models_url: info.models_url,
-        };
-      }),
-      models_fetch_complete: isModelFetchComplete(),
-      model_aliases: modelAliases ? modelAliases.models : null,
-      model_fallback: getModelFallback(),
-      model_fallback_effective: getEffectiveModelFallback(),
-      ai_credits: getAiCreditsUsage(),
-      runs: getMaxRunsUsage(),
-      cache_misses: getMaxCacheMissesUsage(),
-      permission_denied: getPermissionDeniedUsage(),
-      model_api_mapping: getModelApiMappingReflect(),
-    };
-  }
-
-  /**
-   * Handle management endpoints on port 10000 (/health, /metrics, /reflect).
+   * Handle management endpoints on port 10000 (/health, /metrics, /reflect, POST /select-model).
    * Returns true if the request was handled, false otherwise.
    *
    * @param {import('http').IncomingMessage} req
@@ -124,8 +113,9 @@ function createManagementHandlers(deps) {
    */
   function handleManagementEndpoint(req, res) {
     if (req.method === 'GET' && req.url === '/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(healthResponse()));
+      const health = healthResponse();
+      res.writeHead(health.status === 'healthy' ? 200 : 503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(health));
       return true;
     }
     if (req.method === 'GET' && req.url === '/metrics') {
@@ -134,8 +124,33 @@ function createManagementHandlers(deps) {
       return true;
     }
     if (req.method === 'GET' && req.url === '/reflect') {
+      let reflection;
+      try {
+        reflection = reflectEndpoints();
+      } catch (error) {
+        if (error.code !== 'pricing_resolution_error') throw error;
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: {
+          type: 'pricing_resolution_error',
+          message: 'AI-credit pricing resolution failed; accounting could not be completed.',
+        } }));
+        return true;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(reflectEndpoints()));
+      res.end(JSON.stringify(reflection));
+      return true;
+    }
+    if (req.url === '/select-model') {
+      if (req.method !== 'POST') {
+        writeJson(res, 405, {
+          error: {
+            type: 'method_not_allowed',
+            message: 'Use POST /select-model',
+          },
+        }, { Allow: 'POST' });
+        return true;
+      }
+      void handleSelectModel(req, res);
       return true;
     }
     return false;
@@ -144,4 +159,4 @@ function createManagementHandlers(deps) {
   return { healthResponse, reflectEndpoints, handleManagementEndpoint };
 }
 
-module.exports = { createManagementHandlers };
+module.exports = { buildRoutingModelMetadata, createManagementHandlers };

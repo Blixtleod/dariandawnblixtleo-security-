@@ -61,6 +61,30 @@
       "type": "string",
       "description": "API endpoint path for this request (e.g. '/v1/messages', '/v1/chat/completions')."
     },
+    "path_source": {
+      "type": "string",
+      "enum": [
+        "logical_request",
+        "canonical_endpoint"
+      ],
+      "description": "How 'path' was derived. \"logical_request\" means the path is the client-facing request URL; \"canonical_endpoint\" means AWF recorded the canonical decisions endpoint ('/v1/decisions') for a routing-classification call. Omitted when the path is the upstream path of a non-OpenAI automatic decision request."
+    },
+    "requested_endpoint": {
+      "type": "string",
+      "enum": [
+        "/responses",
+        "/chat/completions"
+      ],
+      "description": "Copilot wire endpoint requested by the client when AWF translated it to another endpoint."
+    },
+    "upstream_endpoint": {
+      "type": "string",
+      "enum": [
+        "/responses",
+        "/chat/completions"
+      ],
+      "description": "Copilot wire endpoint used upstream when AWF translated the request."
+    },
     "status": {
       "type": "integer",
       "minimum": 100,
@@ -91,6 +115,10 @@
       "minimum": 0,
       "description": "Number of tokens written to the provider's prompt cache (Anthropic cache_creation_input_tokens)."
     },
+    "input_tokens_include_cache": {
+      "type": "boolean",
+      "description": "Whether 'input_tokens' already includes cached tokens (OpenAI-style usage) rather than reporting them separately (Anthropic-style). Present only when the provider usage payload or cache accounting establishes it."
+    },
     "duration_ms": {
       "type": "number",
       "minimum": 0,
@@ -100,6 +128,216 @@
       "type": "integer",
       "minimum": 0,
       "description": "Total number of bytes in the response body (optional, omitted for WebSocket upgrades)."
+    },
+    "purpose": {
+      "type": "string",
+      "enum": [
+        "routing_classification",
+        "agent",
+        "subagent"
+      ],
+      "description": "Who the request is attributed to. \"routing_classification\" is an AWF-internal router classifier call (caller_source \"awf\"); it always wins over any caller header. \"agent\" (x-awf-caller: main) and \"subagent\" (x-awf-caller: subagent/<name>) come from the optional, unauthenticated x-awf-caller request header (caller_source \"caller_header\"). Absent when the request carries no AWF purpose and no valid x-awf-caller header."
+    },
+    "agent_name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:/-]+$",
+      "maxLength": 119,
+      "description": "Sub-agent definition name declared by x-awf-caller: subagent/<name>. Present only when purpose is \"subagent\". Caller-declared attribution metadata, not an authenticated identity."
+    },
+    "caller_source": {
+      "type": "string",
+      "enum": [
+        "caller_header",
+        "awf"
+      ],
+      "description": "Source of purpose: \"awf\" for a trusted AWF in-process purpose, \"caller_header\" for a valid x-awf-caller header declared from inside the sandbox. Present exactly when purpose is present."
+    },
+    "steering": {
+      "type": "object",
+      "required": [
+        "type",
+        "threshold"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "timeout",
+            "ai_credit",
+            "token"
+          ],
+          "description": "Kind of advisory steering notice injected into this request."
+        },
+        "threshold": {
+          "type": "integer",
+          "enum": [
+            80,
+            90,
+            95,
+            99
+          ],
+          "description": "Percent threshold that triggered the injected notice."
+        }
+      },
+      "additionalProperties": false,
+      "description": "Present on the request that first delivered an advisory steering notice threshold in the run; written at most once per threshold per run. A \"little_left\" notice has no threshold of its own; when its delivery supersedes crossed thresholds of the same type not yet recorded, that record carries steering for the highest of them (which then counts as recorded). See steering_delivery for every delivery."
+    },
+    "steering_delivery": {
+      "type": "object",
+      "required": [
+        "type",
+        "trigger",
+        "threshold",
+        "conversation",
+        "first"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "timeout",
+            "ai_credit",
+            "token"
+          ],
+          "description": "Kind of advisory steering notice delivered with this request."
+        },
+        "trigger": {
+          "type": "string",
+          "enum": [
+            "threshold",
+            "little_left",
+            "hit"
+          ],
+          "description": "\"threshold\" when a percentage is crossed; \"little_left\" when little time or credit remains; \"hit\" when a response reaches its output-token limit."
+        },
+        "threshold": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "enum": [
+            50,
+            75,
+            80,
+            90,
+            95,
+            99,
+            null
+          ],
+          "description": "Percent threshold of the delivered notice; null for \"little_left\" or \"hit\"."
+        },
+        "conversation": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "Opaque per-run conversation identifier: the first 12 hex characters of an HMAC-SHA-256 of the conversation opening (the system prompt or instructions plus the opening user turn) under a random secret that the api-proxy generates at startup and keeps in memory only. Comparable only between records of the same run (one proxy process); it does not reveal prompt content. Null in two cases: (a) a Responses request that continues a stored response (previous_response_id or a non-null conversation), which has no history to key; all such requests share one entry and receive each notice once per run; (b) an eligible request whose opening cannot be keyed (for example, Responses input that starts with a reasoning item), which uses run-level state."
+        },
+        "first": {
+          "type": "boolean",
+          "description": "True when this was the run's first delivery of this notice (for a threshold notice, the record that also carries steering)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "trigger": {
+                "enum": ["little_left", "hit"]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "threshold": {
+                "const": null
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "threshold": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": false,
+      "description": "Present on every request that delivered an advisory steering notice. Each conversation in the run receives each current notice once; output-token notices use thresholds 50 and 75, or a hit with null threshold."
+    },
+    "model_fallback": {
+      "type": "object",
+      "description": "Present only when the ordered fallback chain (apiProxy.fallbackModels / AWF_FALLBACK_MODELS) switched away from the requested model. The top-level 'model' and 'provider' fields identify the model and provider that actually served the request.",
+      "properties": {
+        "requested_model": {
+          "type": "string",
+          "description": "Model originally requested by the agent (after alias resolution)."
+        },
+        "requested_provider": {
+          "type": "string",
+          "description": "Provider whose listener received the agent's request."
+        },
+        "model": {
+          "type": "string",
+          "description": "Fallback model the request was re-sent with."
+        },
+        "provider": {
+          "type": "string",
+          "description": "Provider that served the fallback attempt. Differs from requested_provider for provider-qualified (cross-provider) fallback entries."
+        },
+        "from_model": {
+          "type": "string",
+          "description": "Model of the attempt that failed immediately before this one."
+        },
+        "from_provider": {
+          "type": "string",
+          "description": "Provider of the attempt that failed immediately before this one."
+        },
+        "failures": {
+          "type": "array",
+          "description": "Every failed attempt in chain order, starting with the originally requested model.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "provider": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based index of the fallback attempt that served the request."
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "upstream_5xx",
+            "upstream_timeout",
+            "upstream_connection_error",
+            "model_not_supported"
+          ],
+          "description": "Why the previous model was abandoned."
+        },
+        "status": {
+          "type": "integer",
+          "description": "Upstream HTTP status of the failed attempt (absent for connection errors)."
+        }
+      },
+      "additionalProperties": true
     },
     "x_initiator": {
       "type": "string",
@@ -182,6 +420,159 @@
       },
       "additionalProperties": true
     },
+    "ai_credits_accounting_policy": {
+      "type": "string",
+      "description": "Accounting policy applied when resolving pricing for this model (e.g. 'concrete_model', 'unknown_model_fallback', 'dynamic_selector_runtime', 'dynamic_selector_fallback'). Present only when apiProxy.maxAiCredits is configured."
+    },
+    "ai_credits_dynamic_selector": {
+      "type": "string",
+      "description": "Name of the dynamic model selector used to resolve pricing. Present only when apiProxy.maxAiCredits is configured and the model was routed through a dynamic selector."
+    },
+    "ai_credits_fallback_pricing_used": {
+      "type": "boolean",
+      "description": "Whether fallback pricing was used to compute AI credits for this call. Present only when apiProxy.maxAiCredits is configured."
+    },
+    "ai_credits_pricing_api_version": {
+      "type": "string",
+      "description": "API version of the pricing data source used to resolve this model's cost, when known. Present only when apiProxy.maxAiCredits is configured and the pricing source reports a version."
+    },
+    "ai_credits_pricing_catalog_id": {
+      "type": "string",
+      "description": "Identifier of the shared pricing catalog used for AI-credit accounting, when supplied."
+    },
+    "ai_credits_pricing_catalog_version": {
+      "type": "string",
+      "description": "Pinned version of the shared pricing catalog used for AI-credit accounting, when supplied."
+    },
+    "ai_credits_pricing_discount_percent": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Advertised provider promotion discount percentage, whether active or not. This does not indicate that a discount was applied; consult ai_credits_pricing_promotion.applied. Present only when apiProxy.maxAiCredits is configured and a valid promotion is advertised."
+    },
+    "ai_credits_pricing_promotion": {
+      "type": "object",
+      "description": "Provider promotion metadata used for AI-credit accounting. The applied flag indicates whether eligible provider-priced components were discounted.",
+      "properties": {
+        "discountPercent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Advertised promotion discount percentage."
+        },
+        "id": {
+          "type": "string",
+          "description": "Provider promotion identifier, when supplied."
+        },
+        "startsAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Inclusive promotion start timestamp, when supplied."
+        },
+        "endsAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Exclusive promotion expiry timestamp."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the promotion was within its advertised time window."
+        },
+        "applied": {
+          "type": "boolean",
+          "description": "Whether at least one eligible provider-priced component was discounted."
+        },
+        "discountedComponents": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["input", "output", "cachedInput", "cacheWrite", "reasoning"]
+          },
+          "description": "Price components eligible for and receiving the discount."
+        },
+        "listPriceSource": {
+          "type": "string",
+          "description": "Pricing source selected before applying a promotion."
+        },
+        "listPriceTier": {
+          "type": "string",
+          "description": "Pricing tier selected before applying a promotion."
+        },
+        "effectivePriceSource": {
+          "type": "string",
+          "description": "Pricing source after applying a promotion, when applicable."
+        },
+        "effectivePriceTier": {
+          "type": "string",
+          "description": "Pricing tier used after applying a promotion."
+        }
+      },
+      "required": [
+        "discountPercent",
+        "endsAt",
+        "active",
+        "applied",
+        "discountedComponents",
+        "listPriceSource",
+        "listPriceTier",
+        "effectivePriceSource",
+        "effectivePriceTier"
+      ],
+      "additionalProperties": true
+    },
+    "ai_credits_pricing_estimate": {
+      "type": "object",
+      "description": "Provenance of an estimated price (median of same-family or same-backend donor models) used when the model had no exact or configured pricing. Present when the price was estimated.",
+      "properties": {
+        "basis": {
+          "type": "string",
+          "enum": ["family", "backend"],
+          "description": "Whether the estimate was derived from same-family or same-backend donor models."
+        },
+        "family": {
+          "type": "string",
+          "description": "Model family used for the estimate, when basis is 'family'."
+        },
+        "donorCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of donor models contributing to the estimate."
+        },
+        "componentDonors": {
+          "type": "object",
+          "description": "Donor count per price component (e.g. input, cachedInput, output).",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "sources": {
+          "type": "array",
+          "description": "Pricing sources of the donor prices.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tariffFingerprint": {
+          "type": "string",
+          "description": "Fingerprint of the tariff used for the estimate, when available."
+        }
+      },
+      "additionalProperties": true
+    },
+    "ai_credits_pricing_observed_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Timestamp (ISO 8601) at which the pricing data used for this call was observed/fetched, when known. Present only when apiProxy.maxAiCredits is configured."
+    },
+    "ai_credits_pricing_source": {
+      "type": "string",
+      "description": "Source of the pricing data used to compute AI credits (e.g. 'curated', 'models.dev', 'configured_default', 'builtin_fallback'). Present only when apiProxy.maxAiCredits is configured."
+    },
+    "ai_credits_pricing_tier": {
+      "type": "string",
+      "description": "Pricing tier applied when resolving cost for this model (e.g. 'default', 'conservative'). Present only when apiProxy.maxAiCredits is configured."
+    },
     "ai_credits_this_response": {
       "type": "number",
       "minimum": 0,
@@ -191,21 +582,6 @@
       "type": "number",
       "minimum": 0,
       "description": "Cumulative AI credits consumed since the start of the run. Present only when apiProxy.maxAiCredits is configured."
-    },
-    "effective_tokens_this_response": {
-      "type": "number",
-      "minimum": 0,
-      "description": "Weighted effective tokens consumed by this API call (input×1 + cache_read×0.1 + output×4 + reasoning×4), scaled by the model multiplier. Present only when apiProxy.maxEffectiveTokens is configured."
-    },
-    "effective_tokens_total": {
-      "type": "number",
-      "minimum": 0,
-      "description": "Cumulative weighted effective tokens consumed since the start of the run. Present only when apiProxy.maxEffectiveTokens is configured."
-    },
-    "model_multiplier": {
-      "type": "number",
-      "exclusiveMinimum": 0,
-      "description": "Per-model cost multiplier applied to the effective token calculation for this request. Present only when apiProxy.maxEffectiveTokens is configured."
     },
     "reasoning_tokens": {
       "type": "integer",

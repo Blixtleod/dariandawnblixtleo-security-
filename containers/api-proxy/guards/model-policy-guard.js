@@ -1,6 +1,8 @@
 'use strict';
 
-const { globMatch } = require('../model-utils');
+const { globMatch, stripRedundantProviderPrefix } = require('../model-utils');
+const { getProviderAliases } = require('../provider-pricing-overlays');
+const { resolveModelIdentity } = require('../model-identity');
 
 /**
  * Model policy enforcement for AWF API proxy.
@@ -30,8 +32,8 @@ function parseModelPatterns(raw) {
   try {
     const parsed = JSON.parse(raw.trim());
     if (!Array.isArray(parsed)) return null;
-    const strings = parsed.filter(p => typeof p === 'string' && p.trim()).map(p => p.trim());
-    return strings.length > 0 ? strings : null;
+    if (!parsed.length || !parsed.every(p => typeof p === 'string' && p.trim())) return null;
+    return parsed.map(p => p.trim());
   } catch {
     return null;
   }
@@ -39,6 +41,13 @@ function parseModelPatterns(raw) {
 
 const ALLOWED_MODELS = parseModelPatterns(process.env.AWF_ALLOWED_MODELS);
 const DISALLOWED_MODELS = parseModelPatterns(process.env.AWF_DISALLOWED_MODELS);
+
+if (process.env.AWF_ALLOWED_MODELS !== undefined && !ALLOWED_MODELS) {
+  throw new Error('AWF_ALLOWED_MODELS must be a non-empty JSON array of model patterns');
+}
+if (process.env.AWF_DISALLOWED_MODELS !== undefined && !DISALLOWED_MODELS) {
+  throw new Error('AWF_DISALLOWED_MODELS must be a non-empty JSON array of model patterns');
+}
 
 if (ALLOWED_MODELS) {
   const { logRequest } = require('../logging');
@@ -56,25 +65,65 @@ if (DISALLOWED_MODELS) {
   });
 }
 
+function modelPolicyPatternMatches(pattern, model, provider) {
+  if (!provider) return globMatch(pattern, model);
+  const aliases = getProviderAliases(provider.toLowerCase());
+  const prefix = aliases.find(alias => model.toLowerCase().startsWith(`${alias}/`));
+  const nativeModel = (prefix ? stripRedundantProviderPrefix(model, prefix) : model).split('?')[0];
+  const resolved = resolveModelIdentity(nativeModel, provider.toLowerCase(), {
+    policy: { providerPrefix: false },
+  });
+  const names = new Set([nativeModel, resolved.wireId]);
+  for (const alias of resolved.identity?.aliases || []) {
+    if (resolveModelIdentity(alias.id, provider.toLowerCase(), {
+      policy: { providerPrefix: false },
+    }).identity?.key === resolved.identity.key) {
+      names.add(alias.id);
+    }
+  }
+  if (!pattern.includes('*') && (!pattern.includes('/') ||
+      aliases.some(alias => pattern.toLowerCase().startsWith(`${alias}/`)))) {
+    const patternPrefix = aliases.find(alias => pattern.toLowerCase().startsWith(`${alias}/`));
+    const target = resolveModelIdentity(
+      patternPrefix ? stripRedundantProviderPrefix(pattern, patternPrefix) : pattern,
+      provider.toLowerCase(), { policy: { providerPrefix: false } },
+    );
+    if (resolved.identity && target.identity?.key === resolved.identity.key) return true;
+  }
+  return [...names].some(name => pattern.includes('/')
+    ? aliases.some(alias => globMatch(pattern, `${alias}/${name}`))
+    : globMatch(pattern, name));
+}
+
+function isDynamicModelUnverifiable(model, allowedModels, disallowedModels, provider) {
+  return modelPolicyPatternMatches('auto', model, provider) &&
+    (!!disallowedModels || (provider === 'copilot' && !allowedModels)) &&
+    !(allowedModels && allowedModels.some(pattern => modelPolicyPatternMatches(pattern, model, provider)));
+}
+
 /**
  * Check whether a model name is permitted by the current policy.
  *
  * @param {string} model - The model name to check (case-insensitive)
  * @param {string[]|null} [allowedModels] - Override for allowed patterns (defaults to module-level config)
  * @param {string[]|null} [disallowedModels] - Override for disallowed patterns (defaults to module-level config)
+ * @param {string|null} [provider] - Provider slot for provider-qualified patterns.
  * @returns {boolean} true when the model is permitted.
  */
-function isModelPermittedByPolicy(model, allowedModels = ALLOWED_MODELS, disallowedModels = DISALLOWED_MODELS) {
-  if (!allowedModels && !disallowedModels) return true;
+function isModelPermittedByPolicy(model, allowedModels = ALLOWED_MODELS, disallowedModels = DISALLOWED_MODELS, provider = null) {
   if (!model) return true;
 
+  // Provider-aware resolution must not offer a dynamic model the request guard rejects.
+  if (provider && isDynamicModelUnverifiable(model, allowedModels, disallowedModels, provider)) return false;
+  if (!allowedModels && !disallowedModels) return true;
+
   // Disallowed check first (denylist takes priority over allowlist)
-  if (disallowedModels && disallowedModels.some(pattern => globMatch(pattern, model))) {
+  if (disallowedModels && disallowedModels.some(pattern => modelPolicyPatternMatches(pattern, model, provider))) {
     return false;
   }
 
   // Allowlist check
-  if (allowedModels && !allowedModels.some(pattern => globMatch(pattern, model))) {
+  if (allowedModels && !allowedModels.some(pattern => modelPolicyPatternMatches(pattern, model, provider))) {
     return false;
   }
 
@@ -86,17 +135,21 @@ function isModelPermittedByPolicy(model, allowedModels = ALLOWED_MODELS, disallo
  * or null when the model is permitted.
  *
  * @param {string|null} model - The model name extracted from the request body.
- * @returns {{ model: string, reason: 'disallowed'|'not_allowed' } | null}
+ * @param {string|null} [provider] - Provider slot for provider-qualified patterns.
+ * @returns {{ model: string, reason: 'disallowed'|'not_allowed'|'dynamic_model_unverifiable' } | null}
  */
-function getModelPolicyBlockState(model) {
+function getModelPolicyBlockState(model, provider = null) {
   if (!model) return null;
+  if (isDynamicModelUnverifiable(model, ALLOWED_MODELS, DISALLOWED_MODELS, provider)) {
+    return { model, reason: 'dynamic_model_unverifiable' };
+  }
   if (!ALLOWED_MODELS && !DISALLOWED_MODELS) return null;
 
-  if (DISALLOWED_MODELS && DISALLOWED_MODELS.some(pattern => globMatch(pattern, model))) {
+  if (DISALLOWED_MODELS && DISALLOWED_MODELS.some(pattern => modelPolicyPatternMatches(pattern, model, provider))) {
     return { model, reason: 'disallowed' };
   }
 
-  if (ALLOWED_MODELS && !ALLOWED_MODELS.some(pattern => globMatch(pattern, model))) {
+  if (ALLOWED_MODELS && !ALLOWED_MODELS.some(pattern => modelPolicyPatternMatches(pattern, model, provider))) {
     return { model, reason: 'not_allowed' };
   }
 
@@ -106,11 +159,15 @@ function getModelPolicyBlockState(model) {
 /**
  * Builds the structured 403 error response body for a model-policy rejection.
  *
- * @param {{ model: string, reason: string }} state
+ * @param {{ model: string|null, reason: string }} state
  * @returns {{ error: object }}
  */
 function buildModelPolicyError(state) {
-  const message = state.reason === 'disallowed'
+  const message = state.reason === 'model_unverifiable'
+    ? 'The request model could not be identified reliably, so the applicable model policy cannot be enforced.'
+    : state.reason === 'dynamic_model_unverifiable'
+    ? `Model '${state.model}' selects a concrete model at runtime, so the applicable model policy cannot be verified. Select a concrete model or explicitly allow 'auto' to opt in.`
+    : state.reason === 'disallowed'
     ? `Model '${state.model}' is not permitted: it is explicitly disallowed by the model policy.`
     : `Model '${state.model}' is not permitted: it does not match the allowed models policy.`;
   return {

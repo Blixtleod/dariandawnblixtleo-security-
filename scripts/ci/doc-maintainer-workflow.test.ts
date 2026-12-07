@@ -1,17 +1,34 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import * as yaml from 'js-yaml';
 
 const workflowsDir = path.resolve(__dirname, '../../.github/workflows');
 const sourcePath = path.join(workflowsDir, 'doc-maintainer.md');
 const lockPath = path.join(workflowsDir, 'doc-maintainer.lock.yml');
 
 describe('doc maintainer workflow optimization config', () => {
+  it('pins the agent to Ubuntu 24.04 for released AWF host-tool compatibility', () => {
+    const source = fs.readFileSync(sourcePath, 'utf-8');
+    const frontmatter = yaml.load(source.split('---')[1]) as {
+      'runs-on': string;
+      sandbox: { agent: { runtime: string } };
+    };
+    const lock = yaml.load(fs.readFileSync(lockPath, 'utf-8')) as {
+      jobs: { agent: { 'runs-on': string; steps: Array<{ run?: string }> } };
+    };
+
+    expect(frontmatter['runs-on']).toBe('ubuntu-24.04');
+    expect(frontmatter.sandbox.agent.runtime).toBe('cloud-hypervisor');
+    expect(lock.jobs.agent['runs-on']).toBe('ubuntu-24.04');
+    expect(lock.jobs.agent.steps.some(step => step.run?.includes('--container-runtime cloud-hypervisor'))).toBe(true);
+  });
+
   it('disables unused tools and keeps condensed prompt sections in source workflow', () => {
     const source = fs.readFileSync(sourcePath, 'utf-8');
 
-    expect(source).toContain('description: Daily documentation review with a 7-day change gate and 48-hour agent context');
+    expect(source).toContain('description: Weekly documentation review with a 7-day change gate and 48-hour agent context');
     expect(source).toContain("if: needs.check_relevant_changes.outputs.has_changes == 'true' && needs.check_relevant_changes.outputs.skip_agent != 'true'");
-    expect(source).toContain('max-turns: 15');
+    expect(source).toContain('max-turns: 60');
     expect(source).toContain('bash: false');
     expect(source).toContain('github: false');
     expect(source).toContain('Read `/tmp/gh-aw/doc-maintainer-context/context.md` first.');
@@ -59,11 +76,11 @@ describe('doc maintainer workflow optimization config', () => {
   it('compiles tool disabling into the lock workflow', () => {
     const lock = fs.readFileSync(lockPath, 'utf-8');
 
-    expect(lock).toContain('# Daily documentation review with a 7-day change gate and 48-hour agent context');
-    expect(lock).toContain('GH_AW_MAX_TURNS: 15');
+    expect(lock).toContain('# Weekly documentation review with a 7-day change gate and 48-hour agent context');
+    expect(lock).toContain('GH_AW_MAX_TURNS: 60');
     expect(lock).toContain("(needs.check_relevant_changes.outputs.has_changes == 'true' && needs.check_relevant_changes.outputs.skip_agent != 'true')");
     expect(lock).toContain('Build documentation maintainer context');
-    expect(lock).toContain('skip_agent: ${{ steps.check.outputs.skip_agent }}');
+    expect(lock).toContain('skip_agent: "${{ steps.check.outputs.skip_agent }}"');
     expect(lock).toContain('--stat -- src/ containers/ scripts/ docs/ \'*.md\' | head -30');
     expect(lock).toContain('--since=\\"48 hours ago\\" --format=\\"=== Commit %H: %s ===\\" --stat -- src/ containers/ scripts/ docs/ \'*.md\' | head -20');
     expect(lock).toContain('head -3 > \\"$AFFECTED\\" || true');

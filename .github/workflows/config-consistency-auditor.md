@@ -8,12 +8,14 @@ on:
   schedule: daily on weekdays
   workflow_dispatch:
 permissions:
+  copilot-requests: write
   contents: read
   pull-requests: read
   issues: read
 engine: copilot
 strict: true
-timeout-minutes: 20
+model: router
+timeout-minutes: 30
 if: needs.fetch_prs.outputs.pr_count != '0'
 jobs:
   fetch_prs:

@@ -1,130 +1,35 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import * as yaml from 'js-yaml';
-import { WrapperConfig, API_PROXY_PORTS, DockerComposeConfig } from './types';
+import { WrapperConfig, API_PROXY_PORTS } from './types';
 import { logger } from './logger';
-import { generatePolicyManifest, generateSquidConfig } from './squid-config';
+import { generateSquidConfig } from './squid-config';
+import { resolveTopologyPeerHosts } from './topology-peers';
 import { generateSessionCa, initSslDb, isOpenSslAvailable } from './ssl-bump';
 import { parseUrlPatterns } from './domain-matchers';
 import { SslConfig, SQUID_PORT } from './host-env';
-import { generateDockerCompose, redactDockerComposeSecrets } from './compose-generator';
+import { generateDockerCompose } from './compose-generator';
+import { renderDockerCompose } from './compose-renderer';
 import { resolveLogPaths } from './log-paths';
+import { DEFAULT_DNS_SERVERS, filterForNetworkIsolation } from './dns-resolver';
 import {
-  AGENT_IP,
-  API_PROXY_IP,
-  CLI_PROXY_IP,
-  DOH_PROXY_IP,
-  NETWORK_SUBNET,
-  SQUID_IP,
-} from './host-iptables-shared';
+  repairContainerWorkDirOwnership,
+  repairRunnerTempGhAwOwnership,
+  validateAndPrepareWorkDir,
+} from './config-writer-ownership';
+import { resolveNetworkAddressing } from './network-subnet';
+import { readEnvFile } from './github-env';
+import { extractOtlpEndpointsFromEnv, resolveOtlpEndpointEnv } from './api-proxy-config-domains';
 import { prepareWorkDirectories } from './workdir-setup';
+import { writeAuditArtifacts } from './config-writer-audit';
+import type { NetworkConfig } from './services/squid-service';
+import { resolveApiProxyUpstreams } from './services/api-proxy-env-config';
+import { resolveCopilotBrokerUpstreams } from './copilot-token-broker';
+import { prepareHarnessObservation } from './harness-observation';
 
 // When bundled with esbuild, this global is replaced at build time with the
 // JSON content of containers/agent/seccomp-profile.json.  In normal (tsc)
 // builds the identifier remains undeclared, so the typeof check below is safe.
 declare const __AWF_SECCOMP_PROFILE__: string | undefined;
-
-/**
- * Produces a human-readable diagnostic string explaining why EACCES occurred.
- * Walks the path hierarchy to identify which ancestor is not writable/searchable.
- * Returns the diagnostic string and the identified blocking path (if found).
- */
-function diagnoseEacces(targetDir: string): { diagnosis: string; blockerPath: string | null } {
-  const resolvedTarget = path.resolve(targetDir);
-  let current = resolvedTarget;
-  const lines: string[] = [];
-  let blockerPath: string | null = null;
-
-  // Walk up to find the blocking directory
-  while (current !== path.dirname(current)) {
-    if (fs.existsSync(current)) {
-      try {
-        const stat = fs.statSync(current);
-        const writable = isWritable(current);
-        lines.push(
-          `  ${current}: uid=${stat.uid} gid=${stat.gid} mode=${(stat.mode & 0o7777).toString(8)} writable=${writable}`
-        );
-        if (!writable) {
-          blockerPath = current;
-          lines.push(`  └─ BLOCKED HERE: current process (uid=${process.getuid?.() ?? '?'}) cannot write to this directory`);
-          break;
-        }
-      } catch {
-        lines.push(`  ${current}: (cannot stat)`);
-        break;
-      }
-    }
-    current = path.dirname(current);
-  }
-
-  const diagnosis = lines.length > 0
-    ? `Path diagnosis:\n${lines.join('\n')}`
-    : `Path diagnosis: could not determine blocking ancestor`;
-  return { diagnosis, blockerPath };
-}
-
-function isWritable(dirPath: string): boolean {
-  try {
-    fs.accessSync(dirPath, fs.constants.W_OK | fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Resolved network topology passed between setup phases. */
-interface NetworkConfig {
-  subnet: string;
-  squidIp: string;
-  agentIp: string;
-  proxyIp?: string;
-  dohProxyIp?: string;
-  cliProxyIp?: string;
-}
-
-/**
- * Phase 1 — Validates and hardens the work directory.
- *
- * Creates the directory with restrictive `0o700` permissions, guards against
- * symlink injection, and re-applies the permission mask on pre-existing dirs.
- * Security-critical: docker-compose.yml (which contains plaintext secrets) is
- * written here, so non-root host processes must not be able to read it.
- */
-function validateAndPrepareWorkDir(config: WrapperConfig): void {
-  // Ensure work directory exists with restricted permissions (owner-only access)
-  // Defense-in-depth: even if tmpfs overlay fails, non-root processes on the host
-  // cannot read the docker-compose.yml which contains sensitive tokens
-  try {
-    const workDirCreated = Boolean(
-      fs.mkdirSync(config.workDir, { recursive: true, mode: 0o700 })
-    );
-    const workDirLstat = fs.lstatSync(config.workDir);
-    if (workDirLstat.isSymbolicLink()) {
-      throw new Error(`Refusing to use symlink as directory: ${config.workDir}`);
-    }
-    const workDirStat = fs.statSync(config.workDir);
-    if (!workDirStat.isDirectory()) {
-      throw new Error(`Expected directory but found non-directory path: ${config.workDir}`);
-    }
-    if (!workDirCreated) {
-      fs.chmodSync(config.workDir, 0o700);
-    }
-  } catch (error: unknown) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'EACCES') {
-      const { diagnosis, blockerPath } = diagnoseEacces(config.workDir);
-      const suggestedPath = blockerPath ?? config.workDir;
-      throw new Error(
-        `EACCES: cannot create work directory: ${config.workDir}\n` +
-        `${diagnosis}\n` +
-        `This typically happens on persistent runners when a previous AWF run ` +
-        `left directories owned by root. The calling process (e.g., gh-aw setup) ` +
-        `must remove or chown the stale directory before invoking AWF.\n` +
-        `  Suggested fix: sudo rm -rf ${suggestedPath} && mkdir -p ${suggestedPath}`
-      );
-    }
-    throw error;
-  }
-}
 
 /**
  * Phase 3 — Copies the seccomp profile into the work directory.
@@ -199,69 +104,6 @@ async function initializeSslBump(config: WrapperConfig): Promise<SslConfig | und
 }
 
 /**
- * Phase 7 — Writes audit artifacts to the audit directory.
- *
- * Artifacts are world-readable snapshots that contain no secrets:
- * - `squid.conf`                  — domain ACLs and proxy config
- * - `docker-compose.redacted.yml` — compose file with secrets stripped
- * - `policy-manifest.json`        — structured firewall policy description
- *
- * World-readable so the gh-aw post-run audit step (running as the non-root
- * runner user) can stat/read them even if AWF cleanup is interrupted.
- */
-function writeAuditArtifacts(
-  config: WrapperConfig,
-  networkConfig: NetworkConfig,
-  dockerCompose: DockerComposeConfig,
-  squidConfig: string
-): void {
-  const auditDir = config.auditDir || path.join(config.workDir, 'audit');
-  fs.mkdirSync(auditDir, { recursive: true, mode: 0o755 });
-  const auditDirLstat = fs.lstatSync(auditDir);
-  if (auditDirLstat.isSymbolicLink()) {
-    throw new Error(`Refusing to use symlink as directory: ${auditDir}`);
-  }
-  const auditDirStat = fs.statSync(auditDir);
-  if (!auditDirStat.isDirectory()) {
-    throw new Error(`Expected directory but found non-directory path: ${auditDir}`);
-  }
-  fs.chmodSync(auditDir, 0o755);
-
-  // Save squid.conf for audit (no secrets — just domain ACLs and proxy config)
-  fs.writeFileSync(path.join(auditDir, 'squid.conf'), squidConfig, { mode: 0o644 });
-
-  // Save redacted docker-compose.yml (strip env vars that may contain secrets)
-  const redactedCompose = redactDockerComposeSecrets(dockerCompose);
-  fs.writeFileSync(
-    path.join(auditDir, 'docker-compose.redacted.yml'),
-    yaml.dump(redactedCompose, { lineWidth: -1 }),
-    { mode: 0o644 }
-  );
-
-  // Generate and save policy manifest (structured description of all firewall rules)
-  const policyManifest = generatePolicyManifest({
-    domains: config.allowedDomains,
-    blockedDomains: config.blockedDomains,
-    port: SQUID_PORT,
-    sslBump: config.sslBump,
-    enableHostAccess: config.enableHostAccess,
-    allowHostPorts: config.allowHostPorts,
-    enableDlp: config.enableDlp,
-    dnsServers: config.dnsServers,
-    ...(config.enableApiProxy && networkConfig.proxyIp ? {
-      apiProxyIp: networkConfig.proxyIp,
-    } : {}),
-  });
-  fs.writeFileSync(
-    path.join(auditDir, 'policy-manifest.json'),
-    JSON.stringify(policyManifest, null, 2),
-    { mode: 0o644 }
-  );
-
-  logger.debug(`Audit artifacts written to: ${auditDir}`);
-}
-
-/**
  * Writes all configuration files to disk.
  *
  * Orchestrates the seven sequential setup phases:
@@ -284,15 +126,21 @@ export async function writeConfigs(config: WrapperConfig): Promise<void> {
   // Phase 2: Log-path resolution and directory preparation
   const logPaths = resolveLogPaths(config);
   prepareWorkDirectories(config, logPaths);
+  prepareHarnessObservation(config);
+  repairRunnerTempGhAwOwnership();
+  repairContainerWorkDirOwnership(config);
 
-  // Use fixed network configuration (network is created by host-iptables.ts)
+  // Network addressing: policy defaults unless relocated with --network-subnet
+  // (the network itself is created by compose, or by host-iptables.ts in the
+  // legacy path).
+  const addressing = resolveNetworkAddressing(config.networkSubnet);
   const networkConfig: NetworkConfig = {
-    subnet: NETWORK_SUBNET,
-    squidIp: SQUID_IP,
-    agentIp: AGENT_IP,
-    proxyIp: API_PROXY_IP,  // Envoy API proxy sidecar
-    dohProxyIp: DOH_PROXY_IP,  // DoH proxy sidecar
-    cliProxyIp: CLI_PROXY_IP,  // CLI proxy sidecar
+    subnet: addressing.subnet,
+    squidIp: addressing.squidIp,
+    agentIp: addressing.agentIp,
+    proxyIp: addressing.proxyIp,  // Envoy API proxy sidecar
+    dohProxyIp: addressing.dohProxyIp,  // DoH proxy sidecar
+    cliProxyIp: addressing.cliProxyIp,  // CLI proxy sidecar
   };
   logger.debug(`Using network config: ${networkConfig.subnet} (squid: ${networkConfig.squidIp}, agent: ${networkConfig.agentIp}, api-proxy: ${networkConfig.proxyIp})`);
 
@@ -310,9 +158,35 @@ export async function writeConfigs(config: WrapperConfig): Promise<void> {
     logger.debug(`Parsed ${urlPatterns.length} URL pattern(s) for SSL Bump filtering`);
   }
 
+  // In network-isolation (topology) mode, preserve auto-detected DNS resolvers
+  // as operator-controlled runner network settings. Enterprise and cloud
+  // resolvers may be private or virtual-network-specific, and replacing them
+  // with public defaults can break environments where public DNS is blocked.
+  // Explicitly-specified servers are also trusted as-is.
+  const resolvedDnsServers = config.dnsServers ?? DEFAULT_DNS_SERVERS;
+  const squidDnsServers = config.networkIsolation && !config.dnsServersExplicit
+    ? await filterForNetworkIsolation(resolvedDnsServers, logger)
+    : resolvedDnsServers;
+
+  const envFileValues = config.envFile ? readEnvFile(config.envFile) : {};
+  const otlpEnv = resolveOtlpEndpointEnv(config.additionalEnv, envFileValues);
+  const otlpEndpoints = extractOtlpEndpointsFromEnv(otlpEnv);
+  if (otlpEndpoints.length > 0) {
+    logger.debug(`Auto-allowing OTLP collector endpoint(s): ${otlpEndpoints.map(({ hostname, port }) => `${hostname}:${port}`).join(', ')}`);
+  }
+
   // Note: Use container path for SSL database since it's mounted at /var/spool/squid_ssl_db
   const squidConfig = generateSquidConfig({
-    domains: config.allowedDomains,
+    // Combine non-sensitive and sensitive (secret-derived) domains so Squid allows
+    // all necessary egress without exposing the sensitive hostnames in logs or
+    // the audit artifact (where only config.allowedDomains is serialised).
+    domains: [...config.allowedDomains, ...(config.sensitiveAllowedDomains ?? [])],
+    sensitiveDomains: [
+      ...(config.sensitiveAllowedDomains ?? []),
+      ...(config.copilotTokenBroker
+        ? (resolveCopilotBrokerUpstreams(config).slice(0, 2).map(endpoint => endpoint.hostname))
+        : []),
+    ],
     blockedDomains: config.blockedDomains,
     port: SQUID_PORT,
     sslBump: config.sslBump,
@@ -322,15 +196,26 @@ export async function writeConfigs(config: WrapperConfig): Promise<void> {
     enableHostAccess: config.enableHostAccess,
     allowHostPorts: config.allowHostPorts,
     enableDlp: config.enableDlp,
-    dnsServers: config.dnsServers,
+    dnsServers: squidDnsServers,
     upstreamProxy: config.upstreamProxy,
     // Allow the api-proxy sidecar IP through Squid before the raw-IP deny rule.
     // Some HTTP clients (e.g., Node.js fetch / undici ProxyAgent) route requests
     // to the api-proxy via HTTP_PROXY without honouring NO_PROXY for raw IPs.
     ...(config.enableApiProxy && networkConfig.proxyIp ? {
       apiProxyIp: networkConfig.proxyIp,
+      apiProxyUpstreams: resolveApiProxyUpstreams(config),
+      apiProxyBrokerUpstreams: resolveCopilotBrokerUpstreams(config),
       apiProxyPorts: Object.values(API_PROXY_PORTS),
     } : {}),
+    ...(config.difcProxyHost && networkConfig.cliProxyIp ? {
+      cliProxyIp: networkConfig.cliProxyIp,
+    } : {}),
+    // Allow trusted topology peers (MCP gateway, DIFC/cli-proxy) on any port in
+    // network-isolation mode, for proxy clients that ignore NO_PROXY. DNS for
+    // these Docker-only names is provided via the squid-proxy extra_hosts patch
+    // (see patchComposeWithTopologyHosts in topology.ts).
+    topologyPeers: resolveTopologyPeerHosts(config),
+    otlpEndpoints,
   });
   const squidConfigPath = path.join(config.workDir, 'squid.conf');
   fs.writeFileSync(squidConfigPath, squidConfig, { mode: 0o644 });
@@ -341,16 +226,14 @@ export async function writeConfigs(config: WrapperConfig): Promise<void> {
   // environment variables (tokens, API keys) in plaintext
   const dockerCompose = generateDockerCompose(config, networkConfig, sslConfig, squidConfig);
   const dockerComposePath = path.join(config.workDir, 'docker-compose.yml');
-  // lineWidth: -1 disables line wrapping to prevent base64-encoded values
-  // (like AWF_SQUID_CONFIG_B64) from being split across multiple lines
-  fs.writeFileSync(dockerComposePath, yaml.dump(dockerCompose, { lineWidth: -1 }), { mode: 0o600 });
+  fs.writeFileSync(dockerComposePath, renderDockerCompose(dockerCompose), { mode: 0o600 });
   logger.debug(`Docker Compose config written to: ${dockerComposePath}`);
 
   // Phase 7: Audit artifact writing
   // These files contain no secrets (redacted compose, domain ACLs, policy rules)
   // and are made world-readable so the gh-aw post-run audit step (running as
   // non-root runner user) can stat/read them even if AWF cleanup is interrupted.
-  writeAuditArtifacts(config, networkConfig, dockerCompose, squidConfig);
+  writeAuditArtifacts(config, networkConfig, dockerCompose, squidConfig, squidDnsServers);
 }
 
 /** @internal Exposed only for unit tests — not part of the public API. */

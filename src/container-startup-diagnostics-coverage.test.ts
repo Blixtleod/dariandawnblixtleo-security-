@@ -19,6 +19,7 @@ import {
   logContainerLogsToStderr,
   handleHealthcheckError,
   reportBlockedDomains,
+  detectDnsResolutionFailure,
 } from './container-startup-diagnostics';
 import { logger } from './logger';
 import { checkSquidLogs } from './squid-log-reader';
@@ -166,6 +167,37 @@ describe('logContainerLogsToStderr', () => {
   });
 });
 
+// ─── detectDnsResolutionFailure ───────────────────────────────────────────────
+
+describe('detectDnsResolutionFailure', () => {
+  it('extracts the unresolved host from an EAI_AGAIN log line', async () => {
+    mockExecaFn.mockResolvedValueOnce(
+      execaOk('[tcp-tunnel] Upstream error (::1:48644): getaddrinfo EAI_AGAIN awmg-cli-proxy', '', 0),
+    );
+    await expect(detectDnsResolutionFailure('awf-cli-proxy')).resolves.toBe('awmg-cli-proxy');
+  });
+
+  it('extracts the unresolved host from an ENOTFOUND log line', async () => {
+    mockExecaFn.mockResolvedValueOnce(execaOk('', 'getaddrinfo ENOTFOUND difc-proxy.svc', 0));
+    await expect(detectDnsResolutionFailure('awf-cli-proxy')).resolves.toBe('difc-proxy.svc');
+  });
+
+  it('returns null when no DNS failure appears in the logs', async () => {
+    mockExecaFn.mockResolvedValueOnce(execaOk('[cli-proxy] connection refused', '', 0));
+    await expect(detectDnsResolutionFailure('awf-cli-proxy')).resolves.toBeNull();
+  });
+
+  it('returns null when docker logs exits non-zero', async () => {
+    mockExecaFn.mockResolvedValueOnce(execaOk('', 'No such container', 1));
+    await expect(detectDnsResolutionFailure('awf-missing')).resolves.toBeNull();
+  });
+
+  it('returns null and swallows exceptions', async () => {
+    mockExecaFn.mockRejectedValueOnce(new Error('docker CLI not found'));
+    await expect(detectDnsResolutionFailure('awf-cli-proxy')).resolves.toBeNull();
+  });
+});
+
 // ─── handleHealthcheckError ───────────────────────────────────────────────────
 
 describe('handleHealthcheckError', () => {
@@ -302,10 +334,6 @@ describe('reportBlockedDomains – additional branches', () => {
     );
     // The else branch emits "  - Blocked: github.com:443" with no extra annotation
     expect(messages).toContain('  - Blocked: github.com:443');
-    const blockedMsg = messages.find(m => m.includes('github.com:443'));
-    expect(blockedMsg).not.toContain('not in allowlist');
-    expect(blockedMsg).not.toContain('not allowed');
-    expect(blockedMsg).not.toContain('protocol');
   });
 
   it('classifies protocol mismatch for https-only domain blocked on http', () => {

@@ -1,3 +1,5 @@
+import { isExternalDifcProxyHost, normalizeLoopbackDifcHost } from './cli-proxy-service';
+import { getSafeHostGid, getSafeHostUid } from '../host-identity';
 import { generateDockerCompose, WrapperConfig, baseConfig, mockNetworkConfig, useTempWorkDir } from './service-test-setup.test-utils';
 
 // Create mock functions (must remain per-file — jest.mock() is hoisted before imports)
@@ -39,7 +41,7 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
         expect(result.services['cli-proxy']).toBeDefined();
         const proxy = result.services['cli-proxy'] as any;
         expect(proxy.container_name).toBe('awf-cli-proxy');
-        expect(proxy.user).toBeUndefined();
+        expect(proxy.user).toBe(`${getSafeHostUid()}:${getSafeHostGid()}`);
         // cli-proxy gets its own IP on awf-net (no shared network namespace)
         expect((proxy.networks as any)['awf-net'].ipv4_address).toBe('172.30.0.50');
         expect(proxy.network_mode).toBeUndefined();
@@ -62,6 +64,13 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
         const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
         const proxy = result.services['cli-proxy'];
         expect(proxy.extra_hosts).toEqual({ 'host.docker.internal': 'host-gateway' });
+      });
+
+      it('should disable inherited DNS search domains so peer names resolve directly', () => {
+        const configWithCliProxy = { ...mockConfig, difcProxyHost: 'awmg-cli-proxy:18443' };
+        const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
+        const proxy = result.services['cli-proxy'];
+        expect(proxy.dns_search).toEqual([]);
       });
 
       it('should mount CA cert as read-only volume when difcProxyCaCert is set', () => {
@@ -92,6 +101,73 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
         expect(env.AWF_DIFC_PROXY_PORT).toBe('18443');
       });
 
+      it('should pass configured GitHub API point budgets only to cli-proxy', () => {
+        const configWithLimits = {
+          ...mockConfig,
+          difcProxyHost: 'host.docker.internal:18443',
+          maxGithubApiPointsRest: 2000,
+          maxGithubApiPointsGraphql: 1500,
+        };
+        const result = generateDockerCompose(configWithLimits, mockNetworkConfigWithCliProxy);
+        const env = result.services['cli-proxy'].environment as Record<string, string>;
+        expect(env.AWF_MAX_GITHUB_API_POINTS_REST).toBe('2000');
+        expect(env.AWF_MAX_GITHUB_API_POINTS_GRAPHQL).toBe('1500');
+      });
+
+      it('should route cli-proxy through a credential-free relay for an external topology target', () => {
+        const originalGhToken = process.env.GH_TOKEN;
+        try {
+          process.env.GH_TOKEN = 'ghp_cli_proxy_test_token';
+          const configWithCliProxy = {
+            ...mockConfig,
+            networkIsolation: true,
+            difcProxyHost: 'host.docker.internal:18443',
+          };
+          const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
+          const proxy = result.services['cli-proxy'];
+          const relay = result.services['cli-proxy-egress'];
+          const proxyNetworks = proxy.networks as Record<string, unknown>;
+          const proxyEnvironment = proxy.environment as Record<string, string>;
+          const proxyDependencies = proxy.depends_on as Record<string, { condition: string }>;
+          const relayNetworks = relay.networks as Record<string, unknown>;
+          const relayEnvironment = relay.environment as Record<string, string>;
+
+          expect(proxyNetworks['awf-ext']).toBeUndefined();
+          expect(proxyEnvironment.AWF_DIFC_PROXY_HOST).toBe('cli-proxy-egress');
+          expect(proxyDependencies['cli-proxy-egress'].condition).toBe('service_healthy');
+
+          expect(relayNetworks['awf-net']).toBeDefined();
+          expect(relayNetworks['awf-ext']).toBeDefined();
+          expect(relayEnvironment).toEqual({
+            AWF_CLI_PROXY_RELAY_ONLY: '1',
+            AWF_DIFC_PROXY_HOST: 'host.docker.internal',
+            AWF_DIFC_PROXY_PORT: '18443',
+          });
+          expect(relay.volumes).toBeUndefined();
+          expect(relay.read_only).toBe(true);
+          expect(relay.cap_drop).toEqual(['ALL']);
+        } finally {
+          if (originalGhToken !== undefined) {
+            process.env.GH_TOKEN = originalGhToken;
+          } else {
+            delete process.env.GH_TOKEN;
+          }
+        }
+      });
+
+      it('should not create an egress relay for an attached topology sibling', () => {
+        const configWithCliProxy = {
+          ...mockConfig,
+          networkIsolation: true,
+          difcProxyHost: 'awmg-cli-proxy:18443',
+        };
+        const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
+        const proxyEnvironment = result.services['cli-proxy'].environment as Record<string, string>;
+
+        expect(result.services['cli-proxy-egress']).toBeUndefined();
+        expect(proxyEnvironment.AWF_DIFC_PROXY_HOST).toBe('awmg-cli-proxy');
+      });
+
       it('should parse custom host and port from difcProxyHost', () => {
         const configWithCliProxy = { ...mockConfig, difcProxyHost: 'custom-host:9999' };
         const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
@@ -101,13 +177,26 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
         expect(env.AWF_DIFC_PROXY_PORT).toBe('9999');
       });
 
-      it('should parse IPv6 bracketed host:port from difcProxyHost', () => {
+      it('should parse IPv6 bracketed host:port from difcProxyHost, normalizing loopback', () => {
+        // [::1] is the cli-proxy container's own loopback, not the runner
+        // host, so it must be normalized to host.docker.internal — otherwise
+        // the tcp-tunnel would dial itself instead of the host DIFC proxy.
         const configWithCliProxy = { ...mockConfig, difcProxyHost: '[::1]:18443' };
         const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
         const proxy = result.services['cli-proxy'];
         const env = proxy.environment as Record<string, string>;
-        expect(env.AWF_DIFC_PROXY_HOST).toBe('::1');
+        expect(env.AWF_DIFC_PROXY_HOST).toBe('host.docker.internal');
         expect(env.AWF_DIFC_PROXY_PORT).toBe('18443');
+      });
+
+      it('should normalize localhost and 127.0.0.1 difcProxyHost to host.docker.internal', () => {
+        for (const host of ['localhost:18443', '127.0.0.1:18443']) {
+          const configWithCliProxy = { ...mockConfig, difcProxyHost: host };
+          const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
+          const proxy = result.services['cli-proxy'];
+          const env = proxy.environment as Record<string, string>;
+          expect(env.AWF_DIFC_PROXY_HOST).toBe('host.docker.internal');
+        }
       });
 
       it('should default port to 18443 when only host is specified', () => {
@@ -134,12 +223,40 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
         expect(env.no_proxy).toContain('host.docker.internal');
       });
 
+      it('should route artifact redirect downloads through Squid', () => {
+        const configWithCliProxy = { ...mockConfig, difcProxyHost: 'host.docker.internal:18443' };
+        const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
+        const proxy = result.services['cli-proxy'];
+        const env = proxy.environment as Record<string, string>;
+        expect(env.HTTP_PROXY).toBe('http://172.30.0.10:3128');
+        expect(env.HTTPS_PROXY).toBe('http://172.30.0.10:3128');
+        expect(env.https_proxy).toBe('http://172.30.0.10:3128');
+        expect(env.NO_PROXY).not.toContain('blob.core.windows.net');
+      });
+
       it('should configure healthcheck for cli-proxy', () => {
         const configWithCliProxy = { ...mockConfig, difcProxyHost: 'host.docker.internal:18443' };
         const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
         const proxy = result.services['cli-proxy'];
         expect(proxy.healthcheck).toBeDefined();
         expect((proxy.healthcheck as any).test).toEqual(['CMD', 'curl', '-f', 'http://127.0.0.1:11000/health']);
+      });
+
+      it.each([false, true])('should allow parallel gh threads while retaining resource limits (networkIsolation=%s)', (networkIsolation) => {
+        const configWithCliProxy = {
+          ...mockConfig,
+          difcProxyHost: 'host.docker.internal:18443',
+          networkIsolation,
+        };
+        const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
+        const proxy = result.services['cli-proxy'];
+        expect(proxy.pids_limit).toBe(256);
+        expect(proxy.mem_limit).toBe('256m');
+        expect(proxy.memswap_limit).toBe('256m');
+        expect(proxy.cpu_shares).toBe(256);
+        if (networkIsolation) {
+          expect(result.services['cli-proxy-egress'].pids_limit).toBe(20);
+        }
       });
 
       it('should drop all capabilities from cli-proxy', () => {
@@ -164,6 +281,8 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
         const agent = result.services['agent'];
         const env = agent.environment as Record<string, string>;
         expect(env.AWF_CLI_PROXY_URL).toBe('http://172.30.0.50:11000');
+        expect(env.NO_PROXY.split(',')).toEqual(expect.arrayContaining(['172.30.0.50', 'cli-proxy']));
+        expect(env.no_proxy).toBe(env.NO_PROXY);
       });
 
       it('should set AWF_CLI_PROXY_IP in agent environment using cli-proxy IP', () => {
@@ -207,7 +326,7 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
         expect(dependsOn['cli-proxy-mcpg']).toBeUndefined();
       });
 
-      it('should pass GH_TOKEN to cli-proxy environment when available', () => {
+      it('should use a non-secret placeholder instead of GH_TOKEN', () => {
         const originalGhToken = process.env.GH_TOKEN;
         try {
           process.env.GH_TOKEN = 'ghp_cli_proxy_test_token';
@@ -215,7 +334,8 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
           const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
           const proxy = result.services['cli-proxy'];
           const env = proxy.environment as Record<string, string>;
-          expect(env.GH_TOKEN).toBe('ghp_cli_proxy_test_token');
+          expect(env.GH_TOKEN).toBe('awf-cli-proxy-placeholder');
+          expect(JSON.stringify(proxy)).not.toContain('ghp_cli_proxy_test_token');
         } finally {
           if (originalGhToken !== undefined) {
             process.env.GH_TOKEN = originalGhToken;
@@ -225,7 +345,7 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
         }
       });
 
-      it('should fall back to GITHUB_TOKEN for cli-proxy when GH_TOKEN is absent', () => {
+      it('should not copy GITHUB_TOKEN into cli-proxy when GH_TOKEN is absent', () => {
         const originalGhToken = process.env.GH_TOKEN;
         const originalGithubToken = process.env.GITHUB_TOKEN;
         try {
@@ -235,7 +355,8 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
           const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
           const proxy = result.services['cli-proxy'];
           const env = proxy.environment as Record<string, string>;
-          expect(env.GH_TOKEN).toBe('ghp_github_token_fallback');
+          expect(env.GH_TOKEN).toBe('awf-cli-proxy-placeholder');
+          expect(JSON.stringify(proxy)).not.toContain('ghp_github_token_fallback');
         } finally {
           if (originalGhToken !== undefined) {
             process.env.GH_TOKEN = originalGhToken;
@@ -250,7 +371,7 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
         }
       });
 
-      it('should not set GH_TOKEN in cli-proxy when neither GH_TOKEN nor GITHUB_TOKEN is set', () => {
+      it('should use the placeholder when no ambient GitHub token is set', () => {
         const originalGhToken = process.env.GH_TOKEN;
         const originalGithubToken = process.env.GITHUB_TOKEN;
         try {
@@ -260,7 +381,7 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
           const result = generateDockerCompose(configWithCliProxy, mockNetworkConfigWithCliProxy);
           const proxy = result.services['cli-proxy'];
           const env = proxy.environment as Record<string, string>;
-          expect(env.GH_TOKEN).toBeUndefined();
+          expect(env.GH_TOKEN).toBe('awf-cli-proxy-placeholder');
         } finally {
           if (originalGhToken !== undefined) {
             process.env.GH_TOKEN = originalGhToken;
@@ -274,4 +395,42 @@ describe('CLI proxy sidecar (external DIFC proxy)', () => {
           }
         }
       });
+  describe('isExternalDifcProxyHost', () => {
+    it('treats host gateway, non-subnet IPs and dotted names as external', () => {
+      expect(isExternalDifcProxyHost('host.docker.internal')).toBe(true);
+      expect(isExternalDifcProxyHost('172.17.0.1')).toBe(true);
+      expect(isExternalDifcProxyHost('::1')).toBe(true);
+      expect(isExternalDifcProxyHost('difc.example.com')).toBe(true);
+    });
+
+    it('treats bare container names as attached siblings', () => {
+      expect(isExternalDifcProxyHost('awmg-cli-proxy')).toBe(false);
+      expect(isExternalDifcProxyHost('')).toBe(false);
+    });
+
+    it('treats a static IP inside awf-net\'s own subnet as an attached sibling', () => {
+      // 172.30.0.0/24 is awf-net's own subnet (see NETWORK_SUBNET); a sibling
+      // given a static address there needs no extra egress.
+      expect(isExternalDifcProxyHost('172.30.0.50')).toBe(false);
+      expect(isExternalDifcProxyHost('172.30.0.255')).toBe(false);
+      // Just outside the /24 is still external.
+      expect(isExternalDifcProxyHost('172.30.1.1')).toBe(true);
+    });
+  });
+
+  describe('normalizeLoopbackDifcHost', () => {
+    it('rewrites loopback spellings to host.docker.internal', () => {
+      expect(normalizeLoopbackDifcHost('localhost')).toBe('host.docker.internal');
+      expect(normalizeLoopbackDifcHost('LOCALHOST')).toBe('host.docker.internal');
+      expect(normalizeLoopbackDifcHost('127.0.0.1')).toBe('host.docker.internal');
+      expect(normalizeLoopbackDifcHost('127.5.6.7')).toBe('host.docker.internal');
+      expect(normalizeLoopbackDifcHost('::1')).toBe('host.docker.internal');
+    });
+
+    it('leaves non-loopback hosts unchanged', () => {
+      expect(normalizeLoopbackDifcHost('host.docker.internal')).toBe('host.docker.internal');
+      expect(normalizeLoopbackDifcHost('awmg-cli-proxy')).toBe('awmg-cli-proxy');
+      expect(normalizeLoopbackDifcHost('172.30.0.50')).toBe('172.30.0.50');
+    });
+  });
 });

@@ -54,6 +54,7 @@ const STUB_CONFIG = {
   dnsServers: ['8.8.8.8'],
   dnsOverHttps: undefined,
   memoryLimit: undefined,
+  pidsLimit: undefined,
   proxyLogsDir: undefined,
   auditDir: undefined,
   sessionStateDir: undefined,
@@ -69,10 +70,9 @@ const STUB_CONFIG = {
   anthropicAutoCache: false,
   anthropicCacheTailTtl: undefined,
   modelAliases: undefined,
-  maxEffectiveTokens: undefined,
   maxAiCredits: undefined,
-  effectiveTokenModelMultipliers: undefined,
-  effectiveTokenDefaultModelMultiplier: undefined,
+  modelMultipliers: undefined,
+  defaultModelMultiplier: undefined,
   maxRuns: undefined,
   maxPermissionDenied: undefined,
   maxCacheMisses: undefined,
@@ -127,6 +127,7 @@ describe('validateOptions', () => {
     mockedOptionParsers.parseEnvironmentVariables.mockReturnValue({ success: true, env: {} });
     mockedOptionParsers.parseVolumeMounts.mockReturnValue({ success: true, mounts: [] });
     mockedOptionParsers.parseMemoryLimit.mockReturnValue({ value: undefined } as ReturnType<typeof optionParsers.parseMemoryLimit>);
+    mockedOptionParsers.parsePidsLimit.mockReturnValue({ value: 1000 } as ReturnType<typeof optionParsers.parsePidsLimit>);
     mockedOptionParsers.applyAgentTimeout.mockImplementation(() => undefined);
     mockedOptionParsers.buildRateLimitConfig.mockReturnValue({
       config: { enabled: false, rpm: 0, rph: 0, bytesPm: 0 },
@@ -143,8 +144,10 @@ describe('validateOptions', () => {
     // --- Preflight / network defaults ---
     mockedPreflight.resolveAllowedDomains.mockReturnValue({
       allowedDomains: ['github.com'],
+      sensitiveAllowedDomains: [],
       localhostResult: {
         localhostDetected: false,
+        hostGatewayDetected: false,
         allowedDomains: ['github.com'],
         shouldEnableHostAccess: false,
       },
@@ -155,6 +158,7 @@ describe('validateOptions', () => {
     mockedNetworkSetup.resolveNetworkConfig.mockReturnValue({
       upstreamProxy: undefined,
       dnsServers: ['8.8.8.8'],
+      dnsServersExplicit: false,
       dnsOverHttps: undefined,
     });
 
@@ -208,16 +212,7 @@ describe('validateOptions', () => {
   // Numeric option validation
   // ---------------------------------------------------------------------------
 
-  describe('maxEffectiveTokens validation', () => {
-    it('exits when maxEffectiveTokens is not a positive integer', () => {
-      const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-      expect(() =>
-        validateOptions({ logLevel: 'info', maxEffectiveTokens: 'abc' }, 'echo hi'),
-      ).toThrow('process.exit called');
-      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Invalid maxEffectiveTokens'));
-      consoleSpy.mockRestore();
-    });
-
+  describe('numeric option validation', () => {
     describe('maxAiCredits validation', () => {
       it('exits when maxAiCredits is not a positive number', () => {
         const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -228,22 +223,14 @@ describe('validateOptions', () => {
         consoleSpy.mockRestore();
       });
 
-      it('exits when maxAiCredits is zero', () => {
-        const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-        expect(() =>
-          validateOptions({ logLevel: 'info', maxAiCredits: 0 }, 'echo hi'),
-        ).toThrow('process.exit called');
-        consoleSpy.mockRestore();
+      it.each([-1, '-1', 0, '0'])('accepts a disabled maxAiCredits budget (%s)', (maxAiCredits) => {
+        validateOptions({ logLevel: 'info', maxAiCredits }, 'echo hi');
+        expect(mockedBuildConfig.buildConfig).toHaveBeenCalledWith(
+          expect.objectContaining({ maxAiCredits: undefined }),
+        );
       });
     });
 
-    it('exits when maxEffectiveTokens is zero', () => {
-      const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-      expect(() =>
-        validateOptions({ logLevel: 'info', maxEffectiveTokens: 0 }, 'echo hi'),
-      ).toThrow('process.exit called');
-      consoleSpy.mockRestore();
-    });
   });
 
   describe('maxRuns validation', () => {
@@ -572,8 +559,10 @@ describe('validateOptions', () => {
       });
       mockedPreflight.resolveAllowedDomains.mockReturnValue({
         allowedDomains: ['host.docker.internal'],
+        sensitiveAllowedDomains: [],
         localhostResult: {
           localhostDetected: false,
+          hostGatewayDetected: true,
           allowedDomains: ['host.docker.internal'],
           shouldEnableHostAccess: false,
         },

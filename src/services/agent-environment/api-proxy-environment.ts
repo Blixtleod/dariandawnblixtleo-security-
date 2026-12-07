@@ -1,5 +1,8 @@
 import { parseValidPortSpecs } from '../../host-iptables-validation';
-import { getRealUserHome, getSafeHostGid, getSafeHostUid } from '../../host-identity';
+import { getSafeHostGid, getSafeHostUid, isNativeRootWithoutSudo } from '../../host-identity';
+import { resolveAgentHome } from '../../agent-home';
+import { logger } from '../../logger';
+import { isGcpOidcConfigured } from '../credentials/gcp-oidc-config';
 import { AgentEnvironmentParams } from './types';
 
 interface ApiProxyEnvironmentParams extends AgentEnvironmentParams {
@@ -40,11 +43,19 @@ export function buildApiProxyEnvironment(params: ApiProxyEnvironmentParams): voi
   }
 
   environment.AWF_CHROOT_ENABLED = 'true';
-  environment.AWF_WORKDIR = config.containerWorkDir || getRealUserHome();
+  environment.AWF_WORKDIR = config.containerWorkDir || resolveAgentHome(config);
   environment.AWF_USER_UID = getSafeHostUid();
   environment.AWF_USER_GID = getSafeHostGid();
 
-  if (config.geminiApiKey) {
+  if (isNativeRootWithoutSudo()) {
+    logger.warn(
+      `Host process is running as root with no SUDO_UID; AWF will use sandbox identity ` +
+      `${environment.AWF_USER_UID}:${environment.AWF_USER_GID}. Host files not owned by ` +
+      `that identity may be unreadable inside the sandbox unless AWF can repair ownership before launch.`
+    );
+  }
+
+  if (config.geminiApiKey || config.googleApiKey || isGcpOidcConfigured(config)) {
     environment.AWF_GEMINI_ENABLED = '1';
   }
 }

@@ -1,0 +1,125 @@
+[
+  {
+    "id": "copilot-models",
+    "scope": "GitHub Copilot supported models; distinguish each documented client/channel",
+    "urls": ["https://docs.github.com/en/copilot/reference/ai-models/supported-models"],
+    "kind": "documentation"
+  },
+  {
+    "id": "copilot-model-comparison",
+    "scope": "GitHub's positioning of coding model lines for tier review; not endpoint, tool, effort, pricing or availability evidence",
+    "urls": ["https://docs.github.com/en/copilot/reference/ai-models/model-comparison"],
+    "kind": "documentation"
+  },
+  {
+    "id": "copilot-pricing",
+    "scope": "GitHub Copilot / copilot-api published billing tariffs in USD per million tokens, including table-associated footnotes; not native API prices or Copilot CLI eligibility",
+    "urls": ["https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"],
+    "kind": "documentation"
+  },
+  {
+    "id": "copilot-retirement",
+    "scope": "GitHub Copilot announced lifecycle dates, not immediate retirement",
+    "urls": ["https://docs.github.com/en/copilot/reference/ai-models/supported-models#model-retirement-history"],
+    "kind": "documentation"
+  },
+  {
+    "id": "copilot-changelog",
+    "scope": "Copilot lifecycle announcements; follow only fetched official announcement links",
+    "urls": ["https://github.blog/changelog/label/copilot/"],
+    "kind": "documentation"
+  },
+  {
+    "id": "openai-models",
+    "scope": "OpenAI native API model IDs, limits and explicit protocol support, not Copilot deployability",
+    "urls": ["https://developers.openai.com/api/docs/models", "https://platform.openai.com/docs/models"],
+    "kind": "documentation"
+  },
+  {
+    "id": "openai-mini-nano-announcement",
+    "scope": "Official first announcement and positioning of GPT-5.4 mini and nano; no provider eligibility inference",
+    "urls": ["https://openai.com/index/introducing-gpt-5-4-mini-and-nano/"],
+    "kind": "announcement"
+  },
+  {
+    "id": "openai-pricing",
+    "scope": "OpenAI native API published tariffs only, not Copilot or OpenRouter billing",
+    "urls": ["https://developers.openai.com/api/docs/pricing"],
+    "kind": "documentation"
+  },
+  {
+    "id": "openai-responses",
+    "scope": "OpenAI Responses API explicit support; no family-wide inference",
+    "urls": ["https://developers.openai.com/api/reference/responses/overview"],
+    "kind": "documentation"
+  },
+  {
+    "id": "openai-reasoning",
+    "scope": "OpenAI native API reasoning effort and reasoning mode documentation; no Copilot or custom-deployment inference",
+    "urls": ["https://developers.openai.com/api/docs/guides/reasoning"],
+    "kind": "documentation"
+  },
+  {
+    "id": "openai-decisions",
+    "scope": "OpenAI-native Decisions exact model IDs, /decisions resource on /v1 base, typed-question constraints, protocol and lifecycle changes; not Copilot support or credential acceptance",
+    "urls": ["https://developers.openai.com/api/docs/guides/decisions", "https://developers.openai.com/api/reference/resources/decisions/methods/create"],
+    "kind": "documentation"
+  },
+  {
+    "id": "openai-decisions-sdk",
+    "scope": "Official generated OpenAI Decisions SDK evidence; exact supported IDs and feature constraints, not Copilot compatibility",
+    "urls": ["https://raw.githubusercontent.com/openai/openai-python/main/src/openai/resources/decisions.py"],
+    "kind": "documentation"
+  },
+  {
+    "id": "copilot-decisions",
+    "scope": "Commit-pinned maintainer-reviewed Copilot Decisions test; exact model identity, endpoint and integration ID only. Test code is not fresh live-success evidence and does not establish general credential eligibility. Updating the approved revision requires review.",
+    "urls": ["https://raw.githubusercontent.com/github/gh-aw/4c2be18cc2076f2a37e8f0258c298026a4ae413b/actions/setup/js/scripts/test_decisions_client.cjs"],
+    "kind": "documentation"
+  },
+  {
+    "id": "copilot-decisions-auth",
+    "scope": "Commit-pinned maintained authentication observation and its limitations, separate from model support; not fresh endpoint verification or evidence that other credential types work. Updating the approved revision requires review.",
+    "urls": ["https://raw.githubusercontent.com/github/gh-aw-firewall/c7915c87916b010d457d9daa82db4d6e36bf5b19/docs/auth-matrix.md"],
+    "kind": "documentation"
+  },
+  {
+    "id": "anthropic-models",
+    "scope": "Anthropic native API model IDs, documented efforts, limits and protocol support",
+    "urls": ["https://platform.claude.com/docs/en/about-claude/models/overview", "https://docs.anthropic.com/en/docs/about-claude/models"],
+    "kind": "documentation"
+  },
+  {
+    "id": "anthropic-pricing",
+    "scope": "Anthropic native API tariffs only, not Copilot billing",
+    "urls": ["https://platform.claude.com/docs/en/about-claude/pricing"],
+    "kind": "documentation"
+  },
+  {
+    "id": "gemini-models",
+    "scope": "Google Gemini native API model limits and explicit capabilities, not Copilot deployability",
+    "urls": ["https://ai.google.dev/gemini-api/docs/models?hl=en"],
+    "kind": "documentation"
+  },
+  {
+    "id": "gemini-thinking",
+    "scope": "Google Gemini native API generateContent thinkingLevel support, defaults, and restrictions; no Vertex, Copilot, or custom-deployment inference",
+    "urls": [
+      "https://ai.google.dev/gemini-api/docs/thinking?generate-content=true",
+      "https://ai.google.dev/gemini-api/docs/thinking"
+    ],
+    "kind": "documentation"
+  },
+  {
+    "id": "xai-models",
+    "scope": "xAI native API model limits and tariffs, not Copilot billing or deployability",
+    "urls": ["https://docs.x.ai/developers/models"],
+    "kind": "documentation"
+  },
+  {
+    "id": "openrouter-models",
+    "scope": "Governed OpenRouter catalogue observation; source namespaces are NOT native-provider deployment/billing mappings",
+    "urls": ["https://openrouter.ai/api/v1/models"],
+    "kind": "catalogue"
+  }
+]

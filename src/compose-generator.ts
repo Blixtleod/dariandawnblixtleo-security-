@@ -1,17 +1,16 @@
-import * as fs from 'fs';
 import * as path from 'path';
 import { DockerComposeConfig, WrapperConfig } from './types';
-import { DEFAULT_DNS_SERVERS } from './dns-resolver';
-import { parseImageTag } from './image-tag';
 import { SslConfig } from './host-env';
-import { getRealUserHome } from './host-identity';
 import { resolveLogPaths } from './log-paths';
-import { buildSquidService } from './services/squid-service';
-import { buildAgentEnvironment, buildAgentVolumes, buildAgentService } from './services/agent-service';
+import { configurePrivateHostSocketIsolation } from './private-host-sockets';
+import { redactComposeServiceEnvironment } from './compose-sanitizer';
+import { isolateTrustedServiceEnvironment } from './trusted-service';
 import { assembleOptionalServices } from './services/optional-services';
 import { buildComposeNetworks } from './compose-network';
-import { runtimeUsesComposeAgent } from './container-runtime';
-import { API_PROXY_PORTS } from './types/ports';
+import { filterComposeCapDrop } from './capability-filter';
+import { buildBaseServices, resolveComposeImageConfig } from './compose-generator/base-services';
+import { registerFeatureNetworks } from './compose-generator/feature-networks';
+import { publishMicrovmApiProxyPorts } from './compose-generator/microvm-ports';
 
 /**
  * Generates Docker Compose configuration
@@ -21,103 +20,37 @@ export function generateDockerCompose(
   config: WrapperConfig,
   networkConfig: { subnet: string; squidIp: string; agentIp: string; proxyIp?: string; dohProxyIp?: string; cliProxyIp?: string },
   sslConfig?: SslConfig,
-  squidConfigContent?: string
+  squidConfigContent?: string,
+  options: {
+    effectiveHome?: string;
+    pathExists?: (candidate: string) => boolean;
+    prepareNestedMountpoints?: (
+      volumes: string[],
+      uid: number,
+      gid: number,
+      localSourceResolver: (source: string) => string | undefined,
+    ) => string[];
+  } = {},
 ): DockerComposeConfig {
   const projectRoot = path.join(__dirname, '..');
-
-  // Guard: --build-local requires full repo checkout (not available in standalone bundle)
-  if (config.buildLocal) {
-    const containersDir = path.join(projectRoot, 'containers');
-    if (!fs.existsSync(containersDir)) {
-      throw new Error(
-        'The --build-local flag requires a full repository checkout. ' +
-        'It is not supported with the standalone bundle. ' +
-        'Use the npm package or clone the repository instead.'
-      );
-    }
-  }
-
-  // Default to GHCR images unless buildLocal is explicitly set
-  const useGHCR = !config.buildLocal;
-  const registry = config.imageRegistry || 'ghcr.io/github/gh-aw-firewall';
-  const parsedImageTag = parseImageTag(config.imageTag || 'latest');
-
-  // Shared image build configuration passed to all service builders
-  const imageConfig = { useGHCR, registry, parsedTag: parsedImageTag, projectRoot };
-
-  // ── Log / state paths ──────────────────────────────────────────────────────
-
+  const imageConfig = resolveComposeImageConfig(config, projectRoot);
   const logPaths = resolveLogPaths(config);
-  const { squidLogs: squidLogsPath } = logPaths;
 
-  // ── Init-signal directory path ─────────────────────────────────────────────
-  //
   // The directory is created by prepareWorkDirectories (workdir-setup.ts)
   // during Phase 2 of writeConfigs, before generateDockerCompose is called.
   // Here we only derive the path so it can be forwarded into optional service assembly.
-
   const initSignalDir = path.join(config.workDir, 'init-signal');
 
-  // ── DNS servers ────────────────────────────────────────────────────────────
-
-  const dnsServers = config.dnsServers || DEFAULT_DNS_SERVERS;
-
-  // ── Squid service ──────────────────────────────────────────────────────────
-
-  const squidService = buildSquidService({
+  const { services, squidService, agentService, agentVolumes, environment, effectiveHome, includeAgent } = buildBaseServices({
     config,
     networkConfig,
     sslConfig,
     squidConfigContent,
-    squidLogsPath,
     imageConfig,
-  });
-
-  // ── Agent environment, volumes, and service ────────────────────────────────
-
-  const environment = buildAgentEnvironment({
-    config,
-    networkConfig,
-    dnsServers,
-    sslConfig,
-  });
-
-  const effectiveHome = getRealUserHome();
-  const workspaceDir = process.env.GITHUB_WORKSPACE || process.cwd();
-
-  const agentVolumes = buildAgentVolumes({
-    config,
-    sslConfig,
-    projectRoot,
-    effectiveHome,
-    workspaceDir,
-    agentLogsPath: logPaths.agentLogs,
-    sessionStatePath: logPaths.sessionState,
+    logPaths,
     initSignalDir,
+    options,
   });
-
-  const agentService = buildAgentService({
-    config,
-    networkConfig,
-    environment,
-    agentVolumes,
-    dnsServers,
-    imageConfig,
-  });
-
-  // ── Assemble base services ─────────────────────────────────────────────────
-  // For microVM backends (e.g. sbx), the agent is NOT a compose service —
-  // it's launched externally.  We still build the agent service object so that
-  // optional-services can wire depends_on edges for infra containers, but we
-  // omit it from the final compose output.
-  const includeAgent = runtimeUsesComposeAgent(config.containerRuntime);
-
-  const services: Record<string, any> = {
-    'squid-proxy': squidService,
-    ...(includeAgent ? { 'agent': agentService } : {}),
-  };
-
-  // ── Insert optional sidecars and wire depends_on edges ────────────────────
 
   const { namedVolumes } = assembleOptionalServices({
     services,
@@ -132,35 +65,10 @@ export function generateDockerCompose(
     initSignalDir,
     effectiveHome,
   });
+  isolateTrustedServiceEnvironment(config, environment);
+  publishMicrovmApiProxyPorts(config, services);
 
-  // ── Publish infra ports for microVM runtimes ───────────────────────────────
-  // When the agent runs in a microVM (e.g. sbx), it can't reach Docker-internal
-  // IPs (172.30.0.x).  Publish api-proxy ports to the host so the microVM can
-  // reach them via its gateway IP.  (Squid already has ports published.)
-  //
-  // In network-isolation mode the internal network blocks host→container traffic,
-  // so we also attach api-proxy to the external bridge (`awf-ext`) — same as
-  // Squid — so published ports are reachable from outside Docker.
-  if (!includeAgent && services['api-proxy']) {
-    const proxyService = services['api-proxy'];
-    if (!proxyService.ports) {
-      proxyService.ports = [];
-    }
-    for (const port of Object.values(API_PROXY_PORTS)) {
-      proxyService.ports.push(`${port}:${port}`);
-    }
-    // Attach to external network so port publishing works with internal awf-net
-    if (config.networkIsolation) {
-      proxyService.networks = {
-        ...(proxyService.networks || {}),
-        'awf-ext': {},
-      };
-    }
-  }
-
-  // ── Assemble and return the compose result ─────────────────────────────────
-
-  return buildComposeNetworks({
+  const compose = buildComposeNetworks({
     services,
     squidService,
     agentService,
@@ -168,27 +76,21 @@ export function generateDockerCompose(
     networkConfig,
     namedVolumes,
   });
+  registerFeatureNetworks(config, compose);
+  if (includeAgent) configurePrivateHostSocketIsolation(config, agentService);
+  return filterComposeCapDrop(compose);
 }
 
 /**
- * Redacts sensitive environment variables from a Docker Compose config for audit logging.
- * Replaces values of env vars that look like secrets (tokens, keys, passwords) with "[REDACTED]".
+ * Redacts environment values by default from a Docker Compose config for audit logging.
+ *
+ * @param compose - Compose config to redact (not mutated).
  */
 export function redactDockerComposeSecrets(compose: DockerComposeConfig): DockerComposeConfig {
-  // Match env var names containing sensitive keywords.
-  // Uses substring matching (not just suffix) to catch patterns like
-  // GOOGLE_APPLICATION_CREDENTIALS, PRIVATE_KEY_PATH, etc.
-  const sensitivePatterns = /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS?|_B64|_PAT|_AUTH|PRIVATE_KEY)/i;
   const redacted = JSON.parse(JSON.stringify(compose)) as DockerComposeConfig;
 
   for (const service of Object.values(redacted.services)) {
-    if (service.environment && typeof service.environment === 'object') {
-      for (const key of Object.keys(service.environment)) {
-        if (sensitivePatterns.test(key)) {
-          (service.environment as Record<string, string>)[key] = '[REDACTED]';
-        }
-      }
-    }
+    redactComposeServiceEnvironment(service);
   }
 
   return redacted;

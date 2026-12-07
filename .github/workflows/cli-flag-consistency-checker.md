@@ -4,6 +4,7 @@ on:
   schedule: weekly
   workflow_dispatch:
 permissions:
+  copilot-requests: write
   contents: read
   issues: read
   pull-requests: read
@@ -20,7 +21,7 @@ safe-outputs:
   create-discussion:
     title-prefix: "[CLI Flag Review] "
     category: "general"
-timeout-minutes: 15
+timeout-minutes: 25
 ---
 
 # CLI Flag Consistency Checker

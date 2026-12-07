@@ -24,7 +24,11 @@ describe('generatePolicyManifest - regex pattern rules', () => {
       expect(regexRule!.action).toBe('deny');
       expect(regexRule!.protocol).toBe('both');
       expect(regexRule!.aclName).toBe('blocked_domains_regex');
-      expect(regexRule!.domains.length).toBeGreaterThan(0);
+      expect(regexRule!.domains).toHaveLength(1);
+      const re = new RegExp(regexRule!.domains[0], 'i');
+      expect(re.test('sub.evil.com')).toBe(true);
+      expect(re.test('sub.evil.com.attacker.net')).toBe(false);
+      expect(re.test('notevil.com')).toBe(false);
     });
 
     it('should emit both deny-blocked-plain and deny-blocked-regex when blockedDomains has mixed plain and wildcard', () => {
@@ -73,7 +77,11 @@ describe('generatePolicyManifest - regex pattern rules', () => {
       expect(regexRule!.action).toBe('allow');
       expect(regexRule!.protocol).toBe('http');
       expect(regexRule!.aclName).toBe('allowed_http_only_regex');
-      expect(regexRule!.domains.length).toBeGreaterThan(0);
+      expect(regexRule!.domains).toHaveLength(1);
+      const re = new RegExp(regexRule!.domains[0], 'i');
+      expect(re.test('sub.example.com')).toBe(true);
+      expect(re.test('sub.example.com.attacker.net')).toBe(false);
+      expect(re.test('notexample.com')).toBe(false);
     });
 
     it('should emit both allow-http-only-plain and allow-http-only-regex for mixed http domains', () => {
@@ -108,7 +116,11 @@ describe('generatePolicyManifest - regex pattern rules', () => {
       expect(regexRule!.action).toBe('allow');
       expect(regexRule!.protocol).toBe('https');
       expect(regexRule!.aclName).toBe('allowed_https_only_regex');
-      expect(regexRule!.domains.length).toBeGreaterThan(0);
+      expect(regexRule!.domains).toHaveLength(1);
+      const re = new RegExp(regexRule!.domains[0], 'i');
+      expect(re.test('sub.secure.com')).toBe(true);
+      expect(re.test('sub.secure.com.attacker.net')).toBe(false);
+      expect(re.test('notsecure.com')).toBe(false);
     });
 
     it('should emit both allow-https-only-plain and allow-https-only-regex for mixed https domains', () => {
@@ -174,5 +186,77 @@ describe('generatePolicyManifest - regex pattern rules', () => {
       expect(manifest.rules[0].id).toBe('deny-unsafe-ports');
       expect(manifest.rules[manifest.rules.length - 1].id).toBe('deny-default');
     });
+  });
+});
+
+describe('generatePolicyManifest - topology peers', () => {
+  const port = 3128;
+
+  it('emits no topology peer rules when topologyPeers is undefined', () => {
+    const manifest = generatePolicyManifest({ domains: ['github.com'], port });
+    expect(manifest.rules.filter(r => r.id.startsWith('allow-topology-peer-'))).toHaveLength(0);
+  });
+
+  it('emits no topology peer rules when topologyPeers is empty', () => {
+    const manifest = generatePolicyManifest({ domains: ['github.com'], port, topologyPeers: [] });
+    expect(manifest.rules.filter(r => r.id.startsWith('allow-topology-peer-'))).toHaveLength(0);
+  });
+
+  it('emits an allow rule for each topology peer', () => {
+    const manifest = generatePolicyManifest({
+      domains: ['github.com'],
+      port,
+      topologyPeers: ['awmg-mcpg', 'awmg-cli-proxy'],
+    });
+
+    const peerRules = manifest.rules.filter(r => r.id.startsWith('allow-topology-peer-'));
+    expect(peerRules).toHaveLength(2);
+
+    const mcpgRule = peerRules.find(r => r.id === 'allow-topology-peer-awmg-mcpg');
+    expect(mcpgRule).toBeDefined();
+    expect(mcpgRule!.action).toBe('allow');
+    expect(mcpgRule!.protocol).toBe('both');
+    expect(mcpgRule!.domains).toContain('.awmg-mcpg');
+
+    const cliProxyRule = peerRules.find(r => r.id === 'allow-topology-peer-awmg-cli-proxy');
+    expect(cliProxyRule).toBeDefined();
+    expect(cliProxyRule!.action).toBe('allow');
+    expect(cliProxyRule!.domains).toContain('.awmg-cli-proxy');
+  });
+
+  it('places topology peer allow rules before the port-safety deny rules', () => {
+    const manifest = generatePolicyManifest({
+      domains: ['github.com'],
+      port,
+      topologyPeers: ['awmg-mcpg'],
+    });
+
+    const peerRule = manifest.rules.find(r => r.id === 'allow-topology-peer-awmg-mcpg');
+    const portSafetyRule = manifest.rules.find(r => r.id === 'deny-unsafe-ports');
+    expect(peerRule).toBeDefined();
+    expect(portSafetyRule).toBeDefined();
+    expect(peerRule!.order).toBeLessThan(portSafetyRule!.order);
+  });
+
+  it('topology peer allow rules are first in the rule list', () => {
+    const manifest = generatePolicyManifest({
+      domains: ['github.com'],
+      port,
+      topologyPeers: ['awmg-mcpg'],
+    });
+
+    expect(manifest.rules[0].id).toBe('allow-topology-peer-awmg-mcpg');
+  });
+
+  it('keeps sequential rule numbering when topology peers are present', () => {
+    const manifest = generatePolicyManifest({
+      domains: ['github.com'],
+      port,
+      topologyPeers: ['awmg-mcpg', 'awmg-cli-proxy'],
+    });
+
+    expect(manifest.rules.map(rule => rule.order)).toEqual(
+      manifest.rules.map((_, index) => index + 1)
+    );
   });
 });

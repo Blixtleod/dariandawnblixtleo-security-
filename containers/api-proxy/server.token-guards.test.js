@@ -1,6 +1,6 @@
 /**
  * Tests for proxyRequest token and permission guard behavior, including
- * effective-token, max-runs, max-cache-misses, AI-credits, and
+ * max-runs, max-cache-misses, AI-credits, and
  * permission-denied enforcement paths.
  *
  * Extracted from server.proxy.test.js.
@@ -19,7 +19,6 @@ const {
 } = require('./test-helpers/server-mock-factories');
 
 let proxyRequest;
-let resetEffectiveTokenGuardForTests;
 let resetMaxRunsGuardForTests;
 let resetMaxCacheMissesGuardForTests;
 let resetPermissionDeniedGuardForTests;
@@ -29,66 +28,22 @@ let resetAiCreditsGuardForTests;
 setupServerTestEnv(() => {
   ({ proxyRequest } = require('./server'));
   ({
-    resetEffectiveTokenGuardForTests,
     resetMaxRunsGuardForTests,
     resetMaxCacheMissesGuardForTests,
     resetPermissionDeniedGuardForTests,
     resetMaxModelMultiplierGuardForTests,
     resetAiCreditsGuardForTests,
   } = require('./proxy-request'));
-  return { proxyRequest, resetEffectiveTokenGuardForTests, resetMaxRunsGuardForTests, resetMaxCacheMissesGuardForTests, resetPermissionDeniedGuardForTests, resetMaxModelMultiplierGuardForTests, resetAiCreditsGuardForTests };
+  return { proxyRequest, resetMaxRunsGuardForTests, resetMaxCacheMissesGuardForTests, resetPermissionDeniedGuardForTests, resetMaxModelMultiplierGuardForTests, resetAiCreditsGuardForTests };
 });
 
-describe('proxyRequest effective token guard', () => {
+describe('proxyRequest AI credit guard', () => {
   function makeReq(headers = {}) {
     return makeReqFactory('/v1/chat/completions', headers);
   }
 
-  beforeEach(() => {
-    // Keep the cap small so one tiny mocked usage payload deterministically exceeds it.
-    // Environment variables are strings; parser converts this to Number(10).
-    process.env.AWF_MAX_EFFECTIVE_TOKENS = '10';
-    delete process.env.AWF_EFFECTIVE_TOKEN_MODEL_MULTIPLIERS;
-    resetEffectiveTokenGuardForTests();
-    resetAiCreditsGuardForTests();
-  });
-
   afterEach(() => {
-    delete process.env.AWF_MAX_EFFECTIVE_TOKENS;
-    delete process.env.AWF_EFFECTIVE_TOKEN_MODEL_MULTIPLIERS;
-    resetEffectiveTokenGuardForTests();
-    resetAiCreditsGuardForTests();
     jest.restoreAllMocks();
-  });
-
-  it('returns 403 with structured payload when effective token limit is reached', async () => {
-    const cycle = createMockUpstreamCycle(https);
-
-    const req1 = makeReq();
-    const res1 = makeRes();
-    proxyRequest(req1, res1, 'api.openai.com', { Authorization: '******' }, 'openai');
-    req1.emit('end');
-    await flushPromises();
-
-    completeUpstreamResponse(cycle.responseHandler, {
-      statusCode: 200,
-      body: { model: 'gpt-4o', usage: { prompt_tokens: 2, completion_tokens: 3 } },
-    });
-
-    const req2 = makeReq();
-    const res2 = makeRes();
-    proxyRequest(req2, res2, 'api.openai.com', { Authorization: '******' }, 'openai');
-    req2.emit('end');
-    await flushPromises();
-
-    expect(cycle.spy).toHaveBeenCalledTimes(1);
-    expect(res2.writeHead).toHaveBeenCalledWith(403, expect.objectContaining({
-      'Content-Type': 'application/json',
-    }));
-    const payload = JSON.parse(res2.end.mock.calls[0][0]);
-    expect(payload.error.type).toBe('effective_tokens_limit_exceeded');
-    expect(payload.error.max_effective_tokens).toBe(10);
-    expect(payload.error.total_effective_tokens).toBeGreaterThanOrEqual(10);
   });
 
   it('logs ai credits for each response usage update', async () => {
@@ -114,8 +69,6 @@ describe('proxyRequest effective token guard', () => {
       }),
     ]));
     expect(process.env.AWF_AI_CREDITS_USED).toBe('0.125');
-
-    writeSpy.mockRestore();
   });
 });
 
@@ -257,8 +210,24 @@ describe('proxyRequest max-runs guard', () => {
     const payload = JSON.parse(res2.end.mock.calls[0][0]);
     expect(payload.error.type).toBe('max_runs_exceeded');
     expect(payload.error.message).toMatch(/Maximum LLM invocations exceeded/);
+    expect(payload.error.message).toBe(
+      'Maximum LLM invocations exceeded (1 / 1): the shared per-run max-turns budget, including sub-agents, is exhausted. For gh-aw workflows, increase max-turns in workflow frontmatter and recompile; retrying within this run cannot restore the budget.'
+    );
     expect(payload.error.max_runs).toBe(1);
     expect(payload.error.invocation_count).toBe(1);
+
+    // Retrying an exhausted per-run budget must not reach the provider.
+    const req3 = makeReq();
+    const res3 = makeRes();
+    proxyRequest(req3, res3, 'api.openai.com', { Authorization: '******' }, 'openai');
+    req3.emit('end');
+    await flushPromises();
+
+    expect(cycle.spy).toHaveBeenCalledTimes(1);
+    expect(res3.writeHead).toHaveBeenCalledWith(429, expect.objectContaining({
+      'Content-Type': 'application/json',
+    }));
+    expect(JSON.parse(res3.end.mock.calls[0][0])).toEqual(payload);
   });
 
   it('allows requests when max runs is not configured', async () => {
@@ -284,49 +253,107 @@ describe('proxyRequest max-ai-credits guard', () => {
     return makeReqFactory('/v1/chat/completions', headers);
   }
 
+  function makeModelReq(body, headers = {}) {
+    const req = makeReq(headers);
+    const bodyBuf = Buffer.from(body);
+    const originalEmit = req.emit.bind(req);
+    req.emit = function(event, ...args) {
+      if (event === 'end') {
+        originalEmit('data', bodyBuf);
+      }
+      return originalEmit(event, ...args);
+    };
+    return req;
+  }
+
   beforeEach(() => {
     process.env.AWF_MAX_AI_CREDITS = '0.1';
-    delete process.env.AWF_MAX_EFFECTIVE_TOKENS;
-    resetEffectiveTokenGuardForTests();
     resetAiCreditsGuardForTests();
   });
 
   afterEach(() => {
     delete process.env.AWF_MAX_AI_CREDITS;
-    resetEffectiveTokenGuardForTests();
     resetAiCreditsGuardForTests();
     jest.restoreAllMocks();
   });
 
-  it('returns 403 with structured payload when ai credits limit is reached', async () => {
-    const cycle = createMockUpstreamCycle(https);
+  it.each([null, 'brand-new-unpriced-model'])(
+    'returns 403 when ai credits limit is reached even for model %s', async model => {
+      const cycle = createMockUpstreamCycle(https);
 
-    const req1 = makeReq();
-    const res1 = makeRes();
-    proxyRequest(req1, res1, 'api.openai.com', { Authorization: '******' }, 'openai');
-    req1.emit('end');
+      const req1 = makeReq();
+      const res1 = makeRes();
+      proxyRequest(req1, res1, 'api.openai.com', { Authorization: '******' }, 'openai');
+      req1.emit('end');
+      await flushPromises();
+
+      completeUpstreamResponse(cycle.responseHandler, {
+        statusCode: 200,
+        body: { model: 'gpt-5-mini', usage: { prompt_tokens: 1000, completion_tokens: 500 } },
+      });
+
+      const req2 = model ? makeModelReq(JSON.stringify({ model, messages: [] })) : makeReq();
+      const res2 = makeRes();
+      proxyRequest(req2, res2, 'api.openai.com', { Authorization: '******' }, 'openai');
+      req2.emit('end');
+      await flushPromises();
+
+      expect(cycle.spy).toHaveBeenCalledTimes(1);
+      expect(res2.writeHead).toHaveBeenCalledWith(403, expect.objectContaining({
+        'Content-Type': 'application/json',
+      }));
+      const payload = JSON.parse(res2.end.mock.calls[0][0]);
+      expect(payload.error.type).toBe('ai_credits_limit_exceeded');
+      expect(payload.error.max_ai_credits).toBe(0.1);
+      expect(payload.error.total_ai_credits).toBeGreaterThanOrEqual(0.1);
+    },
+  );
+
+  it('rejects unresolved Copilot auto before runtime usage accounting', async () => {
+    const upstreamRequest = makeProxyReq();
+    const httpsRequestSpy = jest.spyOn(https, 'request').mockImplementation(() => upstreamRequest);
+
+    const req = makeModelReq(JSON.stringify({ model: 'auto', messages: [] }));
+    const res = makeRes();
+    proxyRequest(req, res, 'api.githubcopilot.com', { Authorization: '******' }, 'copilot');
+    req.emit('end');
     await flushPromises();
 
-    completeUpstreamResponse(cycle.responseHandler, {
-      statusCode: 200,
-      body: { model: 'gpt-5-mini', usage: { prompt_tokens: 1000, completion_tokens: 500 } },
+    expect(httpsRequestSpy).not.toHaveBeenCalled();
+    expect(res.writeHead).toHaveBeenCalledWith(403, expect.any(Object));
+    expect(JSON.parse(res.end.mock.calls[0][0]).error).toMatchObject({
+      type: 'model_policy_violation', reason: 'dynamic_model_unverifiable',
     });
-
-    const req2 = makeReq();
-    const res2 = makeRes();
-    proxyRequest(req2, res2, 'api.openai.com', { Authorization: '******' }, 'openai');
-    req2.emit('end');
-    await flushPromises();
-
-    expect(cycle.spy).toHaveBeenCalledTimes(1);
-    expect(res2.writeHead).toHaveBeenCalledWith(403, expect.objectContaining({
-      'Content-Type': 'application/json',
-    }));
-    const payload = JSON.parse(res2.end.mock.calls[0][0]);
-    expect(payload.error.type).toBe('ai_credits_limit_exceeded');
-    expect(payload.error.max_ai_credits).toBe(0.1);
-    expect(payload.error.total_ai_credits).toBeGreaterThanOrEqual(0.1);
   });
+
+  it.each([undefined, '0.1'])(
+    'forwards missing-price models with maxAiCredits=%s and warns while charging estimates', async max => {
+      if (max === undefined) delete process.env.AWF_MAX_AI_CREDITS;
+      else process.env.AWF_MAX_AI_CREDITS = max;
+      const writeSpy = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      const cycle = createMockUpstreamCycle(https);
+      const model = 'brand-new-unpriced-model';
+      const req = makeModelReq(JSON.stringify({ model, messages: [] }));
+      const res = makeRes();
+      proxyRequest(req, res, 'api.openai.com', { Authorization: '******' }, 'openai');
+      req.emit('end');
+      await flushPromises();
+
+      expect(cycle.spy).toHaveBeenCalledTimes(1);
+      completeUpstreamResponse(cycle.responseHandler, {
+        statusCode: 200,
+        body: { model, usage: { prompt_tokens: 1000, completion_tokens: 500 } },
+      });
+
+      expect(res.writeHead).toHaveBeenCalledWith(200, expect.anything());
+      expect(getStructuredLogs(writeSpy, 'estimated_model_ai_credits_pricing')).toEqual([
+        expect.objectContaining({ level: 'warn', basis: 'backend' }),
+      ]);
+      const credits = require('./guards/ai-credits-guard').getAiCreditsReflectState();
+      expect(credits.total).toBeGreaterThan(0);
+      expect(credits.by_model[model]).toMatchObject({ pricing_source: 'median_estimate' });
+    },
+  );
 });
 
 describe('proxyRequest permission-denied guard', () => {
@@ -430,7 +457,7 @@ describe('proxyRequest max-model-multiplier guard', () => {
 
   beforeEach(() => {
     process.env.AWF_MAX_MODEL_MULTIPLIER = '5';
-    process.env.AWF_EFFECTIVE_TOKEN_MODEL_MULTIPLIERS = JSON.stringify({
+    process.env.AWF_MODEL_MULTIPLIERS = JSON.stringify({
       'claude-opus-4.7': 27,
       'gpt-4o': 2,
     });
@@ -439,7 +466,7 @@ describe('proxyRequest max-model-multiplier guard', () => {
 
   afterEach(() => {
     delete process.env.AWF_MAX_MODEL_MULTIPLIER;
-    delete process.env.AWF_EFFECTIVE_TOKEN_MODEL_MULTIPLIERS;
+    delete process.env.AWF_MODEL_MULTIPLIERS;
     resetMaxModelMultiplierGuardForTests();
     jest.restoreAllMocks();
   });

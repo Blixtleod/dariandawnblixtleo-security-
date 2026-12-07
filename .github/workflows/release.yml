@@ -21,6 +21,10 @@ permissions:
   contents: write   # Required for creating releases, pushing version commits and tags
   packages: write   # Required for pushing to GHCR
   id-token: write   # Required for cosign keyless signing
+  attestations: write # Required for release and Cloud Hypervisor artifact provenance
+
+env:
+  NPM_CONFIG_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
 
 jobs:
   bump-version:
@@ -31,7 +35,7 @@ jobs:
       version_number: ${{ steps.bump.outputs.version_number }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -43,7 +47,7 @@ jobs:
           exit 1
 
       - name: Setup Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
 
@@ -76,10 +80,12 @@ jobs:
             exit 0
           fi
 
+          node -e 'require("fs").writeFileSync("src/cloud-hypervisor/artifact-compatibility.json", JSON.stringify({releaseTag: process.argv[1]}, null, 2) + "\n")' "v$VERSION"
+
           # Create a commit with the bumped version and tag it.
           # Only push the tag — branch protection prevents pushing to main.
           # Downstream jobs checkout by tag, so they get the correct package.json.
-          git add package.json package-lock.json
+          git add package.json package-lock.json src/cloud-hypervisor/artifact-compatibility.json
           git commit -m "$VERSION"
           git tag "v$VERSION"
           git push origin "v$VERSION"
@@ -88,48 +94,126 @@ jobs:
           echo "version_number=$VERSION" >> $GITHUB_OUTPUT
           echo "Bumped to v$VERSION (${{ inputs.bump }})"
 
-  build-squid:
-    name: Build Squid Image
-    runs-on: ubuntu-latest
+  build-squid-platform:
+    name: Build Squid Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     needs: bump-version
-    outputs:
-      digest: ${{ steps.build_squid.outputs.digest }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           ref: ${{ needs.bump-version.outputs.version }}
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
-        with:
-          platforms: arm64
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@59acb6260d9c0ba8f4a2f9d9b48431a222b68e20 # v3.5.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build and push Squid image
         id: build_squid
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./containers/squid
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/${{ github.repository }}/squid:${{ needs.bump-version.outputs.version_number }}
-            ghcr.io/${{ github.repository }}/squid:latest
-          cache-from: type=gha,scope=squid
-          cache-to: type=gha,mode=max,scope=squid
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }}/squid,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=squid-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=squid-${{ matrix.arch }}
+
+      - name: Export Squid image digest
+        env:
+          DIGEST: ${{ steps.build_squid.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid Squid image digest for $ARCH"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/squid-digests"
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/squid-digests/$ARCH"
+
+      - name: Upload Squid image digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: squid-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/squid-digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  build-squid:
+    name: Publish Squid Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-squid-platform]
+    outputs:
+      digest: ${{ steps.build_squid.outputs.digest }}
+    steps:
+      - name: Download Squid image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: squid-digest-*
+          path: ${{ runner.temp }}/squid-digests
+          merge-multiple: true
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Publish Squid multi-architecture manifest
+        id: build_squid
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}/squid
+          VERSION: ${{ needs.bump-version.outputs.version_number }}
+        run: |
+          set -euo pipefail
+          sources=()
+          for arch in amd64 arm64; do
+            file="$RUNNER_TEMP/squid-digests/$arch"
+            if [[ ! -f "$file" ]]; then
+              echo "::error::Missing Squid image digest for $arch"
+              exit 1
+            fi
+            digest=$(cat "$file")
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid Squid image digest for $arch"
+              exit 1
+            fi
+            sources+=("$IMAGE@$digest")
+          done
+          docker buildx imagetools create \
+            --tag "$IMAGE:$VERSION" \
+            --tag "$IMAGE:latest" \
+            "${sources[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid Squid multi-architecture manifest digest"
+            exit 1
+          fi
+          docker buildx imagetools inspect "$IMAGE@$digest" --raw \
+            | jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | index("linux/amd64") and index("linux/arm64")' > /dev/null \
+            || { echo "::error::Squid image must include linux/amd64 and linux/arm64"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Sign Squid image with cosign
         run: |
@@ -137,7 +221,7 @@ jobs:
             ghcr.io/${{ github.repository }}/squid@${{ steps.build_squid.outputs.digest }}
 
       - name: Generate SBOM for Squid image
-        uses: anchore/sbom-action@28d71544de8eaf1b958d335707167c5f783590ad # v0.22.2
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/${{ github.repository }}/squid@${{ steps.build_squid.outputs.digest }}
           format: spdx-json
@@ -150,58 +234,57 @@ jobs:
             --type spdxjson \
             ghcr.io/${{ github.repository }}/squid@${{ steps.build_squid.outputs.digest }}
 
-  build-agent:
-    name: Build Agent Image
-    runs-on: ubuntu-latest
+  build-agent-platform:
+    name: Build Agent Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+
+      - name: Build and push Agent image
+        uses: ./.github/actions/build-release-image
+        with:
+          image: agent
+          arch: ${{ matrix.arch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          context: ./containers/agent
+          # Disable cache for agent image to ensure security-critical packages
+          # (like libcap2-bin for capability dropping) are always freshly installed
+          no-cache: 'true'
+          cache: 'false'
+          verify-seccomp: 'true'
+
+  build-agent:
+    name: Publish Agent Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-agent-platform]
     outputs:
       digest: ${{ steps.build_agent.outputs.digest }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           ref: ${{ needs.bump-version.outputs.version }}
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
-        with:
-          platforms: arm64
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@59acb6260d9c0ba8f4a2f9d9b48431a222b68e20 # v3.5.0
-
-      - name: Build and push Agent image
+      - name: Publish Agent image
         id: build_agent
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        uses: ./.github/actions/publish-release-image
         with:
-          context: ./containers/agent
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/${{ github.repository }}/agent:${{ needs.bump-version.outputs.version_number }}
-            ghcr.io/${{ github.repository }}/agent:latest
-          # Disable cache for agent image to ensure security-critical packages
-          # (like libcap2-bin for capability dropping) are always freshly installed
-          no-cache: true
-
-      - name: Verify seccomp blocks name_to_handle_at/open_by_handle_at
-        run: |
-          bash ./scripts/ci/check-agent-seccomp-syscalls.sh \
-            "ghcr.io/${{ github.repository }}/agent:${{ needs.bump-version.outputs.version_number }}" \
-            linux/amd64
-          bash ./scripts/ci/check-agent-seccomp-syscalls.sh \
-            "ghcr.io/${{ github.repository }}/agent:${{ needs.bump-version.outputs.version_number }}" \
-            linux/arm64
+          image: agent
+          version: ${{ needs.bump-version.outputs.version_number }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign Agent image with cosign
         run: |
@@ -209,7 +292,7 @@ jobs:
             ghcr.io/${{ github.repository }}/agent@${{ steps.build_agent.outputs.digest }}
 
       - name: Generate SBOM for Agent image
-        uses: anchore/sbom-action@28d71544de8eaf1b958d335707167c5f783590ad # v0.22.2
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/${{ github.repository }}/agent@${{ steps.build_agent.outputs.digest }}
           format: spdx-json
@@ -222,58 +305,62 @@ jobs:
             --type spdxjson \
             ghcr.io/${{ github.repository }}/agent@${{ steps.build_agent.outputs.digest }}
 
-  build-api-proxy:
-    name: Build API Proxy Image
-    runs-on: ubuntu-latest
+  build-api-proxy-platform:
+    name: Build API Proxy Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+
+      - name: Build and push API Proxy image
+        uses: ./.github/actions/build-release-image
+        with:
+          image: api-proxy
+          arch: ${{ matrix.arch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          context: ./containers/api-proxy
+          pull: 'true'
+          build-args: |
+            AWF_VERSION=${{ needs.bump-version.outputs.version_number }}
+
+  build-api-proxy:
+    name: Publish API Proxy Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-api-proxy-platform]
     outputs:
       digest: ${{ steps.build_api_proxy.outputs.digest }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           ref: ${{ needs.bump-version.outputs.version }}
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
-        with:
-          platforms: arm64
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@59acb6260d9c0ba8f4a2f9d9b48431a222b68e20 # v3.5.0
-
-      - name: Build and push API Proxy image
+      - name: Publish API Proxy image
         id: build_api_proxy
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        uses: ./.github/actions/publish-release-image
         with:
-          context: ./containers/api-proxy
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/${{ github.repository }}/api-proxy:${{ needs.bump-version.outputs.version_number }}
-            ghcr.io/${{ github.repository }}/api-proxy:latest
-          build-args: |
-            AWF_VERSION=${{ needs.bump-version.outputs.version_number }}
-          cache-from: type=gha,scope=api-proxy
-          cache-to: type=gha,mode=max,scope=api-proxy
-
+          image: api-proxy
+          version: ${{ needs.bump-version.outputs.version_number }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign API Proxy image with cosign
         run: |
           cosign sign --yes \
             ghcr.io/${{ github.repository }}/api-proxy@${{ steps.build_api_proxy.outputs.digest }}
 
       - name: Generate SBOM for API Proxy image
-        uses: anchore/sbom-action@28d71544de8eaf1b958d335707167c5f783590ad # v0.22.2
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/${{ github.repository }}/api-proxy@${{ steps.build_api_proxy.outputs.digest }}
           format: spdx-json
@@ -286,56 +373,177 @@ jobs:
             --type spdxjson \
             ghcr.io/${{ github.repository }}/api-proxy@${{ steps.build_api_proxy.outputs.digest }}
 
-  build-cli-proxy:
-    name: Build CLI Proxy Image
-    runs-on: ubuntu-latest
+  build-router-platform:
+    name: Build Router Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+
+      # The image version label is the router's own version (the Dockerfile's
+      # ARG VERSION default, which the build checks against main.go), not the
+      # AWF version, so VERSION is deliberately not passed.
+      # VCS_REF is the checked-out tag commit, not github.sha: bump-version
+      # creates a tag-only version commit on top of the dispatched commit.
+      - name: Compute router build arguments
+        id: router_args
+        run: |
+          set -euo pipefail
+          node scripts/ci/check-router-table-models.cjs containers/router/routing
+          echo "vcs_ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "openapi_sha256=$(sha256sum containers/router/openapi.yaml | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Router image
+        uses: ./.github/actions/build-release-image
+        with:
+          image: router
+          arch: ${{ matrix.arch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          context: ./containers/router
+          pull: 'true'
+          build-args: |
+            VCS_REF=${{ steps.router_args.outputs.vcs_ref }}
+            OPENAPI_SHA256=${{ steps.router_args.outputs.openapi_sha256 }}
+
+  build-router:
+    name: Publish Router Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-router-platform]
+    outputs:
+      digest: ${{ steps.build_router.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Compute router build arguments
+        id: router_args
+        run: |
+          set -euo pipefail
+          echo "vcs_ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "openapi_sha256=$(sha256sum containers/router/openapi.yaml | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Publish Router image
+        id: build_router
+        uses: ./.github/actions/publish-release-image
+        with:
+          image: router
+          version: ${{ needs.bump-version.outputs.version_number }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Verify Router image labels and platforms
+        env:
+          REFERENCE: ghcr.io/${{ github.repository }}/router@${{ steps.build_router.outputs.digest }}
+          EXPECTED_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          EXPECTED_REVISION: ${{ steps.router_args.outputs.vcs_ref }}
+          EXPECTED_OPENAPI_SHA256: ${{ steps.router_args.outputs.openapi_sha256 }}
+        run: |
+          set -euo pipefail
+          docker pull --quiet "$REFERENCE"
+          labels=$(docker image inspect "$REFERENCE" --format '{{json .Config.Labels}}')
+          require() {
+            value=$(jq -r --arg key "$1" '.[$key] // ""' <<<"$labels")
+            if [[ "$value" != "$2" ]]; then
+              echo "::error::Router label $1 is '$value', expected '$2'"
+              exit 1
+            fi
+          }
+          require org.opencontainers.image.source "$EXPECTED_SOURCE"
+          require org.opencontainers.image.revision "$EXPECTED_REVISION"
+          require io.github.gh-aw-router.openapi-sha256 "$EXPECTED_OPENAPI_SHA256"
+          version=$(jq -r '.["org.opencontainers.image.version"] // ""' <<<"$labels")
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::Router version label is '$version', expected a semantic version"
+            exit 1
+          fi
+          docker buildx imagetools inspect "$REFERENCE" --format '{{json .Manifest}}' \
+            | jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | index("linux/amd64") and index("linux/arm64")' > /dev/null \
+            || { echo "::error::Router image must include linux/amd64 and linux/arm64"; exit 1; }
+          echo "Router ${version} at ${REFERENCE}"
+
+      - name: Sign Router image with cosign
+        run: |
+          cosign sign --yes \
+            ghcr.io/${{ github.repository }}/router@${{ steps.build_router.outputs.digest }}
+
+      - name: Generate SBOM for Router image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}/router@${{ steps.build_router.outputs.digest }}
+          format: spdx-json
+          output-file: router-sbom.spdx.json
+
+      - name: Attest SBOM for Router image
+        run: |
+          cosign attest --yes \
+            --predicate router-sbom.spdx.json \
+            --type spdxjson \
+            ghcr.io/${{ github.repository }}/router@${{ steps.build_router.outputs.digest }}
+
+  build-cli-proxy-platform:
+    name: Build CLI Proxy Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+
+      - name: Build and push CLI Proxy image
+        uses: ./.github/actions/build-release-image
+        with:
+          image: cli-proxy
+          arch: ${{ matrix.arch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          context: ./containers/cli-proxy
+
+  build-cli-proxy:
+    name: Publish CLI Proxy Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-cli-proxy-platform]
     outputs:
       digest: ${{ steps.build_cli_proxy.outputs.digest }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           ref: ${{ needs.bump-version.outputs.version }}
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
-        with:
-          platforms: arm64
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@59acb6260d9c0ba8f4a2f9d9b48431a222b68e20 # v3.5.0
-
-      - name: Build and push CLI Proxy image
+      - name: Publish CLI Proxy image
         id: build_cli_proxy
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        uses: ./.github/actions/publish-release-image
         with:
-          context: ./containers/cli-proxy
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/${{ github.repository }}/cli-proxy:${{ needs.bump-version.outputs.version_number }}
-            ghcr.io/${{ github.repository }}/cli-proxy:latest
-          cache-from: type=gha,scope=cli-proxy
-          cache-to: type=gha,mode=max,scope=cli-proxy
-
+          image: cli-proxy
+          version: ${{ needs.bump-version.outputs.version_number }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign CLI Proxy image with cosign
         run: |
           cosign sign --yes \
             ghcr.io/${{ github.repository }}/cli-proxy@${{ steps.build_cli_proxy.outputs.digest }}
 
       - name: Generate SBOM for CLI Proxy image
-        uses: anchore/sbom-action@28d71544de8eaf1b958d335707167c5f783590ad # v0.22.2
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/${{ github.repository }}/cli-proxy@${{ steps.build_cli_proxy.outputs.digest }}
           format: spdx-json
@@ -348,6 +556,209 @@ jobs:
             --type spdxjson \
             ghcr.io/${{ github.repository }}/cli-proxy@${{ steps.build_cli_proxy.outputs.digest }}
 
+  # Build the unified enclave images from containers/enclave/Dockerfile.
+  build-enclave-script-platform:
+    name: Build Enclave Script Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+
+      - name: Build and push Enclave Script image
+        uses: ./.github/actions/build-release-image
+        with:
+          image: enclave-script
+          arch: ${{ matrix.arch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          context: ./containers
+          file: ./containers/enclave/Dockerfile
+          target: enclave-script
+
+  build-enclave-script:
+    name: Publish Enclave Script Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-enclave-script-platform]
+    outputs:
+      digest: ${{ steps.build_enclave_script.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Publish Enclave Script image
+        id: build_enclave_script
+        uses: ./.github/actions/publish-release-image
+        with:
+          image: enclave-script
+          version: ${{ needs.bump-version.outputs.version_number }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign Enclave Script image with cosign
+        run: |
+          cosign sign --yes \
+            ghcr.io/${{ github.repository }}/enclave-script@${{ steps.build_enclave_script.outputs.digest }}
+
+      - name: Generate SBOM for Enclave Script image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}/enclave-script@${{ steps.build_enclave_script.outputs.digest }}
+          format: spdx-json
+          output-file: enclave-script-sbom.spdx.json
+
+      - name: Attest SBOM for Enclave Script image
+        run: |
+          cosign attest --yes \
+            --predicate enclave-script-sbom.spdx.json \
+            --type spdxjson \
+            ghcr.io/${{ github.repository }}/enclave-script@${{ steps.build_enclave_script.outputs.digest }}
+
+  build-enclave-agent-platform:
+    name: Build Enclave Agent Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs: [bump-version, build-build-tools]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Build and push Enclave Agent image
+        uses: ./.github/actions/build-release-image
+        with:
+          image: enclave-agent
+          arch: ${{ matrix.arch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          context: ./containers
+          file: ./containers/enclave/Dockerfile
+          target: enclave-agent
+          build-args: |
+            BUILD_TOOLS_IMAGE=ghcr.io/${{ github.repository }}/build-tools@${{ needs.build-build-tools.outputs.digest }}
+
+  build-enclave-agent:
+    name: Publish Enclave Agent Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-enclave-agent-platform]
+    outputs:
+      digest: ${{ steps.build_enclave_agent.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Publish Enclave Agent image
+        id: build_enclave_agent
+        uses: ./.github/actions/publish-release-image
+        with:
+          image: enclave-agent
+          version: ${{ needs.bump-version.outputs.version_number }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign Enclave Agent image with cosign
+        run: |
+          cosign sign --yes \
+            ghcr.io/${{ github.repository }}/enclave-agent@${{ steps.build_enclave_agent.outputs.digest }}
+
+      - name: Generate SBOM for Enclave Agent image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}/enclave-agent@${{ steps.build_enclave_agent.outputs.digest }}
+          format: spdx-json
+          output-file: enclave-agent-sbom.spdx.json
+
+      - name: Attest SBOM for Enclave Agent image
+        run: |
+          cosign attest --yes \
+            --predicate enclave-agent-sbom.spdx.json \
+            --type spdxjson \
+            ghcr.io/${{ github.repository }}/enclave-agent@${{ steps.build_enclave_agent.outputs.digest }}
+
+  build-enclave-mcp-server-platform:
+    name: Build Enclave MCP Server Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Build and push Enclave MCP Server image
+        uses: ./.github/actions/build-release-image
+        with:
+          image: enclave-mcp-server
+          arch: ${{ matrix.arch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          context: ./containers
+          file: ./containers/enclave/Dockerfile
+          target: enclave-mcp-server
+          build-args: AWF_SOURCE_REVISION=${{ github.sha }}
+
+  build-enclave-mcp-server:
+    name: Publish Enclave MCP Server Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-enclave-mcp-server-platform]
+    outputs:
+      digest: ${{ steps.build_enclave_mcp_server.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Publish Enclave MCP Server image
+        id: build_enclave_mcp_server
+        uses: ./.github/actions/publish-release-image
+        with:
+          image: enclave-mcp-server
+          version: ${{ needs.bump-version.outputs.version_number }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign Enclave MCP Server image with cosign
+        run: |
+          cosign sign --yes \
+            ghcr.io/${{ github.repository }}/enclave-mcp-server@${{ steps.build_enclave_mcp_server.outputs.digest }}
+
+      - name: Generate SBOM for Enclave MCP Server image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}/enclave-mcp-server@${{ steps.build_enclave_mcp_server.outputs.digest }}
+          format: spdx-json
+          output-file: enclave-mcp-server-sbom.spdx.json
+
+      - name: Attest SBOM for Enclave MCP Server image
+        run: |
+          cosign attest --yes \
+            --predicate enclave-mcp-server-sbom.spdx.json \
+            --type spdxjson \
+            ghcr.io/${{ github.repository }}/enclave-mcp-server@${{ steps.build_enclave_mcp_server.outputs.digest }}
+
   # Build agent-act image with catthehacker/ubuntu:act-24.04 base for GitHub Actions parity
   # amd64-only: catthehacker/ubuntu:act-24.04 does not publish arm64 manifests
   build-agent-act:
@@ -358,26 +769,26 @@ jobs:
       digest: ${{ steps.build_agent_act.outputs.digest }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           ref: ${{ needs.bump-version.outputs.version }}
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@59acb6260d9c0ba8f4a2f9d9b48431a222b68e20 # v3.5.0
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Build and push Agent-Act image
         id: build_agent_act
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./containers/agent
           push: true
@@ -395,7 +806,7 @@ jobs:
             ghcr.io/${{ github.repository }}/agent-act@${{ steps.build_agent_act.outputs.digest }}
 
       - name: Generate SBOM for Agent-Act image
-        uses: anchore/sbom-action@28d71544de8eaf1b958d335707167c5f783590ad # v0.22.2
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/${{ github.repository }}/agent-act@${{ steps.build_agent_act.outputs.digest }}
           format: spdx-json
@@ -426,55 +837,61 @@ jobs:
 
   # Build build-tools sysroot image for ARC/DinD deployments
   # Provides system-level build infrastructure (gcc, make, dev libraries) for agent containers
-  build-build-tools:
-    name: Build Build-Tools Image
-    runs-on: ubuntu-latest
+  build-build-tools-platform:
+    name: Build Build-Tools Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+
+      - name: Build and push Build-Tools image
+        uses: ./.github/actions/build-release-image
+        with:
+          image: build-tools
+          arch: ${{ matrix.arch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          context: ./containers/build-tools
+          no-cache: 'true'
+          cache: 'false'
+
+  build-build-tools:
+    name: Publish Build-Tools Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-build-tools-platform]
     outputs:
       digest: ${{ steps.build_build_tools.outputs.digest }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           ref: ${{ needs.bump-version.outputs.version }}
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
-        with:
-          platforms: linux/arm64
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@59acb6260d9c0ba8f4a2f9d9b48431a222b68e20 # v3.5.0
-
-      - name: Build and push Build-Tools image
+      - name: Publish Build-Tools image
         id: build_build_tools
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        uses: ./.github/actions/publish-release-image
         with:
-          context: ./containers/build-tools
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/${{ github.repository }}/build-tools:${{ needs.bump-version.outputs.version_number }}
-            ghcr.io/${{ github.repository }}/build-tools:latest
-          no-cache: true
-
+          image: build-tools
+          version: ${{ needs.bump-version.outputs.version_number }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign Build-Tools image with cosign
         run: |
           cosign sign --yes \
             ghcr.io/${{ github.repository }}/build-tools@${{ steps.build_build_tools.outputs.digest }}
 
       - name: Generate SBOM for Build-Tools image
-        uses: anchore/sbom-action@28d71544de8eaf1b958d335707167c5f783590ad # v0.22.2
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/${{ github.repository }}/build-tools@${{ steps.build_build_tools.outputs.digest }}
           format: spdx-json
@@ -501,20 +918,193 @@ jobs:
           echo "::warning::SBOM attestation for build-tools failed after 3 attempts (Rekor may be unavailable)"
           exit 1
 
+  # Build gh-aw-node: minimal Node.js Alpine image for the gh-aw safeoutputs MCP server.
+  # Fixes CVEs in libcrypto3/libssl3, musl (Alpine 3.24), tar, brace-expansion, sigstore,
+  # and undici by using node:22.23.2-alpine3.24 + npm 11.18.0.
+  build-gh-aw-node-platform:
+    name: Build gh-aw-node Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+
+      - name: Build and push gh-aw-node image
+        uses: ./.github/actions/build-release-image
+        with:
+          image: gh-aw-node
+          arch: ${{ matrix.arch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          context: ./containers/gh-aw-node
+          build-args: |
+            AWF_VERSION=${{ needs.bump-version.outputs.version_number }}
+          no-cache: 'true'
+          cache: 'false'
+
+  build-gh-aw-node:
+    name: Publish gh-aw-node Image
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-gh-aw-node-platform]
+    outputs:
+      digest: ${{ steps.build_gh_aw_node.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Publish gh-aw-node image
+        id: build_gh_aw_node
+        uses: ./.github/actions/publish-release-image
+        with:
+          image: gh-aw-node
+          version: ${{ needs.bump-version.outputs.version_number }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign gh-aw-node image with cosign
+        run: |
+          cosign sign --yes \
+            ghcr.io/${{ github.repository }}/gh-aw-node@${{ steps.build_gh_aw_node.outputs.digest }}
+
+      - name: Generate SBOM for gh-aw-node image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}/gh-aw-node@${{ steps.build_gh_aw_node.outputs.digest }}
+          format: spdx-json
+          output-file: gh-aw-node-sbom.spdx.json
+
+      - name: Attest SBOM for gh-aw-node image
+        continue-on-error: true
+        run: |
+          for attempt in 1 2 3; do
+            echo "Attempt $attempt of 3..."
+            if cosign attest --yes \
+              --predicate gh-aw-node-sbom.spdx.json \
+              --type spdxjson \
+              ghcr.io/${{ github.repository }}/gh-aw-node@${{ steps.build_gh_aw_node.outputs.digest }}; then
+              echo "SBOM attestation succeeded on attempt $attempt"
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep_time=$((30 * attempt))
+              echo "Attempt $attempt failed, retrying in ${sleep_time}s..."
+              sleep "$sleep_time"
+            fi
+          done
+          echo "::warning::SBOM attestation for gh-aw-node failed after 3 attempts (Rekor may be unavailable)"
+          exit 1
+
+  build-release-package:
+    name: Build Release Bundle and NPM Package
+    runs-on: ubuntu-24.04
+    needs: bump-version
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build TypeScript
+        run: npm run build
+      - name: Create esbuild bundle
+        run: |
+          set -euo pipefail
+          node scripts/build-bundle.mjs
+          node release/awf-bundle.js --version
+          node release/awf-bundle.js --help > "$RUNNER_TEMP/bundle-help.txt"
+          test -s "$RUNNER_TEMP/bundle-help.txt"
+      - name: Create tarball for npm package
+        run: |
+          npm pack
+          mv ./*.tgz release/awf.tgz
+      - name: Upload release package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-package
+          path: |
+            release/awf-bundle.js
+            release/awf.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-release-binaries:
+    name: Build Release Binary (${{ matrix.binary }})
+    runs-on: ubuntu-24.04
+    needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: node24-linux-x64
+            binary: awf-linux-x64
+          - target: node24-linux-arm64
+            binary: awf-linux-arm64
+          - target: node24-macos-x64
+            binary: awf-darwin-x64
+          - target: node24-macos-arm64
+            binary: awf-darwin-arm64
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build TypeScript
+        run: npm run build
+      - name: Create binary
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          ./node_modules/.bin/pkg . --targets "$TARGET" --output "release/$BINARY"
+          test -s "release/$BINARY"
+          file "release/$BINARY"
+      - name: Upload release binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binary-${{ matrix.binary }}
+          path: release/${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Create Release
     runs-on: ubuntu-latest
-    needs: [bump-version, build-squid, build-agent, build-api-proxy, build-cli-proxy, build-agent-act, build-build-tools]
+    needs: [bump-version, build-squid, build-agent, build-api-proxy, build-router, build-cli-proxy, build-agent-act, build-build-tools, build-enclave-script, build-enclave-agent, build-enclave-mcp-server, build-gh-aw-node, build-cloud-hypervisor-guest-base, build-cloud-hypervisor-primary, build-cloud-hypervisor-enclave, build-cloud-hypervisor-test-artifacts, build-nvx-test-artifacts, build-release-package, build-release-binaries]
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           ref: ${{ needs.bump-version.outputs.version }}  # Checkout the version tag
           fetch-depth: 0  # Full history for tag listing and changelog generation
           fetch-tags: true
 
       - name: Setup Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
           cache: 'npm'
@@ -525,48 +1115,21 @@ jobs:
       - name: Build TypeScript
         run: npm run build
 
-      - name: Create esbuild bundle
-        run: |
-          node scripts/build-bundle.mjs
-          echo "=== Bundle size ==="
-          ls -lh release/awf-bundle.js
-          echo "=== Bundle smoke test ==="
-          node release/awf-bundle.js --version
-          node release/awf-bundle.js --help | head -5
+      - name: Download release package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-package
+          path: release
 
-      - name: Install pkg for binary creation
-        run: npm install -g pkg
+      - name: Download release binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-binary-*
+          path: release
+          merge-multiple: true
 
-      - name: Create binaries
-        run: |
-          mkdir -p release
-
-          # Create standalone executables for Linux (x64 and arm64)
-          pkg . \
-            --targets node18-linux-x64 \
-            --output release/awf-linux-x64
-
-          pkg . \
-            --targets node18-linux-arm64 \
-            --output release/awf-linux-arm64
-
-          # Create standalone executables for macOS (x64 and arm64)
-          pkg . \
-            --targets node18-macos-x64 \
-            --output release/awf-darwin-x64
-
-          pkg . \
-            --targets node18-macos-arm64 \
-            --output release/awf-darwin-arm64
-
-          # Verify the binaries were created
-          echo "=== Contents of release directory ==="
-          ls -lh release/
-          echo "=== Verifying binaries ==="
-          for bin in awf-linux-x64 awf-linux-arm64 awf-darwin-x64 awf-darwin-arm64; do
-            test -f "release/$bin" && echo "✓ Binary exists at release/$bin" || echo "✗ Binary NOT found: $bin"
-            file "release/$bin"
-          done
+      - name: Restore binary executable permissions
+        run: chmod 0755 release/awf-linux-x64 release/awf-linux-arm64 release/awf-darwin-x64 release/awf-darwin-arm64
 
       - name: Smoke test binary (x64)
         run: |
@@ -590,10 +1153,56 @@ jobs:
           file release/awf-darwin-arm64 | grep -qi "arm64" || { echo "ERROR: macOS arm64 binary is not for ARM64 architecture"; exit 1; }
           echo "✓ macOS arm64 binary is a valid Mach-O for ARM64"
 
-      - name: Create tarball for npm package
+      - name: Download Cloud Hypervisor preview test artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-cloud-hypervisor-test-x86_64
+          path: cloud-hypervisor-release-assets
+
+      - name: Stage Cloud Hypervisor preview test assets
         run: |
-          npm pack
-          mv *.tgz release/awf.tgz
+          cp cloud-hypervisor-release-assets/awf-cloud-hypervisor-test-x86_64.tar.gz \
+            release/cloud-hypervisor-test-x86_64.tar.gz
+          cp cloud-hypervisor-release-assets/SHA256SUMS \
+            release/cloud-hypervisor-test-x86_64.SHA256SUMS
+          cp cloud-hypervisor-release-assets/manifest.json \
+            release/cloud-hypervisor-test-x86_64.manifest.json
+          cp cloud-hypervisor-release-assets/manifest.sigstore.jsonl \
+            release/cloud-hypervisor-test-x86_64.manifest.sigstore.jsonl
+          cp cloud-hypervisor-release-assets/sbom.spdx.json \
+            release/cloud-hypervisor-test-x86_64.sbom.spdx.json
+          cp cloud-hypervisor-release-assets/awf-cloud-hypervisor-enclave-rootfs-x86_64.tar.gz \
+            release/cloud-hypervisor-enclave-rootfs-x86_64.tar.gz
+          gzip -n -c cloud-hypervisor-release-assets/enclave-rootfs.ext4 \
+            > release/enclave-rootfs.ext4.gz
+          cp cloud-hypervisor-release-assets/enclave-rootfs.sbom.spdx.json \
+            release/enclave-rootfs.sbom.spdx.json
+          cp cloud-hypervisor-release-assets/rootfs.sbom.spdx.json \
+            release/cloud-hypervisor-rootfs.sbom.spdx.json
+          cp cloud-hypervisor-release-assets/enclave-rootfs.provenance.sigstore.jsonl \
+            release/enclave-rootfs.provenance.sigstore.jsonl
+          cp cloud-hypervisor-release-assets/enclave-manifest.json \
+            release/cloud-hypervisor-enclave-rootfs-x86_64.manifest.json
+          cp cloud-hypervisor-release-assets/enclave-manifest.sigstore.jsonl \
+            release/cloud-hypervisor-enclave-rootfs-x86_64.manifest.sigstore.jsonl
+          cp cloud-hypervisor-release-assets/setup-cloud-hypervisor-enclave-artifacts.sh \
+            release/setup-cloud-hypervisor-enclave-artifacts.sh
+          chmod 0755 release/setup-cloud-hypervisor-enclave-artifacts.sh
+
+      - name: Download NVX preview test artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-nvx-test-x86_64
+          path: nvx-release-assets
+
+      - name: Stage NVX preview test assets
+        run: |
+          cp nvx-release-assets/nvx-test-x86_64.tar.gz \
+            release/nvx-test-x86_64.tar.gz
+          cp nvx-release-assets/nvx-test-x86_64/manifest.json \
+            release/nvx-test-x86_64.manifest.json
+          cp nvx-release-assets/nvx-test-x86_64/manifest.sigstore.jsonl \
+            release/nvx-test-x86_64.manifest.sigstore.jsonl
 
       - name: Generate containers list
         run: |
@@ -603,7 +1212,15 @@ jobs:
             "ghcr.io/${{ github.repository }}/agent@${{ needs['build-agent'].outputs.digest }}" \
             "ghcr.io/${{ github.repository }}/agent-act@${{ needs['build-agent-act'].outputs.digest }}" \
             "ghcr.io/${{ github.repository }}/api-proxy@${{ needs['build-api-proxy'].outputs.digest }}" \
+            "ghcr.io/${{ github.repository }}/router@${{ needs['build-router'].outputs.digest }}" \
             "ghcr.io/${{ github.repository }}/cli-proxy@${{ needs['build-cli-proxy'].outputs.digest }}" \
+            "ghcr.io/${{ github.repository }}/enclave-script@${{ needs['build-enclave-script'].outputs.digest }}" \
+            "ghcr.io/${{ github.repository }}/enclave-agent@${{ needs['build-enclave-agent'].outputs.digest }}" \
+            "ghcr.io/${{ github.repository }}/enclave-mcp-server@${{ needs['build-enclave-mcp-server'].outputs.digest }}" \
+            "ghcr.io/${{ github.repository }}/cloud-hypervisor-guest-base@${{ needs['build-cloud-hypervisor-guest-base'].outputs.digest }}" \
+            "ghcr.io/${{ github.repository }}/cloud-hypervisor-primary@${{ needs['build-cloud-hypervisor-primary'].outputs.digest }}" \
+            "ghcr.io/${{ github.repository }}/cloud-hypervisor-enclave@${{ needs['build-cloud-hypervisor-enclave'].outputs.digest }}" \
+            "ghcr.io/${{ github.repository }}/gh-aw-node@${{ needs['build-gh-aw-node'].outputs.digest }}" \
             > release/containers.txt
           echo "Generated containers.txt:"
           cat release/containers.txt
@@ -622,10 +1239,47 @@ jobs:
           echo "=== Schema preview (first 10 lines) ==="
           head -10 release/awf-config.schema.json
 
+      - name: Package host enclave storage helper
+        run: node scripts/build-enclave-storage-helper.mjs
+
       - name: Generate checksums
         run: |
           cd release
           sha256sum * > checksums.txt
+
+      - name: Bind release tag to checksums
+        env:
+          RELEASE_TAG: ${{ needs.bump-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          printf '%s  refs/tags/%s\n' "$(sha256sum release/checksums.txt | cut -d ' ' -f1)" \
+            "$RELEASE_TAG" > release/release-identity.txt
+
+      - name: Attest AWF release payloads and metadata
+        id: attest_awf_release
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release/awf-linux-x64
+            release/awf-linux-arm64
+            release/awf-darwin-x64
+            release/awf-darwin-arm64
+            release/awf-bundle.js
+            release/enclave-storage-helper.py
+            release/awf.tgz
+            release/checksums.txt
+            release/containers.txt
+            release/release-identity.txt
+
+      - name: Bundle AWF release provenance for offline verification
+        env:
+          BUNDLE_PATH: ${{ steps.attest_awf_release.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE_PATH"
+          cp "$BUNDLE_PATH" release/awf-release-provenance.sigstore.jsonl
 
       - name: Get previous release tag
         id: previous_tag
@@ -731,8 +1385,21 @@ jobs:
           echo "Release notes preview (first 20 lines):"
           head -20 release_notes.md
 
+      - name: Validate release asset sizes
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const limit = 2147483648;
+          for (const name of fs.readdirSync('release')) {
+            const size = fs.statSync(`release/${name}`).size;
+            if (size >= limit) {
+              throw new Error(`Release asset ${name} is ${size} bytes; size must be less than ${limit}`);
+            }
+          }
+          NODE
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2.5.0
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ needs.bump-version.outputs.version }}
           name: Release ${{ needs.bump-version.outputs.version }}
@@ -745,20 +1412,465 @@ jobs:
             release/awf-darwin-x64
             release/awf-darwin-arm64
             release/awf-bundle.js
+            release/enclave-storage-helper.py
             release/awf.tgz
+            release/cloud-hypervisor-test-x86_64.tar.gz
+            release/cloud-hypervisor-test-x86_64.SHA256SUMS
+            release/cloud-hypervisor-test-x86_64.manifest.json
+            release/cloud-hypervisor-test-x86_64.manifest.sigstore.jsonl
+            release/cloud-hypervisor-test-x86_64.sbom.spdx.json
+            release/cloud-hypervisor-enclave-rootfs-x86_64.tar.gz
+            release/cloud-hypervisor-enclave-rootfs-x86_64.manifest.json
+            release/cloud-hypervisor-enclave-rootfs-x86_64.manifest.sigstore.jsonl
+            release/nvx-test-x86_64.tar.gz
+            release/nvx-test-x86_64.manifest.json
+            release/nvx-test-x86_64.manifest.sigstore.jsonl
+            release/enclave-rootfs.ext4.gz
+            release/enclave-rootfs.sbom.spdx.json
+            release/cloud-hypervisor-rootfs.sbom.spdx.json
+            release/enclave-rootfs.provenance.sigstore.jsonl
+            release/setup-cloud-hypervisor-enclave-artifacts.sh
             release/containers.txt
             release/awf-config.schema.json
             release/awf-config.v1.schema.json
             release/audit.schema.json
             release/token-usage.schema.json
+            release/awf-release-provenance.sigstore.jsonl
             release/checksums.txt
+            release/release-identity.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload artifacts (for debugging)
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: release-artifacts
           path: release/
+          retention-days: 7
+
+  enclave-conformance:
+    name: Dispatch full release enclave conformance (${{ needs.bump-version.outputs.version }})
+    needs: [bump-version, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - name: Dispatch exact published tag once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AWF_RELEASE_TAG: ${{ needs.bump-version.outputs.version }}
+        run: node scripts/ci/dispatch-release-enclave-conformance.js
+
+  primary-agent-validation:
+    name: Dispatch release primary-agent live KVM (${{ needs.bump-version.outputs.version }})
+    needs: [bump-version, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - name: Dispatch exact published tag once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AWF_RELEASE_TAG: ${{ needs.bump-version.outputs.version }}
+        run: node scripts/ci/dispatch-release-enclave-conformance.js --primary
+
+  build-cloud-hypervisor-guest-base:
+    name: Build Cloud Hypervisor Guest Base
+    runs-on: ubuntu-latest
+    needs: bump-version
+    outputs:
+      digest: ${{ steps.build_guest_base.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Set up guest supervisor Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.25.0'
+          cache-dependency-path: guest/microvm-supervisor/go.mod
+      - name: Build shared guest supervisor
+        run: |
+          mkdir -p /tmp/awf-guest-supervisor
+          VERSION="${{ needs.bump-version.outputs.version }}" \
+            OUTPUT=/tmp/awf-guest-supervisor/awf-supervisor \
+            ./guest/microvm-supervisor/build.sh
+      - name: Build and push guest base
+        id: build_guest_base
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./containers
+          file: ./containers/cloud-hypervisor/Dockerfile
+          build-contexts: |
+            supervisor=/tmp/awf-guest-supervisor
+          target: guest-base
+          push: true
+          platforms: linux/amd64
+          tags: ghcr.io/${{ github.repository }}/cloud-hypervisor-guest-base:${{ needs.bump-version.outputs.version_number }}
+      - name: Sign guest base image with cosign
+        run: |
+          cosign sign --yes \
+            ghcr.io/${{ github.repository }}/cloud-hypervisor-guest-base@${{ steps.build_guest_base.outputs.digest }}
+      - name: Generate SBOM for guest base image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}/cloud-hypervisor-guest-base@${{ steps.build_guest_base.outputs.digest }}
+          format: spdx-json
+          output-file: cloud-hypervisor-guest-base-sbom.spdx.json
+      - name: Attest SBOM for guest base image
+        run: |
+          cosign attest --yes \
+            --predicate cloud-hypervisor-guest-base-sbom.spdx.json \
+            --type spdxjson \
+            ghcr.io/${{ github.repository }}/cloud-hypervisor-guest-base@${{ steps.build_guest_base.outputs.digest }}
+
+  build-cloud-hypervisor-primary:
+    name: Build Cloud Hypervisor Primary Guest
+    runs-on: ubuntu-latest
+    needs: [bump-version, build-build-tools, build-cloud-hypervisor-guest-base]
+    outputs:
+      digest: ${{ steps.build_primary.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Build and push primary guest
+        id: build_primary
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./containers
+          file: ./containers/cloud-hypervisor/Dockerfile
+          target: primary
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            GUEST_BASE_IMAGE=ghcr.io/${{ github.repository }}/cloud-hypervisor-guest-base@${{ needs.build-cloud-hypervisor-guest-base.outputs.digest }}
+            BUILD_TOOLS_IMAGE=ghcr.io/${{ github.repository }}/build-tools@${{ needs.build-build-tools.outputs.digest }}
+          tags: ghcr.io/${{ github.repository }}/cloud-hypervisor-primary:${{ needs.bump-version.outputs.version_number }}
+      - name: Sign primary guest image with cosign
+        run: |
+          cosign sign --yes \
+            ghcr.io/${{ github.repository }}/cloud-hypervisor-primary@${{ steps.build_primary.outputs.digest }}
+      - name: Generate SBOM for primary guest image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}/cloud-hypervisor-primary@${{ steps.build_primary.outputs.digest }}
+          format: spdx-json
+          output-file: cloud-hypervisor-primary-sbom.spdx.json
+      - name: Attest SBOM for primary guest image
+        run: |
+          cosign attest --yes \
+            --predicate cloud-hypervisor-primary-sbom.spdx.json \
+            --type spdxjson \
+            ghcr.io/${{ github.repository }}/cloud-hypervisor-primary@${{ steps.build_primary.outputs.digest }}
+
+  build-cloud-hypervisor-enclave:
+    name: Build Cloud Hypervisor Enclave Guest
+    runs-on: ubuntu-latest
+    needs: [bump-version, build-enclave-agent, build-cloud-hypervisor-guest-base]
+    outputs:
+      digest: ${{ steps.build_enclave.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Build and push shared enclave guest
+        id: build_enclave
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./containers
+          file: ./containers/cloud-hypervisor/Dockerfile
+          target: enclave
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            GUEST_BASE_IMAGE=ghcr.io/${{ github.repository }}/cloud-hypervisor-guest-base@${{ needs.build-cloud-hypervisor-guest-base.outputs.digest }}
+            ENCLAVE_AGENT_IMAGE=ghcr.io/${{ github.repository }}/enclave-agent@${{ needs.build-enclave-agent.outputs.digest }}
+          tags: ghcr.io/${{ github.repository }}/cloud-hypervisor-enclave:${{ needs.bump-version.outputs.version_number }}
+      - name: Sign shared enclave guest image with cosign
+        run: |
+          cosign sign --yes \
+            ghcr.io/${{ github.repository }}/cloud-hypervisor-enclave@${{ steps.build_enclave.outputs.digest }}
+      - name: Generate SBOM for shared enclave guest image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}/cloud-hypervisor-enclave@${{ steps.build_enclave.outputs.digest }}
+          format: spdx-json
+          output-file: cloud-hypervisor-enclave-sbom.spdx.json
+      - name: Attest SBOM for shared enclave guest image
+        run: |
+          cosign attest --yes \
+            --predicate cloud-hypervisor-enclave-sbom.spdx.json \
+            --type spdxjson \
+            ghcr.io/${{ github.repository }}/cloud-hypervisor-enclave@${{ steps.build_enclave.outputs.digest }}
+
+  build-cloud-hypervisor-test-artifacts:
+    name: Build Cloud Hypervisor Preview Test Artifacts
+    runs-on: ubuntu-24.04
+    needs: [bump-version, build-enclave-agent, build-cloud-hypervisor-guest-base, build-cloud-hypervisor-primary, build-cloud-hypervisor-enclave]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+
+      - name: Free unused hosted-runner disk space
+        # Kernel, virtiofsd, three ext4 images and their bundles need room on the
+        # hosted runner. Remove preinstalled SDKs this job never uses.
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.25.0'
+          cache-dependency-path: guest/microvm-supervisor/go.mod
+
+      - name: Install guest build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            bc binutils bison build-essential ca-certificates cpio e2fsprogs \
+            file flex libcap2-bin libcap-ng-dev libelf-dev libseccomp-dev \
+            libssl-dev pkg-config rsync xz-utils
+          # virtiofsd is built from pinned upstream source by
+          # build-test-artifacts.sh with the rustup toolchain it pins.
+          rustup --version
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and verify pinned test artifacts
+        run: |
+          GUEST_BASE_IMAGE="ghcr.io/${{ github.repository }}/cloud-hypervisor-guest-base@${{ needs.build-cloud-hypervisor-guest-base.outputs.digest }}" \
+            PRIMARY_IMAGE="ghcr.io/${{ github.repository }}/cloud-hypervisor-primary@${{ needs.build-cloud-hypervisor-primary.outputs.digest }}" \
+            ENCLAVE_IMAGE="ghcr.io/${{ github.repository }}/cloud-hypervisor-enclave@${{ needs.build-cloud-hypervisor-enclave.outputs.digest }}" \
+            ENCLAVE_AGENT_IMAGE="ghcr.io/${{ github.repository }}/enclave-agent@${{ needs.build-enclave-agent.outputs.digest }}" \
+            VERSION="${{ needs.bump-version.outputs.version }}" \
+            AWF_CH_PRUNE_DOCKER_BUILD_CACHE=1 \
+            ./guest/cloud-hypervisor/build-test-artifacts.sh
+          ./guest/cloud-hypervisor/verify-test-artifacts.sh \
+            release/cloud-hypervisor-test-x86_64
+
+      - name: Attest guest artifact provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/cloud-hypervisor-test-x86_64/awf-cloud-hypervisor-test-x86_64.tar.gz
+
+      - name: Attest enclave rootfs bundle provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/cloud-hypervisor-test-x86_64/awf-cloud-hypervisor-enclave-rootfs-x86_64.tar.gz
+
+      - name: Attest shared enclave rootfs provenance
+        id: attest_cloud_hypervisor_enclave_rootfs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/cloud-hypervisor-test-x86_64/enclave-rootfs.ext4
+
+      - name: Attest release-pinned guest artifact manifest
+        id: attest_cloud_hypervisor_manifest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/cloud-hypervisor-test-x86_64/manifest.json
+
+      - name: Bundle manifest attestation for offline verification
+        env:
+          BUNDLE_PATH: ${{ steps.attest_cloud_hypervisor_manifest.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE_PATH" \
+            release/cloud-hypervisor-test-x86_64/manifest.sigstore.jsonl
+
+      - name: Attest release-pinned enclave artifact manifest
+        id: attest_cloud_hypervisor_enclave_manifest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/cloud-hypervisor-test-x86_64/enclave-manifest.json
+
+      - name: Bundle enclave provenance for offline verification
+        env:
+          ROOTFS_BUNDLE: ${{ steps.attest_cloud_hypervisor_enclave_rootfs.outputs.bundle-path }}
+          MANIFEST_BUNDLE: ${{ steps.attest_cloud_hypervisor_enclave_manifest.outputs.bundle-path }}
+        run: |
+          cp "$ROOTFS_BUNDLE" \
+            release/cloud-hypervisor-test-x86_64/enclave-rootfs.provenance.sigstore.jsonl
+          cp "$MANIFEST_BUNDLE" \
+            release/cloud-hypervisor-test-x86_64/enclave-manifest.sigstore.jsonl
+
+      - name: Upload Cloud Hypervisor test artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-cloud-hypervisor-test-x86_64
+          path: release/cloud-hypervisor-test-x86_64/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-nvx-test-artifacts:
+    name: Build NVX Preview Test Artifacts
+    runs-on: ubuntu-24.04
+    needs: bump-version
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ needs.bump-version.outputs.version }}
+
+      - name: Fetch and verify pinned NVX release artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NVX_RELEASE: v0.1.0-dev.8fb0f1d64f2f
+          NVX_ARCHIVE: nvx-0.1.0-linux-kvm.tar.gz
+          NVX_ARCHIVE_SHA256: 0a4bb74e76e80a524c3dccd9336b77705ef91d6a908d6979403c59151a5883da
+        run: |
+          set -euo pipefail
+          package_dir="$RUNNER_TEMP/nvx-package"
+          artifact_dir="release/nvx-test-x86_64"
+          mkdir -p "$package_dir" "$artifact_dir"
+          gh release download "$NVX_RELEASE" \
+            --repo microsoft/nvx \
+            --pattern "$NVX_ARCHIVE" \
+            --dir "$package_dir"
+          printf '%s  %s\n' \
+            "$NVX_ARCHIVE_SHA256" \
+            "$package_dir/$NVX_ARCHIVE" |
+            sha256sum --check --status
+          tar -xzf "$package_dir/$NVX_ARCHIVE" -C "$package_dir"
+          extracted="$package_dir/nvx-0.1.0-linux-kvm"
+          (
+            cd "$extracted"
+            sha256sum --check SHA256SUMS
+          )
+          install -m 0555 "$extracted/bin/openvmm" "$artifact_dir/openvmm"
+          install -m 0444 "$extracted/guest/vmlinux" "$artifact_dir/vmlinux"
+          install -m 0444 \
+            "$extracted/guest/initramfs.cpio.gz" \
+            "$artifact_dir/initramfs.cpio.gz"
+          jq -n \
+            --arg release_tag "${{ needs.bump-version.outputs.version }}" \
+            --arg source_commit "$(git rev-parse HEAD)" \
+            --arg openvmm_sha "$(sha256sum "$artifact_dir/openvmm" | cut -d' ' -f1)" \
+            --arg kernel_sha "$(sha256sum "$artifact_dir/vmlinux" | cut -d' ' -f1)" \
+            --arg initramfs_sha "$(sha256sum "$artifact_dir/initramfs.cpio.gz" | cut -d' ' -f1)" \
+            --argjson openvmm_size "$(stat -c %s "$artifact_dir/openvmm")" \
+            --argjson kernel_size "$(stat -c %s "$artifact_dir/vmlinux")" \
+            --argjson initramfs_size "$(stat -c %s "$artifact_dir/initramfs.cpio.gz")" \
+            '{
+              schemaVersion:2,
+              release:{
+                repository:"github/gh-aw-firewall",
+                workflow:"github/gh-aw-firewall/.github/workflows/release.yml",
+                tag:$release_tag,
+                sourceCommit:$source_commit
+              },
+              upstream:{
+                releaseTag:"v0.1.0-dev.8fb0f1d64f2f",
+                nvxCommit:"8fb0f1d64f2f67e0017a4f94693244297852ed1f",
+                openvmmCommit:"0ac254109ed32fc5fa2b1a6fc526a10593b1f986"
+              },
+              architecture:"x86_64",
+              artifacts:{
+                openvmm:{file:"openvmm",sizeBytes:$openvmm_size,sha256:$openvmm_sha},
+                kernel:{file:"vmlinux",sizeBytes:$kernel_size,sha256:$kernel_sha},
+                initramfs:{
+                  file:"initramfs.cpio.gz",
+                  sizeBytes:$initramfs_size,
+                  sha256:$initramfs_sha
+                }
+              }
+            }' > "$artifact_dir/manifest.json"
+
+      - name: Attest release-pinned NVX artifact manifest
+        id: attest_nvx_manifest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/nvx-test-x86_64/manifest.json
+
+      - name: Bundle NVX manifest attestation
+        env:
+          BUNDLE_PATH: ${{ steps.attest_nvx_manifest.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE_PATH" \
+            release/nvx-test-x86_64/manifest.sigstore.jsonl
+          tar -czf release/nvx-test-x86_64.tar.gz \
+            -C release/nvx-test-x86_64 \
+            openvmm vmlinux initramfs.cpio.gz
+
+      - name: Upload NVX test artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-nvx-test-x86_64
+          path: |
+            release/nvx-test-x86_64.tar.gz
+            release/nvx-test-x86_64/manifest.json
+            release/nvx-test-x86_64/manifest.sigstore.jsonl
+          if-no-files-found: error
           retention-days: 7

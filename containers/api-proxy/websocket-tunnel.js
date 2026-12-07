@@ -2,8 +2,31 @@
 
 const http = require('http');
 const tls = require('tls');
+const crypto = require('crypto');
 const { URL } = require('url');
 const { computeTokenBudgetUsage } = require('./token-budget-log');
+const { applyCopilotHostHeaders, mergeInjectedHeaders, applyRequestTraceHeaders } = require('./request-headers');
+const { rememberInjectedCredentials, redactCredentialText } = require('./credential-protection');
+const { createWebSocketCredentialTransform } = require('./credential-websocket');
+
+function createMaskedPong(payload) {
+  const mask = crypto.randomBytes(4);
+  const header = Buffer.from([0x8a, 0x80 | payload.length]);
+  const masked = Buffer.from(payload);
+  for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i % mask.length];
+  return Buffer.concat([header, mask, masked]);
+}
+
+function extractRequestModelFromUrl(url) {
+  if (typeof url !== 'string' || !url.startsWith('/')) return null;
+  try {
+    const parsed = new URL(url, 'http://awf.local');
+    const model = parsed.searchParams.get('model');
+    return model && model.length > 0 ? model : null;
+  } catch {
+    return null;
+  }
+}
 
 function createProxyErrorResponder({
   metrics,
@@ -25,7 +48,7 @@ function createProxyErrorResponder({
       metrics.increment('requests_errors_total', { provider });
       logRequest('error', 'websocket_upgrade_failed', {
         request_id: requestId, provider, path: sanitizeForLog(req.url),
-        duration_ms: duration, error: sanitizeForLog(String(description || 'unknown error')),
+        duration_ms: duration, error: sanitizeForLog(redactCredentialText(req, String(description || 'unknown error'))),
       });
     } else {
       metrics.increment('requests_total', { provider, method: 'GET', status_class: '1xx' });
@@ -63,13 +86,16 @@ function createWebSocketTunnel({
     socket,
     head,
     targetHost,
+    targetScheme = 'https',
     injectHeaders,
     provider,
     requestId,
     startTime,
     upstreamPath,
+    requestModel,
     onSocketsReady,
   }) {
+    rememberInjectedCredentials(req, injectHeaders);
     const { finalize, abort } = createProxyErrorResponder({
       metrics,
       logRequest,
@@ -96,13 +122,17 @@ function createWebSocketTunnel({
 
     const proxyHost = proxyUrl.hostname;
     const proxyPort = parseInt(proxyUrl.port, 10) || 3128;
+    const isHttps = targetScheme !== 'http';
+    const targetUrl = new URL(`${targetScheme}://${targetHost}`);
+    const targetPort = targetUrl.port || (isHttps ? 443 : 80);
+    const targetAuthority = `${targetUrl.hostname}:${targetPort}`;
 
     const connectReq = http.request({
       host: proxyHost,
       port: proxyPort,
       method: 'CONNECT',
-      path: `${targetHost}:443`,
-      headers: { 'Host': `${targetHost}:443` },
+      path: targetAuthority,
+      headers: { 'Host': targetAuthority },
     });
 
     connectReq.once('error', (err) => abort(`CONNECT error: ${err.message}`));
@@ -113,18 +143,15 @@ function createWebSocketTunnel({
         return;
       }
 
-      const tlsSocket = tls.connect({ socket: tunnel, servername: targetHost, rejectUnauthorized: true });
-      const onTlsError = (err) => abort(`TLS handshake error: ${err.message}`, tunnel);
-      tlsSocket.once('error', onTlsError);
-
-      tlsSocket.once('secureConnect', () => {
-        tlsSocket.removeListener('error', onTlsError);
-
+      const sendUpgrade = (upstreamSocket) => {
         const forwardHeaders = {};
         for (const [name, value] of Object.entries(req.headers)) {
-          if (!shouldStripHeader(name)) forwardHeaders[name] = value;
+          // Compression is optional in WebSockets; keep payloads inspectable.
+          if (!shouldStripHeader(name) && name.toLowerCase() !== 'sec-websocket-extensions') forwardHeaders[name] = value;
         }
-        Object.assign(forwardHeaders, injectHeaders);
+        mergeInjectedHeaders(forwardHeaders, injectHeaders, targetHost);
+        applyRequestTraceHeaders(forwardHeaders, { provider, targetHost, targetScheme });
+        applyCopilotHostHeaders(forwardHeaders, targetHost);
         forwardHeaders.host = targetHost;
 
         let upgradeReqStr = `GET ${upstreamPath} HTTP/1.1\r\n`;
@@ -132,37 +159,80 @@ function createWebSocketTunnel({
           upgradeReqStr += `${name}: ${value}\r\n`;
         }
         upgradeReqStr += '\r\n';
-        tlsSocket.write(upgradeReqStr);
+        upstreamSocket.write(upgradeReqStr);
 
-        if (head && head.length > 0) tlsSocket.write(head);
+        if (head && head.length > 0) upstreamSocket.write(head);
 
         if (typeof onSocketsReady === 'function') {
-          onSocketsReady(socket, tlsSocket);
+          onSocketsReady(socket, upstreamSocket);
         }
 
-        tlsSocket.pipe(socket);
-        socket.pipe(tlsSocket);
+        const protectedStream = createWebSocketCredentialTransform(req);
+        protectedStream.on('ping', payload => {
+          if (!upstreamSocket.destroyed && upstreamSocket.writable) {
+            upstreamSocket.write(createMaskedPong(payload));
+          }
+        });
+        let rejectedUpgrade = false;
+        protectedStream.once('upgradeRejected', () => {
+          rejectedUpgrade = true;
+          upstreamSocket.unpipe(protectedStream);
+          protectedStream.end();
+          upstreamSocket.destroy();
+        });
+        protectedStream.on('error', (error) => {
+          finalize(true, error.message);
+          upstreamSocket.destroy();
+          socket.destroy();
+        });
+        upstreamSocket.pipe(protectedStream).pipe(socket);
+        socket.pipe(upstreamSocket);
 
-        trackWebSocketTokenUsage(tlsSocket, {
+        trackWebSocketTokenUsage(protectedStream, {
           requestId,
           provider,
           path: sanitizeForLog(req.url),
           startTime,
           metrics,
+          requestModel: requestModel || extractRequestModelFromUrl(req.url),
+          caller: req.awfCaller || null,
           onUsage: (normalizedUsage, model) =>
-            computeTokenBudgetUsage({ logRequest, requestId, provider }, normalizedUsage, model),
+            computeTokenBudgetUsage({
+              logRequest, requestId, provider, catalogue: req.awfCatalogue,
+              runtimeCatalog: req.awfRuntimePricing,
+            }, normalizedUsage, model),
         });
 
         socket.once('close', () => {
           finalize(false);
-          tlsSocket.destroy();
+          upstreamSocket.destroy();
+          protectedStream.destroy();
         });
-        tlsSocket.once('close', () => {
+        upstreamSocket.once('close', () => {
           finalize(false);
-          socket.destroy();
+          if (!upstreamSocket.readableEnded && !rejectedUpgrade) {
+            protectedStream.destroy();
+            socket.destroy();
+          }
         });
         socket.on('error', () => socket.destroy());
-        tlsSocket.on('error', () => tlsSocket.destroy());
+        upstreamSocket.on('error', () => upstreamSocket.destroy());
+      };
+
+      if (!isHttps) {
+        // Explicit http:// target — the tunnelled connection is already
+        // plaintext, so skip the TLS handshake entirely.
+        sendUpgrade(tunnel);
+        return;
+      }
+
+      const tlsSocket = tls.connect({ socket: tunnel, servername: targetUrl.hostname.replace(/^\[|\]$/g, ''), rejectUnauthorized: true });
+      const onTlsError = (err) => abort(`TLS handshake error: ${err.message}`, tunnel);
+      tlsSocket.once('error', onTlsError);
+
+      tlsSocket.once('secureConnect', () => {
+        tlsSocket.removeListener('error', onTlsError);
+        sendUpgrade(tlsSocket);
       });
     });
 
@@ -172,4 +242,5 @@ function createWebSocketTunnel({
 
 module.exports = {
   createWebSocketTunnel,
+  extractRequestModelFromUrl,
 };

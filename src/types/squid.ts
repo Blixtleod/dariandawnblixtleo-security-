@@ -4,6 +4,12 @@
 
 import type { UpstreamProxyConfig } from './upstream-proxy';
 
+export interface OtlpEndpoint {
+  hostname: string;
+  port: number;
+  protocol: 'http' | 'https';
+}
+
 /**
  * Configuration for the Squid proxy server
  * 
@@ -12,6 +18,7 @@ import type { UpstreamProxyConfig } from './upstream-proxy';
  * HTTP and HTTPS traffic using domain whitelisting and optional blocklisting.
  */
 export interface SquidConfig {
+  apiProxyBrokerUpstreams?: Array<{ hostname: string; port: number }>;
   /**
    * List of allowed domains for proxy access
    * 
@@ -20,6 +27,11 @@ export interface SquidConfig {
    * which matches both 'github.com' and all subdomains like 'api.github.com'.
    */
   domains: string[];
+
+  /**
+   * Sensitive domains which are allowed but excluded from Squid access logs.
+   */
+  sensitiveDomains?: string[];
 
   /**
    * List of blocked domains for proxy access
@@ -148,4 +160,47 @@ export interface SquidConfig {
    * do not block connections to the api-proxy before the allow rule fires.
    */
   apiProxyPorts?: number[];
+
+  /** Exact API proxy upstreams; proxyOnly also admits standard ports without widening agent ACLs. */
+  apiProxyUpstreams?: Array<{ hostname: string; port: number; proxyOnly?: boolean }>;
+
+  /**
+   * IP address of the credential-isolated CLI proxy sidecar.
+   *
+   * When set, Squid permits this source to follow GitHub artifact redirects to
+   * Azure Blob storage without adding that domain to the agent's allowlist.
+   */
+  cliProxyIp?: string;
+
+  /**
+   * Trusted topology-peer hostnames reachable through Squid in network-isolation
+   * (topology) mode — the `--topology-attach` container names plus the DIFC/
+   * cli-proxy host.
+   *
+   * These Docker-internal peers (e.g. an MCP gateway `awmg-mcpg`) are served on
+   * non-standard ports (e.g. 8080) and cannot be reached via the normal
+   * domain allowlist, which is gated behind `http_access deny !Safe_ports`
+   * (80/443 only). For each peer an explicit `http_access allow` (dstdomain) is
+   * emitted *before* the Safe_ports and raw-IP deny rules, so proxy clients that
+   * honour `HTTP(S)_PROXY` but ignore `NO_PROXY` can reach the peer on any port.
+   *
+   * DNS resolution of these Docker-only names is provided separately by patching
+   * the squid-proxy container's `extra_hosts` (see topology.ts), since Squid's
+   * external `dns_nameservers` cannot resolve them.
+   */
+  topologyPeers?: string[];
+
+  /**
+   * Exact OTLP collector host/port/protocol tuples. Unlike ordinary domains,
+   * these do not expand to subdomains.
+   */
+  otlpEndpoints?: OtlpEndpoint[];
+
+  /**
+   * Effective `awf-net` subnet in effect for this run (rebased when
+   * `--network-subnet` / `network.subnet` relocates the network away from the
+   * fixed policy default). Recorded in the policy manifest so log analysis can
+   * classify denied in-subnet IPs as AWF-internal rather than external.
+   */
+  networkSubnet?: string;
 }

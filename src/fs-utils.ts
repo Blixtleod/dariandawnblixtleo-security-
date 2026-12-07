@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-export interface EnsureDirectoryOptions {
+interface EnsureDirectoryOptions {
   mode?: number;
   onCreate?: () => void;
   onExists?: () => void;
@@ -85,6 +85,39 @@ export function assertRealDirectory(dirPath: string): void {
   }
 }
 
+export function writeFileNoFollow(
+  filePath: string,
+  contents: string,
+  finalMode: number,
+  owner?: { uid: number; gid: number },
+): void {
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_TRUNC |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+
+  try {
+    fd = fs.openSync(filePath, flags, 0o600);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Refusing to write non-regular file: ${filePath}`);
+    }
+    fs.fchmodSync(fd, 0o600);
+    if (owner && (stat.uid !== owner.uid || stat.gid !== owner.gid)) {
+      fs.fchownSync(fd, owner.uid, owner.gid);
+    }
+    fs.writeFileSync(fd, contents, { encoding: 'utf8' });
+    fs.fsyncSync(fd);
+    fs.fchmodSync(fd, finalMode);
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+}
+
 export function createMissingOwnedDirectorySegments(dirPath: string, uid: number, gid: number): void {
   let currentPath = path.isAbsolute(dirPath)
     ? path.parse(dirPath).root
@@ -111,7 +144,30 @@ export function createMissingOwnedDirectorySegments(dirPath: string, uid: number
     }
 
     if (created) {
-      fs.chownSync(currentPath, uid, gid);
+      // Only chown when ownership actually has to change, and only when this
+      // process could possibly succeed. A freshly created directory already
+      // belongs to the caller, so an owner-preserving chown is a no-op that
+      // macOS still denies to non-root; and a non-root caller can never hand a
+      // directory to a *different* owner, so attempting it only turns a usable
+      // directory into a hard EPERM failure. AWF runs privileged in production,
+      // where this is unchanged.
+      if (stat.uid !== uid || stat.gid !== gid) {
+        try {
+          fs.chownSync(currentPath, uid, gid);
+        } catch (error) {
+          // An unprivileged caller cannot hand a directory to another owner, so
+          // this can never succeed however often it is retried. Turning that
+          // into a hard failure would abort on a directory that is already
+          // usable, so tolerate exactly that case and nothing else. AWF runs
+          // privileged in production, where the chown still happens and still
+          // propagates any failure.
+          const code = (error as NodeJS.ErrnoException).code;
+          const unprivileged = process.getuid?.() !== 0;
+          if (!unprivileged || (code !== 'EPERM' && code !== 'EACCES')) {
+            throw error;
+          }
+        }
+      }
       fs.chmodSync(currentPath, 0o755);
     }
   }

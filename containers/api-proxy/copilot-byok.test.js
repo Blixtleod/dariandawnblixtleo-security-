@@ -6,11 +6,56 @@ const {
   },
 } = require('./providers/copilot-byok');
 const { createCopilotAdapter } = require('./providers/copilot');
+const { resolveCopilotByokConfig } = require('./providers/copilot-byok');
 
 const byokKey = 'sk-or-v1-abc123';
 const githubToken = 'gho_oauth_token';
 const bearerByokKey = ['Bearer', byokKey].join(' ');
 const bearerGithubToken = ['Bearer', githubToken].join(' ');
+
+describe('resolveCopilotByokConfig', () => {
+  it('injects explicit session defaults without overriding caller header/body fields', () => {
+    const config = resolveCopilotByokConfig({
+      AWF_PROVIDER_SESSION_ID: ' default-session ',
+      AWF_BYOK_EXTRA_HEADERS: '{"X-Session-Id":"header-session"}',
+      AWF_BYOK_EXTRA_BODY_FIELDS: '{"session_id":"body-session","user_id":"configured-user"}',
+    }, byokKey);
+    expect(config.byokExtraHeaders).toEqual({ 'X-Session-Id': 'header-session' });
+    const body = Buffer.from('{"user_id":"client-user"}');
+    expect(JSON.parse(config.byokBodyFieldTransform(body))).toEqual({
+      session_id: 'body-session', user_id: 'client-user',
+    });
+  });
+
+  it('trims and injects an explicit session in both header and body', () => {
+    const config = resolveCopilotByokConfig({ AWF_PROVIDER_SESSION_ID: ' session-123 ' }, byokKey);
+    expect(config.byokExtraHeaders).toEqual({ 'x-session-id': 'session-123' });
+    expect(JSON.parse(config.byokBodyFieldTransform(Buffer.from('{}')))).toEqual({ session_id: 'session-123' });
+  });
+
+  it.each([{}, { GITHUB_RUN_ID: 'run-123' }, { AWF_PROVIDER_SESSION_ID: ' ' }])(
+    'does not enable a body transform without explicit fields for %j', (env) => {
+      expect(resolveCopilotByokConfig(env, byokKey)).toEqual({
+        byokExtraHeaders: {}, byokBodyFieldTransform: null,
+      });
+    }
+  );
+
+  it('does not enable BYOK body injection without a real API key', () => {
+    const config = resolveCopilotByokConfig({
+      AWF_PROVIDER_SESSION_ID: 'session-123',
+      AWF_BYOK_EXTRA_BODY_FIELDS: '{"user_id":"configured-user"}',
+    }, undefined);
+    expect(config.byokBodyFieldTransform).toBeNull();
+  });
+
+  it.each(['not-json', 'null', '[]', '"text"', '{"session_id":"client-session"}'])(
+    'preserves the null/no-change body transform contract for %s', (body) => {
+      const config = resolveCopilotByokConfig({ AWF_PROVIDER_SESSION_ID: 'session-123' }, byokKey);
+      expect(config.byokBodyFieldTransform(Buffer.from(body))).toBeNull();
+    }
+  );
+});
 
 describe('parseByokExtraHeaders', () => {
   it('returns empty object for undefined input', () => {
@@ -106,10 +151,21 @@ describe('parseByokExtraBodyFields', () => {
     expect(parseByokExtraBodyFields(undefined)).toEqual({});
   });
 
+  it('returns empty object for whitespace-only string', () => {
+    expect(parseByokExtraBodyFields('   ')).toEqual({});
+  });
+
   it('returns empty object for invalid JSON', () => {
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
     expect(parseByokExtraBodyFields('{bad-json}')).toEqual({});
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('invalid JSON'));
+    warnSpy.mockRestore();
+  });
+
+  it('returns empty object and warns when value is not a JSON object', () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(parseByokExtraBodyFields('["session_id","run-42"]')).toEqual({});
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('expected a JSON object'));
     warnSpy.mockRestore();
   });
 
@@ -118,6 +174,14 @@ describe('parseByokExtraBodyFields', () => {
       session_id: 'run-42',
       user_id: 'octocat',
     });
+  });
+
+  it('skips reserved field names with a warning', () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const result = parseByokExtraBodyFields('{"__proto__":"x","session_id":"run-42"}');
+    expect(result).toEqual({ session_id: 'run-42' });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('not an allowed field name'));
+    warnSpy.mockRestore();
   });
 
   it('skips entries with non-string values', () => {
@@ -165,6 +229,47 @@ describe('createCopilotAdapter — BYOK getAuthHeaders', () => {
     });
     const headers = adapter.getAuthHeaders(fakeModelsReq);
     expect(headers['Authorization']).toBe(bearerGithubToken);
+  });
+
+  it('requests versioned runtime pricing metadata from the standard Copilot models endpoint', () => {
+    const adapter = createCopilotAdapter({ COPILOT_GITHUB_TOKEN: githubToken });
+    const config = adapter.getModelsFetchConfig();
+
+    expect(config.opts.headers['X-GitHub-Api-Version']).toBe('2026-07-01');
+    expect(config.modelMetadataFormat).toBe('copilot');
+    expect(config.apiVersion).toBe('2026-07-01');
+  });
+
+  it.each([
+    ['/auto', '2026-08-01'],
+    ['/models/session', '2025-07-16'],
+    ['/models/session/intent', '2025-07-16'],
+  ])('injects the required API version for POST %s', (url, expectedVersion) => {
+    const adapter = createCopilotAdapter({ COPILOT_GITHUB_TOKEN: githubToken });
+    const headers = adapter.getAuthHeaders({ url, method: 'POST', headers: {} });
+
+    expect(headers['X-GitHub-Api-Version']).toBe(expectedVersion);
+  });
+
+  it('preserves a caller-supplied API version for /auto', () => {
+    const adapter = createCopilotAdapter({ COPILOT_GITHUB_TOKEN: githubToken });
+    const headers = adapter.getAuthHeaders({
+      url: '/auto',
+      method: 'POST',
+      headers: { 'x-github-api-version': '2027-01-01' },
+    });
+
+    expect(headers['X-GitHub-Api-Version']).toBeUndefined();
+  });
+
+  it('does not inject GitHub API versions into custom BYOK targets', () => {
+    const adapter = createCopilotAdapter({
+      COPILOT_PROVIDER_API_KEY: byokKey,
+      COPILOT_API_TARGET: 'router.example.com',
+    });
+    const headers = adapter.getAuthHeaders({ url: '/auto', method: 'POST', headers: {} });
+
+    expect(headers['X-GitHub-Api-Version']).toBeUndefined();
   });
 
   it('uses COPILOT_PROVIDER_API_KEY (not COPILOT_GITHUB_TOKEN) for inference in BYOK+token mode', () => {

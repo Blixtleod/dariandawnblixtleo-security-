@@ -20,7 +20,18 @@ describe('startContainers', () => {
 
     expect(mockExecaFn).toHaveBeenCalledWith(
       'docker',
-      ['rm', '-f', 'awf-squid', 'awf-agent', 'awf-iptables-init', 'awf-api-proxy', 'awf-cli-proxy'],
+      [
+        'rm',
+        '-f',
+        'awf-squid',
+        'awf-agent',
+        'awf-iptables-init',
+        'awf-api-proxy',
+        'awf-router',
+        'awf-cli-proxy',
+        'awf-enclave-mcp-server',
+        'awf-enclave-agent-api-proxy',
+      ],
       expect.objectContaining({ reject: false })
     );
   });
@@ -37,7 +48,7 @@ describe('startContainers', () => {
     expect(mockExecaFn).toHaveBeenCalledWith(
       'docker',
       ['compose', 'up', '-d'],
-      expect.objectContaining({ cwd: getDir(), stdout: process.stderr, stderr: 'inherit' })
+      expect.objectContaining({ cwd: getDir(), stdout: process.stderr, stderr: 'pipe' })
     );
   });
 
@@ -50,7 +61,7 @@ describe('startContainers', () => {
     expect(mockExecaFn).toHaveBeenCalledWith(
       'docker',
       ['compose', 'up', '-d'],
-      expect.objectContaining({ cwd: getDir(), stdout: process.stderr, stderr: 'inherit' })
+      expect.objectContaining({ cwd: getDir(), stdout: process.stderr, stderr: 'pipe' })
     );
   });
 
@@ -63,7 +74,7 @@ describe('startContainers', () => {
     expect(mockExecaFn).toHaveBeenCalledWith(
       'docker',
       ['compose', 'up', '-d', '--pull', 'never'],
-      expect.objectContaining({ cwd: getDir(), stdout: process.stderr, stderr: 'inherit' })
+      expect.objectContaining({ cwd: getDir(), stdout: process.stderr, stderr: 'pipe' })
     );
   });
 
@@ -76,7 +87,37 @@ describe('startContainers', () => {
     expect(mockExecaFn).toHaveBeenCalledWith(
       'docker',
       ['compose', 'up', '-d'],
-      expect.objectContaining({ cwd: getDir(), stdout: process.stderr, stderr: 'inherit' })
+      expect.objectContaining({ cwd: getDir(), stdout: process.stderr, stderr: 'pipe' })
+    );
+  });
+
+  it('should remove an orphaned fixed-name network before starting', async () => {
+    // Compose file pinning `awf-net` (network-isolation/topology mode)
+    fs.writeFileSync(
+      path.join(getDir(), 'docker-compose.yml'),
+      'services: {}\nnetworks:\n  awf-net:\n    name: awf-net\n    internal: true\n'
+    );
+
+    // docker rm -f
+    mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+    // docker network inspect -> owned by a previous project
+    mockExecaFn.mockResolvedValueOnce({ stdout: 'awf-1111111111', stderr: '', exitCode: 0 } as any);
+    // docker network rm
+    mockExecaFn.mockResolvedValueOnce({ stdout: 'awf-net', stderr: '', exitCode: 0 } as any);
+    // docker compose up
+    mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+
+    await startContainers(getDir(), ['github.com']);
+
+    expect(mockExecaFn).toHaveBeenCalledWith(
+      'docker',
+      ['network', 'rm', 'awf-net'],
+      expect.objectContaining({ reject: false })
+    );
+    expect(mockExecaFn).toHaveBeenCalledWith(
+      'docker',
+      ['compose', 'up', '-d'],
+      expect.objectContaining({ cwd: getDir() })
     );
   });
 
@@ -273,6 +314,27 @@ describe('startContainers', () => {
 
     // Verify no retry happened: compose up should be called once
     expectComposeUpAttempts(1);
+  });
+
+  it('includes DNS failure details when awf-cli-proxy startup fails with EAI_AGAIN', async () => {
+    // 1. docker rm (initial cleanup)
+    mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+    // 2. docker compose up (fails with cli-proxy unhealthy)
+    mockExecaFn.mockRejectedValueOnce(new Error('dependency failed to start: container awf-cli-proxy is unhealthy'));
+    // 3. docker inspect awf-api-proxy (fallback check - healthy)
+    mockExecaFn.mockResolvedValueOnce({ stdout: 'running|healthy', stderr: '', exitCode: 0 } as any);
+    // 4. docker inspect awf-squid (fallback check - healthy)
+    mockExecaFn.mockResolvedValueOnce({ stdout: 'running|healthy', stderr: '', exitCode: 0 } as any);
+    // 5. docker logs --tail 50 awf-cli-proxy (diagnostics before fail-fast throw)
+    mockExecaFn.mockResolvedValueOnce({ stdout: 'cli-proxy startup logs', stderr: '', exitCode: 0 } as any);
+    // 6. docker logs --tail 50 awf-cli-proxy (DNS failure scan)
+    mockExecaFn.mockResolvedValueOnce({
+      stdout: 'Error: getaddrinfo EAI_AGAIN my-service.svc.cluster.local',
+      stderr: '',
+      exitCode: 0
+    } as any);
+
+    await expect(startContainers(getDir(), ['github.com'])).rejects.toThrow('my-service.svc.cluster.local');
   });
 
   it('should route retry error through Squid diagnostics when retry fails with non-api-proxy error', async () => {
@@ -516,6 +578,115 @@ describe('startContainers', () => {
           !call[1].includes('--no-deps')
       );
       expect(fullUpCalls).toHaveLength(2);
+    });
+
+    describe('enclave gateway readiness phase', () => {
+      it('starts infrastructure, runs readiness, and only then starts the compose agent', async () => {
+        const order: string[] = [];
+        const onInfrastructureReady = jest.fn().mockImplementation(async () => {
+          order.push('readiness');
+        });
+        mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+        mockExecaFn.mockResolvedValueOnce({
+          stdout: 'squid-proxy\nenclave-script-image\nenclave-mcp-server\nagent\niptables-init\n',
+          stderr: '',
+          exitCode: 0,
+        } as any);
+        mockExecaFn.mockImplementationOnce(async () => {
+          order.push('infrastructure');
+          return { stdout: '', stderr: '', exitCode: 0 };
+        });
+        mockExecaFn.mockImplementationOnce(async () => {
+          order.push('agent');
+          return { stdout: '', stderr: '', exitCode: 0 };
+        });
+
+        await startContainers(
+          getDir(),
+          ['github.com'],
+          undefined,
+          undefined,
+          undefined,
+          onInfrastructureReady,
+        );
+
+        expect(order).toEqual(['infrastructure', 'readiness', 'agent']);
+        expect(mockExecaFn.mock.calls[2][1]).toEqual([
+          'compose',
+          'up',
+          '-d',
+          'squid-proxy',
+          'enclave-script-image',
+          'enclave-mcp-server',
+        ]);
+      });
+
+      it('does not start a compose agent when readiness fails', async () => {
+        mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+        mockExecaFn.mockResolvedValueOnce({
+          stdout: 'squid-proxy\nenclave-mcp-server\nagent\n',
+          stderr: '',
+          exitCode: 0,
+        } as any);
+        mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+
+        await expect(startContainers(
+          getDir(),
+          ['github.com'],
+          undefined,
+          undefined,
+          undefined,
+          jest.fn().mockRejectedValue(new Error('gateway timeout')),
+        )).rejects.toThrow(/gateway timeout/);
+
+        const fullAgentStart = mockExecaFn.mock.calls.some(
+          (call: any[]) => Array.isArray(call[1]) && call[1].includes('agent'),
+        );
+        expect(fullAgentStart).toBe(false);
+      });
+
+      it('preserves the readiness failure as the cause', async () => {
+        const readinessFailure = new Error('routing selection timed out');
+        mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+        mockExecaFn.mockResolvedValueOnce({
+          stdout: 'squid-proxy\napi-proxy\nrouter\nagent\n',
+          stderr: '',
+          exitCode: 0,
+        } as any);
+        mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+
+        await expect(startContainers(
+          getDir(),
+          ['github.com'],
+          undefined,
+          undefined,
+          undefined,
+          jest.fn().mockRejectedValue(readinessFailure),
+        )).rejects.toMatchObject({ cause: readinessFailure });
+      });
+
+      it('runs the same readiness gate for an sbx infrastructure-only compose file', async () => {
+        const onInfrastructureReady = jest.fn().mockResolvedValue(undefined);
+        mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+        mockExecaFn.mockResolvedValueOnce({
+          stdout: 'squid-proxy\nenclave-mcp-server\n',
+          stderr: '',
+          exitCode: 0,
+        } as any);
+        mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+
+        await startContainers(
+          getDir(),
+          ['github.com'],
+          undefined,
+          undefined,
+          undefined,
+          onInfrastructureReady,
+        );
+
+        expect(onInfrastructureReady).toHaveBeenCalledTimes(1);
+        expect(mockExecaFn).toHaveBeenCalledTimes(3);
+      });
     });
   });
 });

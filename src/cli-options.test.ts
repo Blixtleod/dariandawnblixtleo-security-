@@ -14,14 +14,64 @@ describe('cli-options program', () => {
   beforeEach(() => {
     // Reset accumulated option values between parses.
     program.setOptionValueWithSource('env', [], 'default');
+    program.setOptionValueWithSource('home', undefined, 'default');
     program.setOptionValueWithSource('excludeEnv', [], 'default');
     program.setOptionValueWithSource('mount', [], 'default');
+    program.setOptionValueWithSource('inputDir', undefined, 'default');
+    program.setOptionValueWithSource('privateHostSocketDir', [], 'default');
+    program.setOptionValueWithSource('maxAiCredits', undefined, 'default');
+    program.setOptionValueWithSource('cloudHypervisorMountPolicy', undefined, 'default');
+    program.setOptionValueWithSource('cloudHypervisorScratchMib', undefined, 'default');
+    program.setOptionValueWithSource('cloudHypervisorEnclaveDebugPublic', undefined, 'default');
+    program.setOptionValueWithSource('steeringBudget', undefined, 'default');
+    program.setOptionValueWithSource('enableTokenSteering', undefined, 'default');
+    program.setOptionValueWithSource('openaiApiAuthScheme', undefined, 'default');
+    program.setOptionValueWithSource('anthropicApiAuthScheme', undefined, 'default');
+  });
+
+  it('parses budget steering flags and the --enable-token-steering alias', () => {
+    program.parse(['node', 'awf', '--', 'true'], { from: 'node' });
+    expect(program.opts().steeringBudget).toBeUndefined();
+    expect(program.opts().enableTokenSteering).toBeUndefined();
+    program.parse(['node', 'awf', '--steering-budget', '--', 'true'], { from: 'node' });
+    expect(program.opts().steeringBudget).toBe(true);
+    program.parse(['node', 'awf', '--no-steering-budget', '--', 'true'], { from: 'node' });
+    expect(program.opts().steeringBudget).toBe(false);
+    program.setOptionValueWithSource('steeringBudget', undefined, 'default');
+    program.parse(['node', 'awf', '--enable-token-steering', '--', 'true'], { from: 'node' });
+    expect(program.opts().enableTokenSteering).toBe(true);
+    expect(program.opts().steeringBudget).toBeUndefined();
   });
 
   it('exposes the expected metadata', () => {
     expect(program.name()).toBe('awf');
     expect(program.description()).toContain('firewall');
   });
+
+  it('parses static adapter auth schemes without defaults', () => {
+    program.parse(['node', 'awf', '--', 'true'], { from: 'node' });
+    expect(program.opts().openaiApiAuthScheme).toBeUndefined();
+    expect(program.opts().anthropicApiAuthScheme).toBeUndefined();
+    program.parse([
+      'node', 'awf', '--openai-api-auth-scheme', 'Bearer',
+      '--anthropic-api-auth-scheme', 'Basic', '--', 'true',
+    ], { from: 'node' });
+    expect(program.opts().openaiApiAuthScheme).toBe('Bearer');
+    expect(program.opts().anthropicApiAuthScheme).toBe('Basic');
+  });
+
+  it('parses a job-scoped --home', () => {
+    program.parse(['node', 'awf', '--home', '/var/tmp/job-home', '--', 'true'], { from: 'node' });
+    expect(program.opts().home).toBe('/var/tmp/job-home');
+  });
+
+  it.each(['-1', '0', '0.5', '100', '20K', '100M', '20k', '100m'])(
+    'parses --max-ai-credits %s',
+    (value) => {
+      program.parse(['node', 'awf', '--max-ai-credits', value, '--', 'true'], { from: 'node' });
+      expect(program.opts().maxAiCredits).toBe(value);
+    },
+  );
 
   it('accumulates repeated --env values via the collect callback', () => {
     program.parse(
@@ -50,6 +100,22 @@ describe('cli-options program', () => {
     expect(opts.mount).toEqual(['/a:/a:ro', '/b:/b']);
   });
 
+  it('accumulates repeated sandbox input directories without interpreting their contents', () => {
+    program.parse(
+      ['node', 'awf', '--input-dir', '/guest/inputs', '--input-dir', '/guest/with space', '--', 'true'],
+      { from: 'node' },
+    );
+    expect(program.opts().inputDir).toEqual(['/guest/inputs', '/guest/with space']);
+  });
+
+  it('accumulates trusted private socket directories', () => {
+    program.parse([
+      'node', 'awf', '--private-host-socket-dir', '/run/broker one',
+      '--private-host-socket-dir', '/run/broker-two', '--', 'true',
+    ], { from: 'node' });
+    expect(program.opts().privateHostSocketDir).toEqual(['/run/broker one', '/run/broker-two']);
+  });
+
   it('collector callbacks work when called with no previous value (default parameter)', () => {
     // Access the collector callbacks directly to trigger the default-parameter branch
     // (previous: string[] = []) which is only hit when called without a second argument.
@@ -71,6 +137,23 @@ describe('cli-options program', () => {
     expect(parseMount('/a:/b:ro')).toEqual(['/a:/b:ro']);
   });
 
+  it('parses optional Cloud Hypervisor scratch sizing without a default', () => {
+    program.parse(['node', 'awf', '--', 'true'], { from: 'node' });
+    expect(program.opts().cloudHypervisorScratchMib).toBeUndefined();
+    program.parse(
+      ['node', 'awf', '--cloud-hypervisor-scratch-mib', '96', '--', 'true'],
+      { from: 'node' },
+    );
+    expect(program.opts().cloudHypervisorScratchMib).toBe('96');
+  });
+
+  it('keeps public enclave debugging opt-in', () => {
+    program.parse(['node', 'awf', '--', 'true'], { from: 'node' });
+    expect(program.opts().cloudHypervisorEnclaveDebugPublic).toBeUndefined();
+    program.parse(['node', 'awf', '--cloud-hypervisor-enclave-debug-public', '--', 'true'], { from: 'node' });
+    expect(program.opts().cloudHypervisorEnclaveDebugPublic).toBe(true);
+  });
+
   it('parses vertex API routing flags', () => {
     program.parse(
       ['node', 'awf', '--vertex-api-target', 'vertex.internal', '--vertex-api-base-path', '/v1beta1', '--', 'true'],
@@ -79,6 +162,24 @@ describe('cli-options program', () => {
     const opts = program.opts();
     expect(opts.vertexApiTarget).toBe('vertex.internal');
     expect(opts.vertexApiBasePath).toBe('/v1beta1');
+  });
+
+  it('leaves mount-policy defaulting to config assembly and parses explicit tool-cache opt-in', () => {
+    program.parse(['node', 'awf', '--', 'true'], { from: 'node' });
+    expect(program.opts().cloudHypervisorMountPolicy).toBeUndefined();
+
+    program.parse(
+      [
+        'node',
+        'awf',
+        '--cloud-hypervisor-mount-policy',
+        'workspace-and-tool-cache',
+        '--',
+        'true',
+      ],
+      { from: 'node' },
+    );
+    expect(program.opts().cloudHypervisorMountPolicy).toBe('workspace-and-tool-cache');
   });
 
   describe('custom formatHelp', () => {

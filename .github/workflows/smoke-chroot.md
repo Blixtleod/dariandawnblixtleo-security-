@@ -9,6 +9,7 @@ on:
     remove_label: false
   reaction: "rocket"
 permissions:
+  copilot-requests: write
   contents: read
   issues: read
   pull-requests: read
@@ -16,9 +17,9 @@ permissions:
 name: Smoke Chroot
 engine:
   id: copilot
+  version: 1.0.101
+  checksums-sha256: 018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be
 sandbox:
-  mcp:
-    version: "latest"
   agent:
     id: awf
 strict: false
@@ -47,7 +48,7 @@ safe-outputs:
 timeout-minutes: 20
 steps:
   - name: Setup Go
-    uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0
+    uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
     with:
       go-version: '1.22'
   - name: Capture host versions for verification
@@ -61,7 +62,20 @@ steps:
       } > /tmp/gh-aw/chroot-test/host-versions.env
       cat /tmp/gh-aw/chroot-test/host-versions.env
   - name: Install awf dependencies
-    run: npm ci
+    run: |
+      max_attempts=3
+      for attempt in $(seq 1 "$max_attempts"); do
+        if npm ci; then
+          break
+        fi
+        if [ "$attempt" -eq "$max_attempts" ]; then
+          echo "npm ci failed after $max_attempts attempts"
+          exit 1
+        fi
+        delay=$((attempt * 10))
+        echo "npm ci failed (attempt $attempt/$max_attempts); retrying in ${delay}s"
+        sleep "$delay"
+      done
   - name: Build awf
     run: npm run build
   - name: Install awf binary (local)
@@ -85,17 +99,30 @@ steps:
       # Capture GOROOT for chroot tests
       export GOROOT=$(go env GOROOT)
 
+      # Keep raw awf output so FAILED results can be diagnosed from the step log.
+      RAW_DIR=/tmp/gh-aw/chroot-test
+      show_raw_on_failure() {
+        if [ "$2" = "FAILED" ]; then
+          echo "::group::Raw $1 chroot output (last 200 lines)"
+          tail -n 200 "$RAW_DIR/$1-raw.log" || true
+          echo "::endgroup::"
+        fi
+      }
+
       # Test Python version in chroot
       echo "Testing Python..."
-      CHROOT_PYTHON=$(sudo -E awf --build-local --allow-domains localhost -- python3 --version 2>&1 | grep -oP 'Python \d+\.\d+\.\d+' | head -1) || CHROOT_PYTHON="FAILED"
+      CHROOT_PYTHON=$(awf --build-local --allow-domains localhost -- sh -c 'printf "AWF_PYTHON_VERSION="; python3 --version' > "$RAW_DIR/python-raw.log" 2>&1 && sed -nE 's/^AWF_PYTHON_VERSION=(Python [0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$RAW_DIR/python-raw.log" | grep .) || CHROOT_PYTHON="FAILED"
+      show_raw_on_failure python "$CHROOT_PYTHON"
 
       # Test Node version in chroot
       echo "Testing Node..."
-      CHROOT_NODE=$(sudo -E awf --build-local --allow-domains localhost -- node --version 2>&1 | grep -oP 'v\d+\.\d+\.\d+' | head -1) || CHROOT_NODE="FAILED"
+      CHROOT_NODE=$(awf --build-local --allow-domains localhost -- sh -c 'printf "AWF_NODE_VERSION="; node --version' > "$RAW_DIR/node-raw.log" 2>&1 && sed -nE 's/^AWF_NODE_VERSION=(v[0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$RAW_DIR/node-raw.log" | grep .) || CHROOT_NODE="FAILED"
+      show_raw_on_failure node "$CHROOT_NODE"
 
-      # Test Go version in chroot
+      # Test Go version in chroot ("go version" prints "go version goX.Y.Z os/arch")
       echo "Testing Go..."
-      CHROOT_GO=$(sudo -E awf --build-local --allow-domains localhost -- go version 2>&1 | grep -oP 'go\d+\.\d+(\.\d+)?' | head -1) || CHROOT_GO="FAILED"
+      CHROOT_GO=$(awf --build-local --allow-domains localhost -- sh -c 'printf "AWF_GO_VERSION="; go version' > "$RAW_DIR/go-raw.log" 2>&1 && sed -nE 's/^AWF_GO_VERSION=go version (go[0-9]+\.[0-9]+(\.[0-9]+)?)( .*)?$/\1/p' "$RAW_DIR/go-raw.log" | grep .) || CHROOT_GO="FAILED"
+      show_raw_on_failure go "$CHROOT_GO"
 
       # Save chroot versions
       {
@@ -114,17 +141,17 @@ steps:
       GO_MATCH="NO"
 
       # Compare Python (extract version number - chroot already extracted as "Python X.Y.Z")
-      HOST_PY_NUM=$(echo "$HOST_PYTHON_VERSION" | grep -oP 'Python \d+\.\d+\.\d+' || echo "")
+      HOST_PY_NUM=$(echo "$HOST_PYTHON_VERSION" | sed -nE 's/.*(Python [0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
       CHROOT_PY_NUM="$CHROOT_PYTHON"
       [ "$HOST_PY_NUM" = "$CHROOT_PY_NUM" ] && [ -n "$HOST_PY_NUM" ] && PYTHON_MATCH="YES"
 
       # Compare Node (extract version number - already extracted as v\d+.\d+.\d+)
-      HOST_NODE_NUM=$(echo "$HOST_NODE_VERSION" | grep -oP 'v\d+\.\d+\.\d+' || echo "")
+      HOST_NODE_NUM=$(echo "$HOST_NODE_VERSION" | sed -nE 's/.*(v[0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
       CHROOT_NODE_NUM="$CHROOT_NODE"
       [ "$HOST_NODE_NUM" = "$CHROOT_NODE_NUM" ] && [ -n "$HOST_NODE_NUM" ] && NODE_MATCH="YES"
 
       # Compare Go (extract version number - chroot already extracted as "goX.Y.Z")
-      HOST_GO_NUM=$(echo "$HOST_GO_VERSION" | grep -oP 'go\d+\.\d+(\.\d+)?' || echo "")
+      HOST_GO_NUM=$(echo "$HOST_GO_VERSION" | sed -nE 's/.*(go[0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p')
       CHROOT_GO_NUM="$CHROOT_GO"
       [ "$HOST_GO_NUM" = "$CHROOT_GO_NUM" ] && [ -n "$HOST_GO_NUM" ] && GO_MATCH="YES"
 
@@ -154,15 +181,17 @@ steps:
   - name: Cleanup test containers
     if: always()
     run: |
-      ./scripts/ci/cleanup.sh || true
+      docker rm -f awf-squid awf-agent awf-iptables-init awf-api-proxy awf-cli-proxy awf-cli-proxy-mcpg || true
+      docker network rm awf-net || true
   - name: Ensure .copilot directory permissions
     run: |
       mkdir -p /home/runner/.copilot
       sudo chown -R runner:runner /home/runner/.copilot
 post-steps:
   - name: Validate safe outputs were invoked
+    env:
+      OUTPUTS_FILE: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}
     run: |
-      OUTPUTS_FILE="${GH_AW_SAFE_OUTPUTS:-${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl}"
       if [ ! -s "$OUTPUTS_FILE" ]; then
         echo "::error::No safe outputs were invoked. Smoke tests require the agent to call safe output tools."
         exit 1

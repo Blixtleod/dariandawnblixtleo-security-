@@ -15,7 +15,7 @@ import { prepareChrootHomeMountpoint, prepareChrootHomeMounts } from './chroot-h
  * Returns the path so callers (e.g. compose-generator) can reference it
  * without duplicating the derivation logic.
  */
-export function ensureInitSignalDir(workDir: string): string {
+function ensureInitSignalDir(workDir: string): string {
   const initSignalDir = path.join(workDir, 'init-signal');
   ensureDirectory(initSignalDir);
   return initSignalDir;
@@ -30,9 +30,12 @@ export function ensureInitSignalDir(workDir: string): string {
  * - {@link ensureInitSignalDir} — iptables-init handshake directory
  */
 export function prepareWorkDirectories(config: WrapperConfig, logPaths: LogPaths): void {
-  prepareLogDirectories(logPaths);
+  prepareLogDirectories(logPaths, config.dockerHostPathPrefix);
   prepareChrootHomeMounts(config);
   ensureInitSignalDir(config.workDir);
+  if (config.enableApiProxy && config.agentTimeout !== undefined) {
+    ensureDirectory(path.join(logPaths.apiProxyLogs, 'agent-runtime'), { mode: 0o700 });
+  }
 }
 
 /** @internal Exposed only for unit tests — not part of the public API. */

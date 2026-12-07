@@ -1,10 +1,11 @@
 import {
   applyConfigFilePrecedence,
-  parseDomainOptions,
   resolveAllowedDomains,
   resolveBlockedDomains,
-  validateAllowedDomains,
+  testHelpers,
 } from './preflight';
+
+const { parseDomainOptions, validateAllowedDomains } = testHelpers;
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 jest.mock('../logger', () => require('../test-helpers/mock-logger.test-utils').loggerMockFactory());
@@ -17,6 +18,9 @@ jest.mock('../domain-validation');
 jest.mock('../option-parsers');
 jest.mock('../copilot-api-resolver');
 jest.mock('../api-proxy-config');
+jest.mock('../github-env', () => ({
+  readEnvFile: jest.fn().mockReturnValue({}),
+}));
 
 import { logger } from '../logger';
 import * as configFile from '../config-file';
@@ -28,6 +32,7 @@ import * as domainValidation from '../domain-validation';
 import * as optionParsers from '../option-parsers';
 import * as copilotResolver from '../copilot-api-resolver';
 import * as apiProxyConfig from '../api-proxy-config';
+import * as githubEnv from '../github-env';
 
 const mockedLogger = logger as jest.Mocked<typeof logger>;
 const mockedConfigFile = configFile as jest.Mocked<typeof configFile>;
@@ -39,6 +44,7 @@ const mockedDomainValidation = domainValidation as jest.Mocked<typeof domainVali
 const mockedOptionParsers = optionParsers as jest.Mocked<typeof optionParsers>;
 const mockedCopilotResolver = copilotResolver as jest.Mocked<typeof copilotResolver>;
 const mockedApiProxyConfig = apiProxyConfig as jest.Mocked<typeof apiProxyConfig>;
+const mockedGithubEnv = githubEnv as jest.Mocked<typeof githubEnv>;
 
 describe('applyConfigFilePrecedence', () => {
   let processExitSpy: jest.SpyInstance;
@@ -57,13 +63,14 @@ describe('applyConfigFilePrecedence', () => {
   it('does nothing when options.config is not set', () => {
     const options = {};
     applyConfigFilePrecedence(options, () => undefined);
-    expect(mockedConfigFile.loadAwfFileConfig).not.toHaveBeenCalled();
+    expect(mockedConfigFile.loadAwfConfig).toHaveBeenCalledWith(undefined);
+    expect(mockedConfigMapper.mapAwfFileConfigToCliOptions).not.toHaveBeenCalled();
   });
 
   it('loads config file and applies options with CLI precedence', () => {
     const fileConfig = { version: 1, allowDomains: 'example.com' };
     const fileDerivedOptions = { allowDomains: 'example.com' };
-    mockedConfigFile.loadAwfFileConfig.mockReturnValue(fileConfig as never);
+    mockedConfigFile.loadAwfConfig.mockReturnValue(fileConfig as never);
     mockedConfigMapper.mapAwfFileConfigToCliOptions.mockReturnValue(fileDerivedOptions);
     mockedConfigPrecedence.applyConfigOptionsInPlaceWithCliPrecedence.mockImplementation();
 
@@ -71,7 +78,7 @@ describe('applyConfigFilePrecedence', () => {
     const getSource = jest.fn().mockReturnValue('default');
     applyConfigFilePrecedence(options, getSource);
 
-    expect(mockedConfigFile.loadAwfFileConfig).toHaveBeenCalledWith('/path/to/config.yml');
+    expect(mockedConfigFile.loadAwfConfig).toHaveBeenCalledWith('/path/to/config.yml');
     expect(mockedConfigMapper.mapAwfFileConfigToCliOptions).toHaveBeenCalledWith(fileConfig);
     expect(mockedConfigPrecedence.applyConfigOptionsInPlaceWithCliPrecedence).toHaveBeenCalledWith(
       options,
@@ -81,7 +88,7 @@ describe('applyConfigFilePrecedence', () => {
   });
 
   it('exits on config file load error', () => {
-    mockedConfigFile.loadAwfFileConfig.mockImplementation(() => {
+    mockedConfigFile.loadAwfConfig.mockImplementation(() => {
       throw new Error('File not found');
     });
 
@@ -93,7 +100,7 @@ describe('applyConfigFilePrecedence', () => {
   it('only applies config value when flag was not set via CLI', () => {
     const fileConfig = {};
     const fileDerivedOptions = {};
-    mockedConfigFile.loadAwfFileConfig.mockReturnValue(fileConfig as never);
+    mockedConfigFile.loadAwfConfig.mockReturnValue(fileConfig as never);
     mockedConfigMapper.mapAwfFileConfigToCliOptions.mockReturnValue(fileDerivedOptions);
 
     let capturedPredicate: ((name: string) => boolean) | undefined;
@@ -110,6 +117,22 @@ describe('applyConfigFilePrecedence', () => {
     expect(capturedPredicate!('allowDomains')).toBe(true);
     // Non-CLI flag should be overridable
     expect(capturedPredicate!('workDir')).toBe(false);
+  });
+
+  it('treats --enable-token-steering on the CLI as setting steeringBudget', () => {
+    mockedConfigFile.loadAwfConfig.mockReturnValue({} as never);
+    mockedConfigMapper.mapAwfFileConfigToCliOptions.mockReturnValue({});
+
+    let capturedPredicate: ((name: string) => boolean) | undefined;
+    mockedConfigPrecedence.applyConfigOptionsInPlaceWithCliPrecedence.mockImplementation(
+      (_opts, _derived, predicate) => { capturedPredicate = predicate; }
+    );
+
+    const options: Record<string, unknown> = { config: '/path/to/config.yml' };
+    const getSource = jest.fn().mockImplementation((name) => name === 'enableTokenSteering' ? 'cli' : 'default');
+    applyConfigFilePrecedence(options, getSource);
+
+    expect(capturedPredicate!('steeringBudget')).toBe(true);
   });
 });
 
@@ -129,6 +152,7 @@ describe('resolveAllowedDomains', () => {
     mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
       allowedDomains: [],
       localhostDetected: false,
+      hostGatewayDetected: false,
       shouldEnableHostAccess: false,
     });
     mockedCopilotResolver.resolveCopilotApiRouting.mockReturnValue({
@@ -136,6 +160,7 @@ describe('resolveAllowedDomains', () => {
       copilotApiBasePath: undefined,
     });
     mockedApiProxyConfig.resolveApiTargetsToAllowedDomains.mockReturnValue([]);
+    mockedGithubEnv.readEnvFile.mockReturnValue({});
   });
 
   afterEach(() => {
@@ -153,6 +178,7 @@ describe('resolveAllowedDomains', () => {
     mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
       allowedDomains: ['example.com'],
       localhostDetected: false,
+      hostGatewayDetected: false,
       shouldEnableHostAccess: false,
     });
 
@@ -166,6 +192,7 @@ describe('resolveAllowedDomains', () => {
     mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
       allowedDomains: ['file-domain.com'],
       localhostDetected: false,
+      hostGatewayDetected: false,
       shouldEnableHostAccess: false,
     });
 
@@ -188,6 +215,7 @@ describe('resolveAllowedDomains', () => {
     mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
       allowedDomains: ['ruleset-domain.com'],
       localhostDetected: false,
+      hostGatewayDetected: false,
       shouldEnableHostAccess: false,
     });
 
@@ -214,6 +242,7 @@ describe('resolveAllowedDomains', () => {
     mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
       allowedDomains: ['bad domain!'],
       localhostDetected: false,
+      hostGatewayDetected: false,
       shouldEnableHostAccess: false,
     });
     mockedApiProxyConfig.resolveApiTargetsToAllowedDomains.mockReturnValue(['bad domain!']);
@@ -231,6 +260,7 @@ describe('resolveAllowedDomains', () => {
     mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
       allowedDomains: ['host.docker.internal'],
       localhostDetected: true,
+      hostGatewayDetected: true,
       shouldEnableHostAccess: true,
       defaultPorts: '3000,8080',
     });
@@ -243,6 +273,26 @@ describe('resolveAllowedDomains', () => {
     expect(options.enableHostAccess).toBe(true);
     expect(options.allowHostPorts).toBe('3000,8080');
     expect(mockedLogger.warn).toHaveBeenCalledWith(expect.stringContaining('localhost keyword enables host access'));
+  });
+
+  it('enables host access for explicit host gateway domains without treating them as localhost', () => {
+    mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
+      allowedDomains: ['host.docker.internal'],
+      localhostDetected: false,
+      hostGatewayDetected: true,
+      shouldEnableHostAccess: true,
+      defaultPorts: undefined,
+    });
+    mockedDomainUtils.parseDomains.mockReturnValue(['host.docker.internal']);
+
+    const options: Record<string, unknown> = { allowDomains: 'host.docker.internal', allowHostPorts: '11434' };
+    const result = resolveAllowedDomains(options);
+
+    expect(result.localhostResult.localhostDetected).toBe(false);
+    expect(result.localhostResult.hostGatewayDetected).toBe(true);
+    expect(options.enableHostAccess).toBe(true);
+    expect(options.allowHostPorts).toBe('11434');
+    expect(mockedLogger.warn).not.toHaveBeenCalledWith(expect.stringContaining('localhost keyword enables host access'));
   });
 
   it('returns resolved Copilot API target from resolver', () => {
@@ -260,6 +310,7 @@ describe('resolveAllowedDomains', () => {
     mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
       allowedDomains: ['localhost'],
       localhostDetected: true,
+      hostGatewayDetected: true,
       shouldEnableHostAccess: false,
     });
     mockedDomainUtils.parseDomains.mockReturnValue(['localhost']);
@@ -279,6 +330,7 @@ describe('resolveAllowedDomains', () => {
     mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
       allowedDomains: ['localhost'],
       localhostDetected: true,
+      hostGatewayDetected: true,
       shouldEnableHostAccess: false,
       defaultPorts: undefined,
     });
@@ -295,6 +347,209 @@ describe('resolveAllowedDomains', () => {
     const result = resolveAllowedDomains({ rulesetFile: [] });
     expect(mockedRules.loadAndMergeDomains).not.toHaveBeenCalled();
     expect(result.allowedDomains).toEqual([]);
+  });
+
+  it('auto-adds topology-attached container names to allowedDomains in network-isolation mode', () => {
+    const result = resolveAllowedDomains({
+      networkIsolation: true,
+      topologyAttach: ['awmg-mcpg', 'awmg-cli-proxy'],
+    });
+    expect(result.allowedDomains).toContain('awmg-mcpg');
+    expect(result.allowedDomains).toContain('awmg-cli-proxy');
+    expect(mockedLogger.debug).toHaveBeenCalledWith(
+      expect.stringContaining('auto-allowing topology peer "awmg-mcpg"')
+    );
+    expect(mockedLogger.debug).toHaveBeenCalledWith(
+      expect.stringContaining('auto-allowing topology peer "awmg-cli-proxy"')
+    );
+  });
+
+  it('does not add topology-attached container names when networkIsolation is false', () => {
+    const result = resolveAllowedDomains({
+      networkIsolation: false,
+      topologyAttach: ['awmg-mcpg'],
+    });
+    expect(result.allowedDomains).not.toContain('awmg-mcpg');
+  });
+
+  it('does not duplicate topology container names already in allowedDomains', () => {
+    mockedDomainUtils.parseDomains.mockReturnValue(['awmg-mcpg']);
+    mockedOptionParsers.processLocalhostKeyword.mockReturnValue({
+      allowedDomains: ['awmg-mcpg'],
+      localhostDetected: false,
+      hostGatewayDetected: false,
+      shouldEnableHostAccess: false,
+    });
+
+    const result = resolveAllowedDomains({
+      allowDomains: 'awmg-mcpg',
+      networkIsolation: true,
+      topologyAttach: ['awmg-mcpg'],
+    });
+    expect(result.allowedDomains.filter(d => d === 'awmg-mcpg')).toHaveLength(1);
+  });
+
+  it('does not add topology containers when topologyAttach is empty', () => {
+    const result = resolveAllowedDomains({
+      networkIsolation: true,
+      topologyAttach: [],
+    });
+    expect(result.allowedDomains).toEqual([]);
+  });
+
+  it('does not add topology container names for a non-compose runtime (e.g. sbx)', () => {
+    const result = resolveAllowedDomains({
+      networkIsolation: true,
+      containerRuntime: 'sbx',
+      topologyAttach: ['awmg-mcpg'],
+    });
+    expect(result.allowedDomains).not.toContain('awmg-mcpg');
+  });
+
+  it('adds topology container names for an explicit compose runtime', () => {
+    const result = resolveAllowedDomains({
+      networkIsolation: true,
+      containerRuntime: 'runc',
+      topologyAttach: ['awmg-mcpg'],
+    });
+    expect(result.allowedDomains).toContain('awmg-mcpg');
+  });
+
+  it('auto-allows the DIFC/cli-proxy host even when not listed in topologyAttach', () => {
+    const result = resolveAllowedDomains({
+      networkIsolation: true,
+      difcProxyHost: 'https://awmg-cli-proxy:18443',
+    });
+    expect(result.allowedDomains).toContain('awmg-cli-proxy');
+  });
+
+  it('always returns sensitiveAllowedDomains in the result', () => {
+    const result = resolveAllowedDomains({});
+    expect(result).toHaveProperty('sensitiveAllowedDomains');
+    expect(Array.isArray(result.sensitiveAllowedDomains)).toBe(true);
+  });
+
+  it('passes OPENAI_ENDPOINT_OVERRIDE from additionalEnv to resolveApiTargetsToAllowedDomains', () => {
+    resolveAllowedDomains({
+      additionalEnv: { OPENAI_ENDPOINT_OVERRIDE: 'https://additional-env.example.com' },
+    });
+    expect(mockedApiProxyConfig.resolveApiTargetsToAllowedDomains).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Array),
+      expect.any(Object),
+      expect.any(Function),
+      expect.any(Array),
+      'https://additional-env.example.com',
+    );
+  });
+
+  it('passes OPENAI_ENDPOINT_OVERRIDE from envFile to resolveApiTargetsToAllowedDomains', () => {
+    mockedGithubEnv.readEnvFile.mockReturnValue({ OPENAI_ENDPOINT_OVERRIDE: 'https://envfile.example.com' });
+    resolveAllowedDomains({ envFile: '/path/to/.env' });
+    expect(mockedApiProxyConfig.resolveApiTargetsToAllowedDomains).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Array),
+      expect.any(Object),
+      expect.any(Function),
+      expect.any(Array),
+      'https://envfile.example.com',
+    );
+  });
+
+  it('passes FOUNDRY_API_TARGET from the raw --env option to allowlist resolution', () => {
+    mockedOptionParsers.parseEnvironmentVariables.mockReturnValue({
+      success: true,
+      env: { FOUNDRY_API_TARGET: 'https://cli-foundry.example.com' },
+    });
+
+    resolveAllowedDomains({
+      enableApiProxy: true,
+      env: ['FOUNDRY_API_TARGET=https://cli-foundry.example.com'],
+    });
+
+    expect(mockedOptionParsers.parseEnvironmentVariables).toHaveBeenCalledWith([
+      'FOUNDRY_API_TARGET=https://cli-foundry.example.com',
+    ]);
+    expect(mockedApiProxyConfig.resolveApiTargetsToAllowedDomains).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Array),
+      expect.objectContaining({ FOUNDRY_API_TARGET: 'https://cli-foundry.example.com' }),
+      expect.any(Function),
+      expect.any(Array),
+      undefined,
+    );
+  });
+
+  it('passes the secret-backed base URL from openaiBaseUrlEnv to resolveApiTargetsToAllowedDomains', () => {
+    const saved = process.env.CODEX_LB_BASE_URL;
+    process.env.CODEX_LB_BASE_URL = 'https://lb.internal.example.com/v1';
+    try {
+      resolveAllowedDomains({ openaiBaseUrlEnv: 'CODEX_LB_BASE_URL' });
+      expect(mockedApiProxyConfig.resolveApiTargetsToAllowedDomains).toHaveBeenCalledWith(
+        expect.objectContaining({ openaiBaseUrl: 'https://lb.internal.example.com/v1' }),
+        expect.any(Array),
+        expect.any(Object),
+        expect.any(Function),
+        expect.any(Array),
+        undefined,
+      );
+    } finally {
+      if (saved !== undefined) process.env.CODEX_LB_BASE_URL = saved;
+      else delete process.env.CODEX_LB_BASE_URL;
+    }
+  });
+
+  it('uses OPENAI_BASE_URL_ENV as the secret-backed URL variable-name fallback', () => {
+    const saved = {
+      envName: process.env.OPENAI_BASE_URL_ENV,
+      baseUrl: process.env.CODEX_LB_BASE_URL,
+    };
+    process.env.OPENAI_BASE_URL_ENV = 'CODEX_LB_BASE_URL';
+    process.env.CODEX_LB_BASE_URL = 'https://lb.internal.example.com/v1';
+    try {
+      resolveAllowedDomains({});
+      expect(mockedApiProxyConfig.resolveApiTargetsToAllowedDomains).toHaveBeenCalledWith(
+        expect.objectContaining({ openaiBaseUrl: 'https://lb.internal.example.com/v1' }),
+        expect.any(Array),
+        expect.any(Object),
+        expect.any(Function),
+        expect.any(Array),
+        undefined,
+      );
+    } finally {
+      if (saved.envName !== undefined) process.env.OPENAI_BASE_URL_ENV = saved.envName;
+      else delete process.env.OPENAI_BASE_URL_ENV;
+      if (saved.baseUrl !== undefined) process.env.CODEX_LB_BASE_URL = saved.baseUrl;
+      else delete process.env.CODEX_LB_BASE_URL;
+    }
+  });
+
+  it('exits before startup when the openaiBaseUrlEnv value is invalid', () => {
+    const saved = process.env.CODEX_LB_BASE_URL;
+    process.env.CODEX_LB_BASE_URL = 'ftp://lb.internal.example.com';
+    const exitSpy = jest.spyOn(process, 'exit').mockImplementation(((): never => {
+      throw new Error('process.exit called');
+    }) as never);
+    try {
+      expect(() => resolveAllowedDomains({ openaiBaseUrlEnv: 'CODEX_LB_BASE_URL' })).toThrow('process.exit called');
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    } finally {
+      exitSpy.mockRestore();
+      if (saved !== undefined) process.env.CODEX_LB_BASE_URL = saved;
+      else delete process.env.CODEX_LB_BASE_URL;
+    }
+  });
+
+  it('passes undefined openaiEndpointOverride when not set in any source', () => {
+    resolveAllowedDomains({});
+    expect(mockedApiProxyConfig.resolveApiTargetsToAllowedDomains).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Array),
+      expect.any(Object),
+      expect.any(Function),
+      expect.any(Array),
+      undefined,
+    );
   });
 });
 

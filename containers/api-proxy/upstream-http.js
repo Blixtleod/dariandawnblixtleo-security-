@@ -1,114 +1,35 @@
 'use strict';
 
-const { parseBodyAsObject } = require('./body-utils');
+const { rebuildBodyFramingHeaders } = require('./upstream-request-utils');
+const { createFailBrokerAuth, createSendAuthenticatedRequest } = require('./upstream-auth');
+const { getFallbackModels } = require('./model-fallback-chain');
+const {
+  createDispatchUpstreamRequest,
+  MODEL_NOT_SUPPORTED_RETRY_DELAYS_MS,
+} = require('./upstream-dispatch');
 
 /**
- * Backoff delays (ms) between successive model-not-supported retries.
- * Index 0 → delay before the 1st retry, index 1 → delay before the 2nd retry.
+ * Resolve renewable credentials immediately before each actual attempt,
+ * including model/endpoint retries. No refresh timer can touch active streams.
  */
-const MODEL_NOT_SUPPORTED_RETRY_DELAYS_MS = [1000, 2000];
-
-/**
- * Create and dispatch the upstream HTTPS request.
- * Sets up the proxyReq error handler, writes the body, and delegates response
- * handling to handleUpstreamResponse (including the one-shot retry path).
- *
- * @param {{ https: import('https'), proxyAgent: import('http').Agent, handleUpstreamResponse: Function, sleep: Function, otel: object, handleRequestError: Function, metrics: object }} deps
- * @returns {(requestHeaders: object, ctx: object) => void}
- */
-function createSendUpstreamRequest({
-  https,
-  proxyAgent,
-  handleUpstreamResponse,
-  sleep,
-  otel,
-  handleRequestError,
-  metrics,
-}) {
-  return function sendUpstreamRequest(requestHeaders, {
-    body, targetHost, upstreamPath, req, res, provider, requestId, startTime, span, requestBytes,
-    hasRetried = false,
-    modelNotSupportedRetryCount = 0,
-  }) {
-    const options = {
-      hostname: targetHost, port: 443, path: upstreamPath,
-      method: req.method, headers: requestHeaders,
-      agent: proxyAgent,
-    };
-
-    const proxyReq = https.request(options, (proxyRes) => {
-      handleUpstreamResponse(proxyRes, requestHeaders, {
-        body, res, provider, requestId, req, targetHost, startTime, span, requestBytes,
-        hasRetried,
-        modelNotSupportedRetryCount,
-        onRetry: (retryHeaders) => sendUpstreamRequest(retryHeaders, {
-          body, targetHost, upstreamPath, req, res, provider, requestId, startTime, span, requestBytes,
-          hasRetried: true,
-          modelNotSupportedRetryCount,
-        }),
-        onModelNotSupportedRetry: () => {
-          const delayMs = MODEL_NOT_SUPPORTED_RETRY_DELAYS_MS[modelNotSupportedRetryCount] ?? 2000;
-          sleep(delayMs).then(() => {
-            sendUpstreamRequest(requestHeaders, {
-              body, targetHost, upstreamPath, req, res, provider, requestId, startTime, span, requestBytes,
-              hasRetried,
-              modelNotSupportedRetryCount: modelNotSupportedRetryCount + 1,
-            });
-          });
-        },
-        onModelEndpointBlockedRetry: () => {
-          // The model resolved from the alias is not accessible via this endpoint
-          // (e.g. gpt-5.4-mini on Copilot /chat/completions).  Try the next
-          // ranked candidate stored on the request object during body transform.
-          const candidates = req.awfModelCandidates;
-          if (!Array.isArray(candidates) || candidates.length < 2) return false;
-
-          // Determine which model was sent in the current body.
-          const parsed = parseBodyAsObject(body);
-          const currentModel = parsed && parsed.model;
-          if (!currentModel) return false;
-
-          const currentIdx = candidates.indexOf(currentModel);
-          if (currentIdx < 0 || currentIdx >= candidates.length - 1) return false;
-
-          const nextModel = candidates[currentIdx + 1];
-
-          // Rewrite the body with the next candidate.
-          const newParsed = parseBodyAsObject(body);
-          if (!newParsed) return false;
-          newParsed.model = nextModel;
-          const newBody = Buffer.from(JSON.stringify(newParsed), 'utf8');
-
-          // Update the candidates list so if the next model also fails we can
-          // continue falling back (by shifting the current index forward).
-          sendUpstreamRequest(requestHeaders, {
-            body: newBody, targetHost, upstreamPath, req, res, provider, requestId, startTime, span, requestBytes,
-            hasRetried,
-            modelNotSupportedRetryCount,
-          });
-          return true;
-        },
-      });
-    });
-
-    proxyReq.on('error', (err) => {
-      otel.endSpanError(span, err, 502);
-      handleRequestError(err, {
-        res, requestId, provider, req, targetHost, startTime,
-        statusCode: 502, clientMessage: 'Proxy error',
-        extraMetrics: (duration) => {
-          metrics.increment('requests_total', { provider, method: req.method, status_class: '5xx' });
-          metrics.observe('request_duration_ms', duration, { provider });
-        },
-      });
-    });
-
-    if (body.length > 0) proxyReq.write(body);
-    proxyReq.end();
-  };
+function createSendUpstreamRequest(deps) {
+  const failBrokerAuth = createFailBrokerAuth(deps);
+  const dispatchUpstreamRequest = createDispatchUpstreamRequest({
+    ...deps,
+    getFallbackModels: deps.getFallbackModels === undefined ? getFallbackModels : deps.getFallbackModels,
+    failBrokerAuth,
+    sendUpstreamRequest: (...args) => sendUpstreamRequest(...args),
+  });
+  const sendUpstreamRequest = createSendAuthenticatedRequest({
+    getProviderAdapter: deps.getProviderAdapter === undefined ? null : deps.getProviderAdapter,
+    dispatchUpstreamRequest,
+    failBrokerAuth,
+  });
+  return sendUpstreamRequest;
 }
 
 module.exports = {
   MODEL_NOT_SUPPORTED_RETRY_DELAYS_MS,
+  rebuildBodyFramingHeaders,
   createSendUpstreamRequest,
 };

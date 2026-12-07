@@ -54,7 +54,8 @@ function createDecompressor(headers) {
  * Extract reasoning token count from provider usage payloads.
  *
  * Supports explicit `reasoning_tokens` and provider-specific nested fields.
- * Priority order: top-level → completion_tokens_details → output_tokens_details.
+ * Priority order: top-level → completion_tokens_details → output_tokens_details
+ * (`reasoning_tokens`, then OpenRouter's `thinking_tokens`).
  */
 function extractReasoningTokens(usage) {
   if (!usage || typeof usage !== 'object') return undefined;
@@ -64,6 +65,10 @@ function extractReasoningTokens(usage) {
   }
   if (usage.output_tokens_details && typeof usage.output_tokens_details.reasoning_tokens === 'number') {
     return usage.output_tokens_details.reasoning_tokens;
+  }
+  // OpenRouter's Anthropic-compatible endpoint names it `thinking_tokens`.
+  if (usage.output_tokens_details && typeof usage.output_tokens_details.thinking_tokens === 'number') {
+    return usage.output_tokens_details.thinking_tokens;
   }
   return undefined;
 }
@@ -156,16 +161,30 @@ function buildUsageFromSource(usageSource) {
   if (typeof usageSource.output_tokens === 'number') usage.output_tokens = usageSource.output_tokens;
   if (typeof usageSource.cache_creation_input_tokens === 'number') {
     usage.cache_creation_input_tokens = usageSource.cache_creation_input_tokens;
+  } else if (typeof usageSource.input_tokens_details?.cache_write_tokens === 'number') {
+    usage.cache_creation_input_tokens = usageSource.input_tokens_details.cache_write_tokens;
   }
   if (typeof usageSource.prompt_tokens === 'number') usage.prompt_tokens = usageSource.prompt_tokens;
   if (typeof usageSource.completion_tokens === 'number') usage.completion_tokens = usageSource.completion_tokens;
   if (typeof usageSource.total_tokens === 'number') usage.total_tokens = usageSource.total_tokens;
+  if (typeof usageSource.input_tokens_include_cache === 'boolean') {
+    usage.input_tokens_include_cache = usageSource.input_tokens_include_cache;
+  }
 
   const reasoningTokens = extractReasoningTokens(usageSource);
   if (typeof reasoningTokens === 'number') usage.reasoning_tokens = reasoningTokens;
 
   const cacheReadTokens = extractCacheReadTokens(usageSource);
-  if (typeof cacheReadTokens === 'number') usage.cache_read_input_tokens = cacheReadTokens;
+  if (typeof cacheReadTokens === 'number') {
+    usage.cache_read_input_tokens = cacheReadTokens;
+    if (usage.input_tokens_include_cache === undefined && (
+      typeof usageSource.prompt_tokens === 'number' ||
+      (typeof usageSource.input_tokens === 'number' &&
+        (usageSource.input_tokens_details || usageSource.prompt_tokens_details))
+    )) {
+      usage.input_tokens_include_cache = true;
+    }
+  }
 
   return Object.keys(usage).length > 0 ? usage : null;
 }
@@ -178,18 +197,21 @@ function mergeCopilotBreakdown(usage, json) {
   if (copilotBreakdown.input_tokens !== undefined) {
     // Copilot gave us a precise input split: drop the lumped prompt_tokens.
     delete merged.prompt_tokens;
+    delete merged.input_tokens_include_cache;
   } else if (copilotBreakdown.cache_creation_input_tokens !== undefined
              && typeof merged.prompt_tokens === 'number') {
     // cache_write present but input absent: infer input = prompt_tokens - cache_write
     // to avoid double-counting cache_write in normalizeUsage.
     merged.input_tokens = Math.max(0, merged.prompt_tokens - copilotBreakdown.cache_creation_input_tokens);
     delete merged.prompt_tokens;
+    delete merged.input_tokens_include_cache;
   }
   return merged;
 }
 
 function buildAnthropicMessageStartUsage(usage) {
   const out = {};
+  if (typeof usage.input_tokens_include_cache === 'boolean') out.input_tokens_include_cache = usage.input_tokens_include_cache;
   if (typeof usage.input_tokens === 'number') out.input_tokens = usage.input_tokens;
   if (typeof usage.cache_creation_input_tokens === 'number') {
     out.cache_creation_input_tokens = usage.cache_creation_input_tokens;
@@ -199,33 +221,64 @@ function buildAnthropicMessageStartUsage(usage) {
   return out;
 }
 
+function isPositiveNumber(value) {
+  return typeof value === 'number' && value > 0;
+}
+
+/**
+ * Build usage from an Anthropic `message_delta` event.
+ *
+ * `message_delta.usage` is cumulative. Anthropic may include input and cache
+ * fields here, and OpenRouter's Anthropic-compatible endpoint reports the real
+ * input / cache counts ONLY here (its `message_start` carries placeholder zeros
+ * or nulls). Input and cache fields are copied only when positive so a non-zero
+ * delta value overrides the `message_start` placeholder, while a zero delta
+ * value never erases a real `message_start` count.
+ */
 function buildAnthropicMessageDeltaUsage(usage) {
   const out = {};
+  if (typeof usage.input_tokens_include_cache === 'boolean') out.input_tokens_include_cache = usage.input_tokens_include_cache;
   if (typeof usage.output_tokens === 'number') out.output_tokens = usage.output_tokens;
+  if (isPositiveNumber(usage.input_tokens)) out.input_tokens = usage.input_tokens;
+  if (isPositiveNumber(usage.cache_creation_input_tokens)) {
+    out.cache_creation_input_tokens = usage.cache_creation_input_tokens;
+  }
+  const cacheReadTokens = extractCacheReadTokens(usage);
+  if (isPositiveNumber(cacheReadTokens)) out.cache_read_input_tokens = cacheReadTokens;
+  const reasoningTokens = extractReasoningTokens(usage);
+  if (typeof reasoningTokens === 'number') out.reasoning_tokens = reasoningTokens;
   return out;
 }
 
 function buildResponseCompletionUsage(usage) {
   const out = {};
+  if (typeof usage.input_tokens_include_cache === 'boolean') out.input_tokens_include_cache = usage.input_tokens_include_cache;
   if (typeof usage.input_tokens === 'number') out.input_tokens = usage.input_tokens;
   if (typeof usage.output_tokens === 'number') out.output_tokens = usage.output_tokens;
   if (typeof usage.total_tokens === 'number') out.total_tokens = usage.total_tokens;
   const reasoningTokens = extractReasoningTokens(usage);
   if (typeof reasoningTokens === 'number') out.reasoning_tokens = reasoningTokens;
   const cacheReadTokens = extractCacheReadTokens(usage);
-  if (typeof cacheReadTokens === 'number') out.cache_read_input_tokens = cacheReadTokens;
+  if (typeof cacheReadTokens === 'number') {
+    out.cache_read_input_tokens = cacheReadTokens;
+    if (out.input_tokens_include_cache === undefined) out.input_tokens_include_cache = true;
+  }
   return out;
 }
 
 function buildStreamingFinalChunkUsage(usage) {
   const out = {};
+  if (typeof usage.input_tokens_include_cache === 'boolean') out.input_tokens_include_cache = usage.input_tokens_include_cache;
   if (typeof usage.prompt_tokens === 'number') out.prompt_tokens = usage.prompt_tokens;
   if (typeof usage.completion_tokens === 'number') out.completion_tokens = usage.completion_tokens;
   if (typeof usage.total_tokens === 'number') out.total_tokens = usage.total_tokens;
   const reasoningTokens = extractReasoningTokens(usage);
   if (typeof reasoningTokens === 'number') out.reasoning_tokens = reasoningTokens;
   const cacheReadTokens = extractCacheReadTokens(usage);
-  if (typeof cacheReadTokens === 'number') out.cache_read_input_tokens = cacheReadTokens;
+  if (typeof cacheReadTokens === 'number') {
+    out.cache_read_input_tokens = cacheReadTokens;
+    if (out.input_tokens_include_cache === undefined) out.input_tokens_include_cache = true;
+  }
   return out;
 }
 
@@ -362,7 +415,8 @@ function extractUsageFromJson(body) {
  *
  * Anthropic streaming events with usage:
  *   - message_start: { type: "message_start", message: { usage: { input_tokens, cache_creation_input_tokens, cache_read_input_tokens } } }
- *   - message_delta: { type: "message_delta", usage: { output_tokens } }
+ *   - message_delta: { type: "message_delta", usage: { output_tokens, [input_tokens], [cache_*_input_tokens] } }
+ *     (cumulative; OpenRouter reports input/cache counts only here)
  *
  * OpenAI/Copilot streaming events with usage:
  *   - Final chunk: { usage: { prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details: { cached_tokens } } }
@@ -391,7 +445,7 @@ function extractUsageFromSseLine(line) {
     }
 
     // OpenAI Responses API: usage in response object on completion events
-    if ((json.type === 'response.completed' || json.type === 'response.done')
+    if ((json.type === 'response.completed' || json.type === 'response.done' || json.type === 'response.incomplete')
       && json.response && json.response.usage && typeof json.response.usage === 'object') {
       result.usage = buildResponseCompletionUsage(json.response.usage);
       result.model = json.response.model || result.model;
@@ -427,10 +481,10 @@ function parseSseDataLines(text) {
   const parts = text.split('\n');
   for (const part of parts) {
     const trimmed = part.trim();
-    if (trimmed.startsWith('data: ')) {
-      lines.push(trimmed.slice(6));
-    } else if (trimmed === 'data:') {
-      // empty data line
+    if (trimmed.startsWith('data:')) {
+      const data = trimmed.slice(5);
+      const value = data.startsWith(' ') ? data.slice(1) : data;
+      if (value) lines.push(value);
     }
   }
   return lines;
@@ -451,12 +505,24 @@ function parseSseDataLines(text) {
 function normalizeUsage(usage) {
   if (!usage) return null;
 
+  const cacheReadTokens = extractCacheReadTokens(usage) ?? 0;
+  const inputTokensIncludeCache = typeof usage.input_tokens_include_cache === 'boolean'
+    ? usage.input_tokens_include_cache
+    : Boolean(cacheReadTokens > 0 && (
+    typeof usage.prompt_tokens === 'number' ||
+    (typeof usage.input_tokens === 'number' &&
+      (usage.input_tokens_details || usage.prompt_tokens_details))
+    ));
   return {
     input_tokens: usage.input_tokens ?? usage.prompt_tokens ?? 0,
     output_tokens: usage.output_tokens ?? usage.completion_tokens ?? 0,
-    cache_read_tokens: extractCacheReadTokens(usage) ?? 0,
-    cache_write_tokens: usage.cache_creation_input_tokens ?? 0,
+    cache_read_tokens: cacheReadTokens,
+    cache_write_tokens: usage.cache_creation_input_tokens ??
+      (typeof usage.input_tokens_details?.cache_write_tokens === 'number'
+        ? usage.input_tokens_details.cache_write_tokens : 0),
     reasoning_tokens: usage.reasoning_tokens ?? 0,
+    ...(inputTokensIncludeCache || usage.input_tokens_include_cache === false
+      ? { input_tokens_include_cache: inputTokensIncludeCache } : {}),
   };
 }
 

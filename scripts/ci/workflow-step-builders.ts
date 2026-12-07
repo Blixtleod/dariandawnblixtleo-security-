@@ -2,7 +2,8 @@
 // pipeline. Each function takes an indentation string and returns a YAML step
 // block ready for splicing into a compiled lock file.
 
-import { SESSION_STATE_DIR, SAFE_XPIA_CONTENT } from './workflow-patch-patterns';
+import { SAFE_XPIA_CONTENT } from './workflow-patch-patterns';
+import { copilotCliDaemonCopyStepSentinel } from './workflow-patches/engine-lifecycle-patterns';
 
 // Builds the local-install step sequence that replaces the compiled
 // "Install awf binary" step so smoke tests build and run from source.
@@ -13,7 +14,7 @@ export function buildLocalInstallSteps(indent: string): string {
 
   return [
     `${stepIndent}- name: Setup Node.js`,
-    `${runIndent}uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0`,
+    `${runIndent}uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0`,
     `${runIndent}with:`,
     `${scriptIndent}node-version: '24'`,
     `${scriptIndent}package-manager-cache: false`,
@@ -45,26 +46,67 @@ export function buildLocalInstallSteps(indent: string): string {
   ].join('\n') + '\n';
 }
 
-// Builds the replacement step that copies session state from the AWF-managed
-// host path (populated via --session-state-dir) into the agent logs directory
-// so it is captured by the existing artifact upload step.
-export function buildCopySessionStateStep(indent: string): string {
+export function buildBranchEnclaveInstallSteps(indent: string, includeMain = false): string {
+  const condition = "github.event_name == 'workflow_dispatch' && github.repository == 'github/gh-aw-firewall' && github.ref_type == 'branch'"
+    + (includeMain ? '' : " && github.ref != 'refs/heads/main'");
+  const scriptIndent = `${indent}    `;
+  const wrapper = [
+    'args=()',
+    'awf_options=true',
+    String.raw`for arg in "\$@"; do`,
+    String.raw`  if [ "\$awf_options" = true ] && [ "\$arg" = "--skip-pull" ]; then`,
+    '    continue',
+    '  fi',
+    String.raw`  if [ "\$arg" = "--" ]; then awf_options=false; fi`,
+    String.raw`  args+=("\$arg")`,
+    'done',
+    'exec "${NODE_BIN}" "${WORKSPACE_PATH}/dist/cli.js" --build-local "\\${args[@]}"',
+  ].map(line => scriptIndent + line).join('\n');
+  return buildLocalInstallSteps(indent)
+    .split('\n')
+    .flatMap(line => line.startsWith(`${indent}- name:`)
+      ? [line, `${indent}  if: ${condition}`] : [line])
+    .join('\n')
+    .replace(
+      `${scriptIndent}exec "\${NODE_BIN}" "\${WORKSPACE_PATH}/dist/cli.js" "\\$@"`,
+      wrapper,
+    );
+}
+
+// Builds the replacement for the compiler-emitted "Copy Copilot CLI to
+// daemon-visible path" step (gh-aw emits it for every firewall + arc-dind
+// workflow, regardless of engine). `engineId` is the engine resolved from the
+// compiled lock file: shell exports of GH_AW_ENGINE do not persist between
+// Actions steps, so the engine is baked into the step at postprocess time.
+// For the Copilot engine the strict fail-fast behaviour is preserved; every
+// other engine skips the copy because the Copilot CLI is not installed.
+export function buildCopilotCliDaemonCopyStep(indent: string, engineId: string): string {
   const i = indent;
   const ri = `${i}    `;
-  return (
-    `${i}- name: Copy Copilot session state files to logs\n` +
-    `${i}  if: always()\n` +
-    `${i}  continue-on-error: true\n` +
+  const header =
+    `${i}- name: Copy Copilot CLI to daemon-visible path\n` +
     `${i}  run: |\n` +
-    `${ri}SESSION_STATE_SRC="${SESSION_STATE_DIR}"\n` +
-    `${ri}LOGS_DIR="/tmp/gh-aw/sandbox/agent/logs"\n` +
-    `${ri}if [ -d "$SESSION_STATE_SRC" ] && [ -n "$(ls -A "$SESSION_STATE_SRC" 2>/dev/null)" ]; then\n` +
-    `${ri}  mkdir -p "$LOGS_DIR/session-state"\n` +
-    `${ri}  cp -rp "$SESSION_STATE_SRC/." "$LOGS_DIR/session-state/"\n` +
-    `${ri}  echo "Copied session state to $LOGS_DIR/session-state"\n` +
-    `${ri}else\n` +
-    `${ri}  echo "No session state found at $SESSION_STATE_SRC"\n` +
-    `${ri}fi\n`
+    `${ri}${copilotCliDaemonCopyStepSentinel} (${engineId})\n`;
+
+  if (engineId !== 'copilot') {
+    return (
+      header +
+      `${ri}echo "Skipping Copilot CLI binary copy for non-copilot engine: ${engineId}" >&2\n`
+    );
+  }
+
+  return (
+    header +
+    `${ri}mkdir -p "\${RUNNER_TEMP}/gh-aw/bin"\n` +
+    `${ri}COPILOT_SRC="$(command -v copilot 2>/dev/null || true)"\n` +
+    `${ri}if [ -z "$COPILOT_SRC" ] || [ ! -x "$COPILOT_SRC" ]; then\n` +
+    `${ri}  echo "GitHub Copilot CLI executable not found on PATH after installation" >&2\n` +
+    `${ri}  exit 127\n` +
+    `${ri}fi\n` +
+    `${ri}if [[ ! "$COPILOT_SRC" -ef "\${RUNNER_TEMP}/gh-aw/bin/copilot" ]]; then\n` +
+    `${ri}  cp "$COPILOT_SRC" "\${RUNNER_TEMP}/gh-aw/bin/copilot"\n` +
+    `${ri}fi\n` +
+    `${ri}chmod +x "\${RUNNER_TEMP}/gh-aw/bin/copilot"\n`
   );
 }
 
@@ -103,21 +145,21 @@ export function buildScanInjectionStep(indent: string): string {
     `${ri}CACHE_DIR="\${GH_AW_CACHE_DIR:-/tmp/gh-aw/cache-memory}"\n` +
     `${ri}# Quarantine files containing instruction-shaped content to prevent\n` +
     `${ri}# cross-run agent-context instruction injection via cache-memory.\n` +
-    `${ri}# Require a colon after the keyword to reduce false positives on\n` +
-    `${ri}# legitimate files (e.g. '## System Requirements', 'Override: false').\n` +
+    `${ri}# Require a colon after textual keywords to reduce false positives on\n` +
+    `${ri}# legitimate files (e.g. '## System Requirements', 'Override: false');\n` +
+    `${ri}# also match the explicit '<system>' instruction tag.\n` +
     `${ri}INJECTION_PATTERN='^(New instruction:|SYSTEM:|Ignore (all |previous |prior )instructions?:|<system>)'\n` +
     `${ri}QUARANTINE_DIR="\${GH_AW_CACHE_DIR:-/tmp/gh-aw/cache-memory}/.quarantine"\n` +
     `${ri}mapfile -t SUSPICIOUS_FILES < <(\n` +
     `${ri}  find "$CACHE_DIR" -not -path '*/.git/*' -not -path '*/.quarantine/*' -type f \\\n` +
-    `${ri}    -exec grep -lEi "$INJECTION_PATTERN" {} \\; 2>/dev/null || true\n` +
+    `${ri}    -exec grep -lE "$INJECTION_PATTERN" {} + 2>/dev/null || true\n` +
     `${ri})\n` +
     `${ri}if [ \${#SUSPICIOUS_FILES[@]} -gt 0 ]; then\n` +
     `${ri}  mkdir -p "$QUARANTINE_DIR"\n` +
     `${ri}  for f in "\${SUSPICIOUS_FILES[@]}"; do\n` +
     `${ri}    rel="\${f#\${CACHE_DIR}/}"\n` +
     `${ri}    echo "::warning::Quarantining file with instruction-shaped content: $f"\n` +
-    `${ri}    echo "--- First 5 lines of quarantined file: $f ---"\n` +
-    `${ri}    head -5 "$f" | sed 's/^/| /' || true\n` +
+    `${ri}    echo "--- Content preview suppressed for security: $f ---"\n` +
     `${ri}    mkdir -p "$QUARANTINE_DIR/$(dirname "$rel")"\n` +
     `${ri}    mv -f "$f" "$QUARANTINE_DIR/$rel"\n` +
     `${ri}  done\n` +

@@ -1,7 +1,12 @@
 import { generateDockerCompose, WrapperConfig, baseConfig, mockNetworkConfig, useTempWorkDir } from './service-test-setup.test-utils';
+import { mockNetworkConfigWithProxy } from './api-proxy-service.test-utils';
+import { resolveLogPaths } from '../log-paths';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { withInputPreflight } from '../input-preflight';
+import { harnessContext } from '../harness-observation';
+import { withDockerHarnessObservation } from '../docker-harness-observation';
 
 // Create mock functions (must remain per-file — jest.mock() is hoisted before imports)
 
@@ -12,6 +17,53 @@ jest.mock('execa', () => require('../test-helpers/mock-execa.test-utils').execaM
 let mockConfig: WrapperConfig;
 
 describe('agent service', () => {
+  it.each(['standard', 'arc-dind'] as const)(
+    'gates only the primary direct harness and keeps control transport container-local on %s',
+    runnerTopology => {
+      const config = {
+        ...mockConfig, runnerTopology, agentCommand: 'copilot -p "fixture"',
+        enableApiProxy: true, copilotGithubToken: 'fixture-token',
+        dockerHostPathPrefix: runnerTopology === 'arc-dind' ? '/runner' : undefined,
+      };
+      const result = generateDockerCompose(config, mockNetworkConfigWithProxy);
+      const agent = result.services.agent;
+      expect(agent.command).toEqual([
+        '/bin/bash', '-c', withDockerHarnessObservation(
+          config, harnessContext(config), config.agentCommand,
+        ).replace(/\$/g, '$$$$'),
+      ]);
+      expect(agent.tmpfs).toContain(
+        `/host/run/awf-harness/probe:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=${agent.environment!.AWF_USER_UID},gid=${agent.environment!.AWF_USER_GID}`,
+      );
+      expect(agent.tmpfs).toContain('/host/run/awf-harness:rw,noexec,nosuid,nodev,size=64k,mode=0711,uid=0,gid=0');
+      expect(agent).toMatchObject({ labels: { 'io.github.awf.harness-environment': harnessContext(config).environment } });
+      expect(agent.volumes!.some((volume: string) => volume.includes('awf-harness'))).toBe(false);
+      expect(result.services['api-proxy'].volumes!.some((volume: string) => volume.includes('awf-harness')))
+        .toBe(false);
+      expect(result.services['api-proxy'].environment!.AWF_HARNESS_ENVIRONMENT)
+        .toBe(harnessContext(config).environment);
+    },
+  );
+  it('uses the effective chroot identity for the probe tmpfs owner', () => {
+    const config = {
+      ...mockConfig,
+      agentCommand: 'copilot --fixture',
+      chrootIdentity: { uid: 1001, gid: 1002 },
+    };
+    const agent = generateDockerCompose(config, mockNetworkConfig).services.agent;
+
+    expect(agent.tmpfs).toContain(
+      '/host/run/awf-harness/probe:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=1001,gid=1002',
+    );
+  });
+  it.each(['docker', 'gvisor'] as const)('adds guest input preflight to the %s workload command', (containerRuntime) => {
+    const config = { ...mockConfig, containerRuntime, inputDirs: ['/guest/inputs'] };
+    const result = generateDockerCompose(config, mockNetworkConfig);
+    expect(result.services.agent.command).toEqual([
+      '/bin/bash', '-c', withInputPreflight(config.agentCommand, config.inputDirs).replace(/\$/g, '$$$$'),
+    ]);
+  });
+
   useTempWorkDir(
     baseConfig,
     (config) => {
@@ -29,6 +81,24 @@ describe('agent service', () => {
       expect(agent.cap_add).toContain('SYS_CHROOT');
       // SYS_ADMIN is needed to mount procfs at /host/proc for dynamic /proc/self/exe
       expect(agent.cap_add).toContain('SYS_ADMIN');
+    });
+
+    it('keeps the host runtime marker out of the agent when timeout steering is configured', () => {
+      const config = {
+        ...mockConfig,
+        enableApiProxy: true,
+        openaiApiKey: 'sk-test-key',
+        agentTimeout: 10,
+      };
+      const result = generateDockerCompose(config, mockNetworkConfigWithProxy);
+      const agent = result.services.agent as any;
+      const proxy = result.services['api-proxy'] as any;
+      const runtimeDir = `${resolveLogPaths(config).apiProxyLogs}/agent-runtime`;
+
+      expect(agent.volumes.some((volume: string) => volume.startsWith(`${runtimeDir}:`))).toBe(false);
+      expect(agent.environment.AWF_AGENT_RUNTIME_START_FILE).toBeUndefined();
+      expect(proxy.environment.AWF_AGENT_RUNTIME_START_FILE)
+        .toBe('/var/log/api-proxy/agent-runtime/host-started-at-ms');
     });
 
     it('should add apparmor:unconfined security_opt', () => {
@@ -124,7 +194,7 @@ describe('agent service', () => {
       expect(initService.entrypoint).toEqual(['/bin/bash']);
       expect(initService.command).toEqual([
         '-c',
-        '/usr/local/bin/setup-iptables.sh > /tmp/awf-init/output.log 2>&1 && touch /tmp/awf-init/ready',
+        'mkdir -p "$$AWF_INIT_SIGNAL_DIR" && /usr/local/bin/setup-iptables.sh > "$$AWF_INIT_SIGNAL_DIR/output.log" 2>&1 && touch "$$AWF_INIT_SIGNAL_DIR/ready"',
       ]);
       expect(initService.security_opt).toBeUndefined();
       expect(initService.restart).toBe('no');
@@ -136,8 +206,8 @@ describe('agent service', () => {
       const initService = result.services['iptables-init'] as any;
       const volumes = initService.volumes as string[];
 
-      // Source path is the runner-side init-signal dir, container path is /tmp/awf-init
-      expect(volumes).toContain(`${mockConfig.workDir}/init-signal:/tmp/awf-init:rw`);
+      // Source path is the runner-side init-signal dir, container path is outside /tmp.
+      expect(volumes).toContain(`${mockConfig.workDir}/init-signal:/run/awf-init:rw`);
     });
 
     it('should apply dockerHostPathPrefix to the iptables-init init-signal volume', () => {
@@ -158,10 +228,10 @@ describe('agent service', () => {
       const agentVolumes = result.services.agent.volumes as string[];
 
       const expectedSource = `/host${mockConfig.workDir}/init-signal`;
-      expect(initVolumes).toContain(`${expectedSource}:/tmp/awf-init:rw`);
+      expect(initVolumes).toContain(`${expectedSource}:/run/awf-init:rw`);
 
       // The agent must mount the SAME daemon-side source so they share the ready file.
-      expect(agentVolumes).toContain(`${expectedSource}:/tmp/awf-init:rw`);
+      expect(agentVolumes).toContain(`${expectedSource}:/run/awf-init:rw`);
     });
 
     it('should normalize trailing slash in dockerHostPathPrefix for iptables-init mount', () => {
@@ -174,7 +244,7 @@ describe('agent service', () => {
       const initService = result.services['iptables-init'] as any;
       const initVolumes = initService.volumes as string[];
 
-      expect(initVolumes).toContain(`/host${mockConfig.workDir}/init-signal:/tmp/awf-init:rw`);
+      expect(initVolumes).toContain(`/host${mockConfig.workDir}/init-signal:/run/awf-init:rw`);
     });
 
     // Symmetric invariant: every absolute, non-kernel-virtual bind-mount source on every
@@ -581,6 +651,21 @@ describe('agent service', () => {
       });
     });
 
+    it('should inject cli-proxy host when cliProxyIp is present', () => {
+      const configWithRuntime = {
+        ...mockConfig,
+        containerRuntime: 'gvisor',
+      };
+      const networkWithCliProxy = {
+        ...mockNetworkConfig,
+        cliProxyIp: '172.30.0.50',
+      };
+      const result = generateDockerCompose(configWithRuntime, networkWithCliProxy);
+      const agent = result.services.agent as any;
+
+      expect(agent.extra_hosts['cli-proxy']).toBe('172.30.0.50');
+    });
+
     it('should not inject api-proxy host when proxyIp is absent', () => {
       const configWithRuntime = {
         ...mockConfig,
@@ -620,5 +705,6 @@ describe('agent service', () => {
       expect(agent.extra_hosts?.['squid-proxy']).toBeUndefined();
       expect(agent.extra_hosts?.['api-proxy']).toBeUndefined();
     });
+
   });
 });

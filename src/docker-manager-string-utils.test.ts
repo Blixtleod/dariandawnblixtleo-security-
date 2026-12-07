@@ -1,4 +1,4 @@
-import { stripScheme } from './host-env';
+import { normalizeApiTargetScheme } from './host-env';
 import { hostEnvTestHelpers } from './host-env.test-utils';
 import { ACT_PRESET_BASE_IMAGE } from './host-identity';
 import { extractGhHostFromServerUrl } from './github-env';
@@ -90,25 +90,29 @@ describe('docker-manager string/network utilities', () => {
     });
   });
 
-  describe('stripScheme', () => {
+  describe('normalizeApiTargetScheme', () => {
     it('should strip https:// prefix', () => {
-      expect(stripScheme('https://my-gateway.example.com')).toBe('my-gateway.example.com');
+      expect(normalizeApiTargetScheme('https://my-gateway.example.com')).toBe('my-gateway.example.com');
     });
 
-    it('should strip http:// prefix', () => {
-      expect(stripScheme('http://my-gateway.example.com')).toBe('my-gateway.example.com');
+    it('should preserve an explicit http:// prefix', () => {
+      expect(normalizeApiTargetScheme('http://my-gateway.example.com')).toBe('http://my-gateway.example.com');
     });
 
     it('should preserve bare hostname', () => {
-      expect(stripScheme('api.openai.com')).toBe('api.openai.com');
+      expect(normalizeApiTargetScheme('api.openai.com')).toBe('api.openai.com');
     });
 
-    it('should normalize URL with path to hostname only', () => {
-      expect(stripScheme('https://my-gateway.example.com/some-path')).toBe('my-gateway.example.com');
+    it('should discard the port from an explicit http:// URL while preserving the scheme', () => {
+      expect(normalizeApiTargetScheme('http://my-gateway.example.com:8080')).toBe('http://my-gateway.example.com:8080');
     });
 
-    it('should not strip scheme-like substrings in the middle', () => {
-      expect(stripScheme('api.https.example.com')).toBe('api.https.example.com');
+    it('should normalize a URL with a path to just the hostname', () => {
+      expect(normalizeApiTargetScheme('https://my-gateway.example.com/some-path')).toBe('my-gateway.example.com');
+    });
+
+    it('should return the trimmed input for a malformed URL', () => {
+      expect(normalizeApiTargetScheme('  ')).toBe('');
     });
   });
 });

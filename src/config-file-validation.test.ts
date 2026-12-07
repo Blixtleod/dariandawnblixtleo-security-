@@ -1,6 +1,56 @@
 import { validateAwfFileConfig } from './config-file';
 
 describe('validateAwfFileConfig', () => {
+  describe('Databricks OIDC', () => {
+    const auth = {
+      type: 'github-oidc',
+      provider: 'databricks',
+      databricksHost: 'https://workspace.cloud.databricks.com',
+      oidcAudience: 'workspace-audience',
+    };
+
+    it('accepts workspace origins with optional client ID', () => {
+      expect(validateAwfFileConfig({ apiProxy: { auth } })).toEqual([]);
+      expect(validateAwfFileConfig({
+        apiProxy: { auth: { ...auth, databricksHost: `${auth.databricksHost}:8443/`, databricksClientId: 'client' } },
+      })).toEqual([]);
+    });
+
+    it.each(['databricksHost', 'oidcAudience'])('requires %s', (key) => {
+      const missing = { ...auth } as Record<string, string>;
+      delete missing[key];
+      expect(validateAwfFileConfig({ apiProxy: { auth: missing } })).not.toEqual([]);
+    });
+
+    it.each(['', ' ', '\t\n'])('rejects empty audience %j', (oidcAudience) => {
+      expect(validateAwfFileConfig({ apiProxy: { auth: { ...auth, oidcAudience } } })).not.toEqual([]);
+    });
+
+    it.each([
+      'http://workspace.cloud.databricks.com',
+      '******workspace.cloud.databricks.com',
+      'https://workspace.cloud.databricks.com/serving-endpoints',
+      'https://workspace.cloud.databricks.com?query',
+      'https://workspace.cloud.databricks.com#fragment',
+      'https://workspace.cloud.databricks.com:65536',
+      'https://workspace.cloud.databricks.com:0',
+      ' https://workspace.cloud.databricks.com',
+      'https://workspace.cloud.databricks.com\n',
+      'https://workspace.cloud.databricks.com\\evil',
+    ])('rejects invalid workspace origin %j', (databricksHost) => {
+      expect(validateAwfFileConfig({ apiProxy: { auth: { ...auth, databricksHost } } })).not.toEqual([]);
+    });
+  });
+
+  it.each(['openai', 'anthropic'])('validates HTTP auth schemes for %s', (provider) => {
+    for (const authScheme of ['Bearer', 'Basic', 'custom-token', "!#$%&'*+.^_`|~012Az-"]) {
+      expect(validateAwfFileConfig({ apiProxy: { targets: { [provider]: { authScheme } } } })).toEqual([]);
+    }
+    for (const authScheme of ['', 'Bearer ', 'two tokens', 'Bearer\n', 'Bearer\r\nInjected:', 'bëarer', 'scheme:']) {
+      expect(validateAwfFileConfig({ apiProxy: { targets: { [provider]: { authScheme } } } })).not.toEqual([]);
+    }
+  });
+
   it('accepts valid nested config sections', () => {
     const errors = validateAwfFileConfig({
       network: { allowDomains: ['github.com'] },
@@ -9,6 +59,62 @@ describe('validateAwfFileConfig', () => {
     });
 
     expect(errors).toEqual([]);
+  });
+
+  it('validates the versioned provider-scoped pricing catalog contract', () => {
+    const validCatalog = {
+      schemaVersion: 1,
+      unit: 'USD_PER_1M_TOKENS',
+      catalogId: 'github/gh-aw/model-pricing',
+      version: 'sha256:catalog-v1',
+      providers: {
+        copilot: {
+          models: {
+            'gpt-6.1-sol': {
+              input: 10,
+              output: 50,
+              cachedInput: 1,
+              cacheWrite: null,
+              reasoning: 50,
+              longContext: {
+                threshold: 100000,
+                input: 20,
+                output: 100,
+                cachedInput: 2,
+                cacheWrite: 25,
+                reasoning: 100,
+              },
+            },
+          },
+        },
+      },
+    };
+    expect(validateAwfFileConfig({ apiProxy: { modelPricingCatalog: validCatalog } })).toEqual([]);
+    expect(validateAwfFileConfig({
+      apiProxy: {
+        modelPricingCatalog: {
+          ...validCatalog,
+          providers: {
+            copilot: {
+              models: {
+                'gpt-6.1-sol': {
+                  ...validCatalog.providers.copilot.models['gpt-6.1-sol'],
+                  longContext: { threshold: 100000, input: 20 },
+                },
+              },
+            },
+          },
+        },
+      },
+    })).not.toEqual([]);
+    expect(validateAwfFileConfig({
+      apiProxy: {
+        modelPricingCatalog: {
+          ...validCatalog,
+          unit: 'USD_PER_TOKEN',
+        },
+      },
+    })).not.toEqual([]);
   });
 
   it('reports unknown keys and invalid value types', () => {
@@ -76,6 +182,15 @@ describe('validateAwfFileConfig', () => {
     expect(errors).toContain('config.apiProxy.enableOpenCode is not supported');
   });
 
+  it('accepts string apiProxy.caCert', () => {
+    expect(validateAwfFileConfig({ apiProxy: { caCert: '/path/to/api-proxy-ca.crt' } })).toEqual([]);
+  });
+
+  it('rejects non-string apiProxy.caCert', () => {
+    const errors = validateAwfFileConfig({ apiProxy: { caCert: 456 } });
+    expect(errors).toContain('config.apiProxy.caCert must be a string');
+  });
+
   it('accepts boolean apiProxy.enableTokenSteering', () => {
     expect(validateAwfFileConfig({ apiProxy: { enableTokenSteering: true } })).toEqual([]);
     expect(validateAwfFileConfig({ apiProxy: { enableTokenSteering: false } })).toEqual([]);
@@ -84,6 +199,41 @@ describe('validateAwfFileConfig', () => {
   it('rejects non-boolean apiProxy.enableTokenSteering', () => {
     const errors = validateAwfFileConfig({ apiProxy: { enableTokenSteering: 'yes' } });
     expect(errors).toContain('config.apiProxy.enableTokenSteering must be a boolean');
+  });
+
+  it('accepts boolean apiProxy.steering.budget', () => {
+    expect(validateAwfFileConfig({ apiProxy: { steering: { budget: true } } })).toEqual([]);
+    expect(validateAwfFileConfig({ apiProxy: { steering: { budget: false } } })).toEqual([]);
+    expect(validateAwfFileConfig({ apiProxy: { steering: {} } })).toEqual([]);
+  });
+
+  it('accepts an independent advisory deadline and rejects invalid timestamps', () => {
+    expect(validateAwfFileConfig({ apiProxy: { steering: { deadlineMs: 1_700_000_000_000 } } })).toEqual([]);
+    for (const deadlineMs of [0, -1, 1.5, '1700000000000', Number.MAX_SAFE_INTEGER + 1]) {
+      expect(validateAwfFileConfig({ apiProxy: { steering: { deadlineMs } } })).not.toEqual([]);
+    }
+  });
+
+  it('rejects non-boolean apiProxy.steering.budget', () => {
+    expect(validateAwfFileConfig({ apiProxy: { steering: { budget: 'yes' } } })).not.toEqual([]);
+  });
+
+  it('rejects unknown keys under apiProxy.steering', () => {
+    expect(validateAwfFileConfig({ apiProxy: { steering: { budget: true, tokens: true } } })).not.toEqual([]);
+  });
+
+  it('accepts matching apiProxy.enableTokenSteering and apiProxy.steering.budget', () => {
+    expect(validateAwfFileConfig({ apiProxy: { enableTokenSteering: true, steering: { budget: true } } })).toEqual([]);
+    expect(validateAwfFileConfig({ apiProxy: { enableTokenSteering: false, steering: { budget: false } } })).toEqual([]);
+  });
+
+  it('rejects conflicting apiProxy.enableTokenSteering and apiProxy.steering.budget', () => {
+    const expected =
+      'config.apiProxy.enableTokenSteering is an alias for config.apiProxy.steering.budget and must not be set to a different value';
+    expect(validateAwfFileConfig({ apiProxy: { enableTokenSteering: true, steering: { budget: false } } }))
+      .toContain(expected);
+    expect(validateAwfFileConfig({ apiProxy: { enableTokenSteering: false, steering: { budget: true } } }))
+      .toContain(expected);
   });
 
   it('accepts boolean apiProxy.anthropicAutoCache', () => {
@@ -106,10 +256,9 @@ describe('validateAwfFileConfig', () => {
     expect(errors).toContain('config.apiProxy.anthropicCacheTailTtl must be one of: 5m, 1h');
   });
 
-  it('validates effective-token guard fields in apiProxy', () => {
+  it('validates AI-credit and model multiplier fields in apiProxy', () => {
     expect(validateAwfFileConfig({
       apiProxy: {
-        maxEffectiveTokens: 5000,
         maxAiCredits: 1.5,
         modelMultipliers: { 'gpt-4o': 2, 'claude-sonnet-4': 1.5 },
         defaultModelMultiplier: 27,
@@ -117,15 +266,34 @@ describe('validateAwfFileConfig', () => {
       },
     })).toEqual([]);
 
-    expect(validateAwfFileConfig({ apiProxy: { maxEffectiveTokens: 0 } }))
-      .toContain('config.apiProxy.maxEffectiveTokens must be a positive integer');
-    expect(validateAwfFileConfig({ apiProxy: { maxAiCredits: 0 } }))
-      .toContain('config.apiProxy.maxAiCredits must be > 0');
+    expect(validateAwfFileConfig({ apiProxy: { maxEffectiveTokens: 0 } })).not.toEqual([]);
     expect(validateAwfFileConfig({ apiProxy: { modelMultipliers: { 'gpt-4o': 0 } } }))
       .toContain('config.apiProxy.modelMultipliers.gpt-4o must be > 0');
     expect(validateAwfFileConfig({ apiProxy: { defaultModelMultiplier: 0 } }))
       .toContain('config.apiProxy.defaultModelMultiplier must be > 0');
   });
+
+  it.each([-1, 0, 0.5, 10000, 10001])('accepts apiProxy.maxAiCredits of %s', (maxAiCredits) => {
+    expect(validateAwfFileConfig({ apiProxy: { maxAiCredits } })).toEqual([]);
+  });
+
+  it.each(['20K', '100M', '20k', '100m', ' 20K '])(
+    'accepts apiProxy.maxAiCredits suffix %s',
+    (maxAiCredits) => {
+      expect(validateAwfFileConfig({ apiProxy: { maxAiCredits } })).toEqual([]);
+    },
+  );
+
+  it.each([-2, -0.5, '0', '-1', null, true])('rejects invalid apiProxy.maxAiCredits of %s', (maxAiCredits) => {
+    expect(validateAwfFileConfig({ apiProxy: { maxAiCredits } })).not.toEqual([]);
+  });
+
+  it.each(['20KK', '20.5K', '0K', '-2K', '10000000000000000M'])(
+    'rejects invalid apiProxy.maxAiCredits suffix %s',
+    (maxAiCredits) => {
+      expect(validateAwfFileConfig({ apiProxy: { maxAiCredits } })).not.toEqual([]);
+    },
+  );
 
   it('validates maxModelMultiplierCap in apiProxy', () => {
     expect(validateAwfFileConfig({ apiProxy: { maxModelMultiplierCap: 4 } })).toEqual([]);
@@ -162,6 +330,130 @@ describe('validateAwfFileConfig', () => {
       .toContain('config.apiProxy.modelRouter.providerType must be a string');
     expect(validateAwfFileConfig({ apiProxy: { modelRouter: { baseUrl: 456 } } }))
       .toContain('config.apiProxy.modelRouter.baseUrl must be a string');
+  });
+
+  it('validates closed apiProxy.routing fields', () => {
+    const valid = {
+      candidateModels: ['gpt-5.6-luna'],
+      objective: { goal: 'cost', mode: 'auto' },
+      task: { conversationFile: '/tmp/gh-aw/conversation.json' },
+    };
+
+    expect(validateAwfFileConfig({ experimental: { modelRouting: true }, apiProxy: { routing: valid } })).toEqual([]);
+    expect(validateAwfFileConfig({
+      experimental: { modelRouting: true },
+      apiProxy: { routing: { ...valid, provider: 'anthropic' } },
+    })).toEqual([]);
+    expect(validateAwfFileConfig({
+      experimental: { modelRouting: true },
+      apiProxy: { routing: { ...valid, provider: 'gemini' } },
+    })).toContain('config.apiProxy.routing.provider must be one of: copilot, openai, anthropic');
+    for (const goal of ['quality', 'cost-speed']) {
+      expect(validateAwfFileConfig({
+        experimental: { modelRouting: true },
+        apiProxy: { routing: { ...valid, objective: { ...valid.objective, goal } } },
+      })).toContain('config.apiProxy.routing.objective.goal must be one of: cost');
+    }
+    for (const mode of ['auto', 'economy', 'balanced', 'robust']) {
+      expect(validateAwfFileConfig({
+        experimental: { modelRouting: true },
+        apiProxy: { routing: { ...valid, objective: { goal: 'cost', mode } } },
+      })).toEqual([]);
+      expect(validateAwfFileConfig({
+        experimental: { modelRouting: true },
+        apiProxy: { routing: { ...valid, objective: { goal: 'cost-speed', mode } } },
+      })).toContain('config.apiProxy.routing.objective.goal must be one of: cost');
+    }
+    expect(validateAwfFileConfig({
+      experimental: { modelRouting: true },
+      apiProxy: { routing: { ...valid, objective: { ...valid.objective, mode: 'fast' } } },
+    })).toContain(
+      'config.apiProxy.routing.objective.mode must be one of: economy, balanced, robust, auto',
+    );
+    expect(validateAwfFileConfig({
+      experimental: { modelRouting: true },
+      apiProxy: { routing: { ...valid, unexpected: true } },
+    })).toContain('config.apiProxy.routing.unexpected is not supported');
+    expect(validateAwfFileConfig({
+      experimental: { modelRouting: true },
+      apiProxy: { routing: { ...valid, candidateModels: [] } },
+    })).toContain('config.apiProxy.routing.candidateModels must NOT have fewer than 1 items');
+    const validateEndpoints = (endpoints: unknown) => validateAwfFileConfig({
+      experimental: { modelRouting: true }, apiProxy: { routing: { ...valid, endpoints } },
+    });
+    for (const endpoints of [
+      ['/responses'],
+      ['/v1/messages'],
+      ['/responses', '/chat/completions'],
+      ['/v1/messages', '/responses', '/chat/completions'],
+    ]) {
+      expect(validateEndpoints(endpoints)).toEqual([]);
+    }
+    for (const endpoints of [
+      [],
+      ['/responses', '/responses'],
+      ['/v1/decisions'],
+      ['responses'],
+      [123],
+      '/responses',
+      null,
+    ]) {
+      expect(validateEndpoints(endpoints)).not.toEqual([]);
+    }
+    const validateSupportedEfforts = (supportedEfforts: unknown) => validateAwfFileConfig({
+      experimental: { modelRouting: true }, apiProxy: { routing: { ...valid, supportedEfforts } },
+    });
+    for (const supportedEfforts of [
+      ['low', 'medium', 'high'],
+      ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      ['high'],
+    ]) {
+      expect(validateSupportedEfforts(supportedEfforts)).toEqual([]);
+    }
+    for (const supportedEfforts of [
+      [],
+      ['low', 'low'],
+      ['ultra'],
+      ['LOW'],
+      [' low '],
+      [123],
+      'medium',
+      null,
+    ]) {
+      expect(validateSupportedEfforts(supportedEfforts)).not.toEqual([]);
+    }
+    const validateAllowNoEffort = (allowNoEffort: unknown) => validateAwfFileConfig({
+      experimental: { modelRouting: true }, apiProxy: { routing: { ...valid, allowNoEffort } },
+    });
+    expect(validateAllowNoEffort(true)).toEqual([]);
+    expect(validateAllowNoEffort(false)).toEqual([]);
+    for (const allowNoEffort of ['true', 'false', 1, 0, null]) {
+      expect(validateAllowNoEffort(allowNoEffort)).toContain('config.apiProxy.routing.allowNoEffort must be a boolean');
+    }
+    const validateK = (topK: unknown) => validateAwfFileConfig({
+      experimental: { modelRouting: true }, apiProxy: { routing: { ...valid, topK } },
+    });
+    for (const k of [1, 3, 32]) expect(validateK(k)).toEqual([]);
+    for (const k of [0, -1, 33, 1.5, '3', null, true]) expect(validateK(k)).not.toEqual([]);
+    const validateSummary = (adaptiveSummaryFile: unknown) => validateAwfFileConfig({
+      experimental: { modelRouting: true }, apiProxy: { routing: { ...valid, adaptiveSummaryFile } },
+    });
+    expect(validateSummary('/runner/temp/gh-aw/adaptive-summary.json')).toEqual([]);
+    for (const value of ['', 3, null, true, ['/a']]) expect(validateSummary(value)).not.toEqual([]);
+    expect(validateAwfFileConfig({
+      experimental: { modelRouting: true }, apiProxy: { routing: { ...valid, topK: 3, excludedModels: ['openai/model-a'] } },
+    })).toContain('config.apiProxy.routing.excludedModels is not supported');
+    for (const experimental of [undefined, { modelRouting: false }, {}]) {
+      expect(validateAwfFileConfig({ experimental, apiProxy: { routing: valid } }))
+        .toContain('config.apiProxy.routing requires experimental.modelRouting: true');
+    }
+    expect(validateAwfFileConfig({ experimental: { modelRouting: true } })).toEqual([]);
+    expect(validateAwfFileConfig({ experimental: { modelRouting: false } })).toEqual([]);
+    expect(validateAwfFileConfig({})).toEqual([]);
+    expect(validateAwfFileConfig({ experimental: { modelRouting: 'yes' } }))
+      .toContain('config.experimental.modelRouting must be a boolean');
+    expect(validateAwfFileConfig({ experimental: { unknown: true } }))
+      .toContain('config.experimental.unknown is not supported');
   });
 
   it('rejects non-object apiProxy.targets', () => {
@@ -562,9 +854,26 @@ describe('validateAwfFileConfig', () => {
     expect(errors).toContain('config.rateLimiting.bytesPerMinute must be a positive integer');
   });
 
+  it('rejects non-positive GitHub API point budgets', () => {
+    const errors = validateAwfFileConfig({
+      rateLimiting: { maxGithubApiPointsRest: 0, maxGithubApiPointsGraphql: -1 },
+    });
+    expect(errors).toContain('config.rateLimiting.maxGithubApiPointsRest must be a positive integer');
+    expect(errors).toContain('config.rateLimiting.maxGithubApiPointsGraphql must be a positive integer');
+  });
+
+  it('rejects a non-positive enclave tool-call cap', () => {
+    const errors = validateAwfFileConfig({ rateLimiting: { maxNumToolCalls: 0 } });
+    expect(errors).toContain('config.rateLimiting.maxNumToolCalls must be a positive integer');
+    expect(validateAwfFileConfig({ rateLimiting: { maxNumToolCalls: 10 } })).toEqual([]);
+  });
+
   it('accepts valid rateLimiting values', () => {
     const errors = validateAwfFileConfig({
-      rateLimiting: { enabled: true, requestsPerMinute: 60, requestsPerHour: 3600, bytesPerMinute: 1048576 },
+      rateLimiting: {
+        enabled: true, requestsPerMinute: 60, requestsPerHour: 3600, bytesPerMinute: 1048576,
+        maxGithubApiPointsRest: 2000, maxGithubApiPointsGraphql: 2000,
+      },
     });
     expect(errors).toEqual([]);
   });

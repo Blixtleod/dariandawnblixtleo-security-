@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!openapi.yaml
+!go.mod
+!go.sum
+!*.go
+*_test.go
+!routing/
+!routing/cost-economy.json
+!routing/cost-balanced.json
+!routing/cost-robust.json
+!trust/
+!trust/**

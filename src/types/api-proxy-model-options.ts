@@ -4,19 +4,42 @@
 
 export interface ApiProxyModelOptions {
   /**
-   * Model fallback policy for unresolved model selections in the API proxy.
+   * Automatic same-provider coding-tier runtime recovery policy for the API proxy.
    *
-   * When enabled, if direct model selection and alias resolution both fail,
-   * the proxy selects a "middle-power" model (median by capability tier) from
-   * available provider models as a safety fallback.
+   * When enabled (and no explicit `fallbackModels` chain is configured), retired
+   * or unavailable concrete models recover automatically using AWF's shared
+   * coding-tier ranking. Legacy `strategy` values such as `'middle_power'` are
+   * accepted as a deprecated no-op with a startup warning.
    *
-   * @default { enabled: true, strategy: 'middle_power' }
+   * @default { enabled: true, excludeEngines: [] }
    */
   modelFallback?: {
     enabled?: boolean;
+    /** @deprecated Accepted as a no-op for backward compatibility; runtime recovery uses coding-tier order. */
     strategy?: 'middle_power';
     excludeEngines?: string[];
   };
+
+  /**
+   * Ordered list of concrete model IDs the API proxy retries with when the
+   * requested model fails with a model-specific error.
+   *
+   * Eligible failures: upstream 5xx, a connection error/timeout before any
+   * response, or a 400/404 reporting the model as unsupported, not found, or
+   * not accessible. 401, 403, and 429 never trigger a fallback. The proxy
+   * rewrites the request model and records the model actually used in
+   * token-usage logs (`model` plus a `model_fallback` object).
+   *
+   * Entries qualified with another configured provider (`openai/…`,
+   * `anthropic/…`, `copilot/…`) switch the upstream provider too, translating
+   * the request and response protocol so the agent's live session continues.
+   *
+   * - Config: `apiProxy.fallbackModels`
+   * - Environment variable: `AWF_FALLBACK_MODELS` (JSON array, internal)
+   *
+   * @example ['openai/gpt-5.4', 'anthropic/claude-sonnet-4.6']
+   */
+  fallbackModels?: string[];
 
   /**
    * Model alias map for the API proxy sidecar

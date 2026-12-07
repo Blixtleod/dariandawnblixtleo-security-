@@ -7,12 +7,16 @@ description: >
 on:
   schedule: daily on weekdays
 permissions:
+  copilot-requests: write
   contents: read
   pull-requests: read
   issues: read
 engine: copilot
 strict: true
 timeout-minutes: 20
+sandbox:
+  agent:
+    id: awf
 network:
   allowed:
     - defaults
@@ -20,9 +24,9 @@ network:
     - github
 tools:
   github:
-    mode: gh-proxy
     toolsets: [default, pull_requests]
-  cache-memory: true
+  repo-memory:
+    branch-name: memory/schema-sync
   bash: ["*"]
   edit:
 safe-outputs:
@@ -53,13 +57,14 @@ These source files drive schema and spec content:
 
 ### 1. Load last-processed commit
 
-Read `/tmp/gh-aw/cache-memory/schema-sync-state.json`. It stores:
+Read `/tmp/gh-aw/repo-memory/default/schema-sync-state.json`. It stores:
 ```json
 { "last_commit_sha": "<sha>", "updated": "YYYY-MM-DD-HH-MM-SS" }
 ```
 
 - If the file exists, use `last_commit_sha` as the starting point.
 - If the file does NOT exist (first run), use commits from the **last 7 days**.
+  This is an expected cold start; do not report it with `missing_data`.
 
 ### 2. Fetch relevant commits
 
@@ -68,7 +73,9 @@ the starting point. Filter to commits that modify any of the source files listed
 in the mapping table above.
 
 If no relevant commits are found, write the current HEAD SHA to
-`/tmp/gh-aw/cache-memory/schema-sync-state.json` and use the `noop` safe output.
+`/tmp/gh-aw/repo-memory/default/schema-sync-state.json` and directly invoke the
+`safeoutputs.noop` MCP tool with a concise summary. Do not simulate this safe
+output with `bash`, `printf`, or a final text response.
 
 ### 3. Analyze changes
 
@@ -96,11 +103,12 @@ If any files were updated, use the `create-pull-request` safe output with:
 - Branch: `docs/schema-sync-<date>` where date is `YYYY-MM-DD`
 
 If no schema/spec updates are needed (source changes didn't affect the contract),
-use the `noop` safe output.
+directly invoke the `safeoutputs.noop` MCP tool with a concise summary. Do not
+simulate this safe output with `bash`, `printf`, or a final text response.
 
 ### 6. Save state
 
-Write the HEAD commit SHA to `/tmp/gh-aw/cache-memory/schema-sync-state.json`
+Write the HEAD commit SHA to `/tmp/gh-aw/repo-memory/default/schema-sync-state.json`
 using filesystem-safe timestamp format `YYYY-MM-DD-HH-MM-SS` (no colons, no `T`, no `Z`):
 ```json
 { "last_commit_sha": "<HEAD SHA>", "updated": "YYYY-MM-DD-HH-MM-SS" }

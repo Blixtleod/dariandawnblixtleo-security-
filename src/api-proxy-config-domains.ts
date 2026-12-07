@@ -1,3 +1,6 @@
+import { validateAndSanitizeHostAccessPort } from './squid/validation';
+import type { OtlpEndpoint } from './types/squid';
+
 /**
  * Extracts GHEC domains from GITHUB_SERVER_URL and GITHUB_API_URL environment variables.
  * When GITHUB_SERVER_URL points to a GHEC tenant (*.ghe.com), returns the tenant hostname,
@@ -97,6 +100,78 @@ function extractGhesDomainsFromEngineApiTarget(
   return domains;
 }
 
+/** OTEL environment variables that carry an OTLP collector endpoint URL. */
+const OTLP_ENDPOINT_ENV_VARS = [
+  'OTEL_EXPORTER_OTLP_ENDPOINT',
+  'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
+  'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT',
+  'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT',
+] as const;
+
+export function resolveOtlpEndpointEnv(
+  additionalEnv: Record<string, string | undefined> = {},
+  envFileEnv: Record<string, string | undefined> = {},
+  hostEnv: Record<string, string | undefined> = process.env
+): Record<string, string | undefined> {
+  return Object.fromEntries(OTLP_ENDPOINT_ENV_VARS.map(name => {
+    // eslint-disable-next-line security/detect-object-injection -- name comes only from the fixed OTLP_ENDPOINT_ENV_VARS literal list.
+    return [name, additionalEnv[name] ?? envFileEnv[name] ?? hostEnv[name]];
+  }));
+}
+
+/**
+ * Extracts exact OTLP collector host and port pairs from the OpenTelemetry exporter
+ * endpoint variables. Only HTTP(S) URLs are recognized.
+ *
+ * @param env - Environment variables (defaults to process.env)
+ * @returns De-duplicated endpoint host, port, and protocol tuples
+ */
+export function extractOtlpEndpointsFromEnv(
+  env: Record<string, string | undefined> = process.env
+): OtlpEndpoint[] {
+  const endpoints: OtlpEndpoint[] = [];
+
+  for (const varName of OTLP_ENDPOINT_ENV_VARS) {
+    // eslint-disable-next-line security/detect-object-injection -- varName is from the fixed OTLP_ENDPOINT_ENV_VARS literal list above, not user input.
+    const rawValue = env[varName]?.trim();
+    if (!rawValue) continue;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawValue);
+    } catch {
+      // Invalid URL — skip; downstream validation will surface a clear error if needed.
+      continue;
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      // Only http(s) OTLP/HTTP exporters route through Squid; gRPC (typically a bare
+      // host:port with no recognizable scheme) is not proxy-aware and is out of scope here.
+      continue;
+    }
+
+    const protocol = parsed.protocol.slice(0, -1) as OtlpEndpoint['protocol'];
+    const port = Number(parsed.port || (protocol === 'https' ? 443 : 80));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      continue;
+    }
+    try {
+      validateAndSanitizeHostAccessPort(String(port));
+    } catch {
+      // Never let an environment-provided endpoint make a dangerous port safe.
+      continue;
+    }
+
+    if (!endpoints.some(endpoint =>
+      endpoint.hostname === parsed.hostname && endpoint.port === port && endpoint.protocol === protocol
+    )) {
+      endpoints.push({ hostname: parsed.hostname, port, protocol });
+    }
+  }
+
+  return endpoints;
+}
+
 /**
  * Resolves API target values from CLI options and environment variables, and merges them
  * into the allowed domains list. Also ensures each target is present as an explicit URL entry
@@ -105,50 +180,74 @@ function extractGhesDomainsFromEngineApiTarget(
  * @param allowedDomains - The current list of allowed domains (mutated in place)
  * @param env - Environment variables (defaults to process.env)
  * @param debug - Optional debug logging function
+ * @param sensitiveAllowedDomains - Optional separate array for sensitive (secret-derived) domains.
+ *   When provided, domains derived from `OPENAI_ENDPOINT_OVERRIDE` are pushed here instead of
+ *   into `allowedDomains` so they are never logged or included in audit artifacts.
+ * @param openaiEndpointOverride - Optional pre-resolved value of OPENAI_ENDPOINT_OVERRIDE,
+ *   already read from all config sources (additionalEnv, envFile, process.env). When provided,
+ *   it takes precedence over `env['OPENAI_ENDPOINT_OVERRIDE']` so that overrides supplied via
+ *   `--env` or `--env-file` are honoured by allowlist expansion as well as sidecar routing.
  * @returns The updated allowedDomains array (same reference, mutated)
  */
 export function resolveApiTargetsToAllowedDomains(
   options: {
     copilotApiTarget?: string;
+    /** Secret-backed OpenAI endpoint, which takes precedence over every other target source. */
+    openaiBaseUrl?: string;
     openaiApiTarget?: string;
     anthropicApiTarget?: string;
     geminiApiTarget?: string;
     vertexApiTarget?: string;
+    enableApiProxy?: boolean;
   },
   allowedDomains: string[],
   env: Record<string, string | undefined> = process.env,
-  debug: (msg: string) => void = () => {}
+  debug: (msg: string) => void = () => {},
+  sensitiveAllowedDomains?: string[],
+  openaiEndpointOverride?: string,
 ): string[] {
-  const apiTargets: string[] = [];
+  const apiTargets: Array<{ value: string; sensitive?: boolean }> = [];
 
   if (options.copilotApiTarget) {
-    apiTargets.push(options.copilotApiTarget);
+    apiTargets.push({ value: options.copilotApiTarget });
   } else if (env['COPILOT_API_TARGET']) {
-    apiTargets.push(env['COPILOT_API_TARGET']);
+    apiTargets.push({ value: env['COPILOT_API_TARGET'] });
   }
 
-  if (options.openaiApiTarget) {
-    apiTargets.push(options.openaiApiTarget);
+  if (options.openaiBaseUrl) {
+    apiTargets.push({ value: options.openaiBaseUrl, sensitive: true });
+  } else if (options.openaiApiTarget) {
+    apiTargets.push({ value: options.openaiApiTarget });
   } else if (env['OPENAI_API_TARGET']) {
-    apiTargets.push(env['OPENAI_API_TARGET']);
+    apiTargets.push({ value: env['OPENAI_API_TARGET'] });
+  } else {
+    // Prefer the pre-resolved override (from additionalEnv / envFile / process.env),
+    // falling back to the raw env lookup for backward-compat callers that don't pass it.
+    const endpointOverride = openaiEndpointOverride ?? env['OPENAI_ENDPOINT_OVERRIDE'];
+    if (endpointOverride) {
+      apiTargets.push({ value: endpointOverride, sensitive: true });
+    }
   }
 
   if (options.anthropicApiTarget) {
-    apiTargets.push(options.anthropicApiTarget);
+    apiTargets.push({ value: options.anthropicApiTarget });
   } else if (env['ANTHROPIC_API_TARGET']) {
-    apiTargets.push(env['ANTHROPIC_API_TARGET']);
+    apiTargets.push({ value: env['ANTHROPIC_API_TARGET'] });
   }
 
   if (options.geminiApiTarget) {
-    apiTargets.push(options.geminiApiTarget);
+    apiTargets.push({ value: options.geminiApiTarget });
   } else if (env['GEMINI_API_TARGET']) {
-    apiTargets.push(env['GEMINI_API_TARGET']);
+    apiTargets.push({ value: env['GEMINI_API_TARGET'] });
   }
 
   if (options.vertexApiTarget) {
-    apiTargets.push(options.vertexApiTarget);
+    apiTargets.push({ value: options.vertexApiTarget });
   } else if (env['VERTEX_API_TARGET']) {
-    apiTargets.push(env['VERTEX_API_TARGET']);
+    apiTargets.push({ value: env['VERTEX_API_TARGET'] });
+  }
+  if (options.enableApiProxy && env['FOUNDRY_API_TARGET']) {
+    apiTargets.push({ value: env['FOUNDRY_API_TARGET'] });
   }
 
   // Auto-populate GHEC domains when GITHUB_SERVER_URL points to a *.ghe.com tenant
@@ -176,10 +275,12 @@ export function resolveApiTargetsToAllowedDomains(
   // Merge API target values into the allowedDomains list so that later checks/logs about
   // "no allowed domains" see the final, expanded allowlist.
   // API targets may be provided as full URLs; only the hostname is relevant to Squid allowlisting.
+  type NormalizedApiTarget = { hostname: string; scheme: 'http' | 'https'; sensitive?: boolean };
   const normalizedApiTargets = apiTargets
-    .map((t) => (typeof t === 'string' ? t.trim() : ''))
-    .filter((t) => t.length > 0)
-    .map((raw) => {
+    .map(({ value, sensitive }) => ({ value: (typeof value === 'string' ? value.trim() : ''), sensitive }))
+    .filter(({ value }) => value.length > 0)
+    .flatMap(({ value, sensitive }): NormalizedApiTarget[] => {
+      const raw = value;
       const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(raw);
       const candidate = hasScheme ? raw : `https://${raw}`;
 
@@ -189,22 +290,35 @@ export function resolveApiTargetsToAllowedDomains(
       } catch {
         // Let domain-validation surface a clear error later.
       }
-      if (!hostname) return null;
+      if (!hostname) return [];
 
       const scheme: 'http' | 'https' = /^http:\/\//i.test(raw) ? 'http' : 'https';
-      return { hostname, scheme } as const;
-    })
-    .filter((t): t is { hostname: string; scheme: 'http' | 'https' } => t !== null);
+      return [{ hostname, scheme, sensitive }];
+    });
 
   if (normalizedApiTargets.length > 0) {
-    for (const { hostname, scheme } of normalizedApiTargets) {
+    for (const { hostname, scheme, sensitive } of normalizedApiTargets) {
       const urlEntry = `${scheme}://${hostname}`;
-      if (!allowedDomains.includes(urlEntry)) {
-        allowedDomains.push(urlEntry);
-        debug(`Automatically added API target to allowlist: ${urlEntry}`);
+      // Route sensitive (secret-derived) entries to sensitiveAllowedDomains when the
+      // caller supplies that array so the value never appears in allowedDomains (which
+      // is logged and written to the audit artifact).  Fall back to allowedDomains for
+      // callers that don't supply the array (backward compatibility).
+      const targetList = (sensitive && sensitiveAllowedDomains) ? sensitiveAllowedDomains : allowedDomains;
+      if (!targetList.includes(urlEntry)) {
+        targetList.push(urlEntry);
+        if (!sensitive) {
+          debug(`Automatically added API target to allowlist: ${urlEntry}`);
+        }
       }
     }
-    debug(`Auto-added API target hostnames to allowed domains: ${normalizedApiTargets.map(t => t.hostname).join(', ')}`);
+
+    const nonSensitiveHosts = normalizedApiTargets.filter(t => !t.sensitive).map(t => t.hostname);
+    if (nonSensitiveHosts.length > 0) {
+      debug(`Auto-added API target hostnames to allowed domains: ${nonSensitiveHosts.join(', ')}`);
+    }
+    if (normalizedApiTargets.some(t => t.sensitive)) {
+      debug('Auto-added OpenAI endpoint override host to allowed domains');
+    }
   }
 
   return allowedDomains;

@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "compilerVersion": 8,
+  "schemaHash": "df9780a1fd9a1418ec8d99cb4aaf27d49bda9c8a08d157036c6893798c64f479",
+  "catalogRevision": "596a34631a599cda03200d3ade7e13fb7f520a4f411472f7744957a1fef66634",
+  "generatedAt": "2026-12-07T12:33:20.051Z",
+  "sourceFiles": [
+    "shared/model-information/sources/coding-tiers.json",
+    "shared/model-information/sources/copilot-claude.json",
+    "shared/model-information/sources/copilot-gemini.json",
+    "shared/model-information/sources/copilot-main.json",
+    "shared/model-information/sources/copilot-other.json",
+    "shared/model-information/sources/decisions.json",
+    "shared/model-information/sources/lifecycle-compatibility.json",
+    "shared/model-information/sources/mapping.json",
+    "shared/model-information/sources/native-protocols.json",
+    "shared/model-information/sources/pricing-reference.json",
+    "shared/model-information/sources/target.json",
+    "containers/api-proxy/models.dev.catalog.json",
+    "shared/model-information/imported/legacy-models-dev.metadata.json"
+  ],
+  "import": {
+    "importerVersion": "3",
+    "sha256": "b5e6bf92054cce0c127f02c7c33bc1c8408785b68e4c6311f3d561495b835ec7",
+    "accepted": 430,
+    "rejected": 34,
+    "collisions": []
+  }
+}

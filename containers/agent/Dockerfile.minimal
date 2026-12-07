@@ -3,7 +3,8 @@
 # so we only need the essentials for iptables setup and entrypoint execution.
 # This results in a much smaller image (~50MB vs ~200MB+)
 
-ARG BASE_IMAGE=ubuntu:22.04
+ARG BASE_IMAGE=default-base
+FROM ubuntu:26.04@sha256:f144425ff09be612d6d9ad965196e9cdc23dae1f42110a8a11a3e9a8198759f7 AS default-base
 FROM ${BASE_IMAGE}
 
 # Install only the minimal required packages:
@@ -15,7 +16,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     iptables \
     iproute2 \
-    git && \
+    git openssl ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
 # Create non-root user with UID/GID matching host user
@@ -42,6 +43,9 @@ RUN if ! getent group awfuser >/dev/null 2>&1; then \
 # Copy entrypoint scripts
 COPY setup-iptables.sh /usr/local/bin/setup-iptables.sh
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY lib/ /usr/local/bin/lib/
+COPY trust/ /opt/awf/trust/
+RUN sh /opt/awf/trust/install-system-trust.sh
 RUN chmod +x /usr/local/bin/setup-iptables.sh /usr/local/bin/entrypoint.sh
 
 # Set working directory

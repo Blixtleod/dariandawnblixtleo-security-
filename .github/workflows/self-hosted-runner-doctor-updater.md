@@ -8,16 +8,18 @@ on:
     query: 'is:issue is:open label:runner-doctor'
     max: 1
 permissions:
+  copilot-requests: write
   contents: read
   issues: read
   pull-requests: read
 imports:
-  - shared/self-hosted-failure-modes.md
+  - shared/diagnosis-maintenance.md
 tools:
   github:
-    toolsets: [default]
+    toolsets: [issues, pull_requests]
+    allowed-repos: [github/gh-aw-firewall]
+    min-integrity: unapproved
   bash: true
-  cache-memory: true
 sandbox:
   agent:
     id: awf
@@ -26,40 +28,33 @@ network:
     - github
 safe-outputs:
   threat-detection:
-    enabled: false
+    enabled: true
   create-issue:
     title-prefix: "🩺 Runner Doctor Update"
     labels: [runner-doctor, automated]
     max: 1
     expires: 30d
 timeout-minutes: 20
-steps:
-  - name: Compute scan window
-    id: window
-    run: |
-      # Look back two days so a missed daily run does not create a coverage gap.
-      # Overlap is de-duplicated by checking existing knowledge-base citations.
-      SINCE=$(date -u -d '2 days ago' +%Y-%m-%d)
-      echo "since=$SINCE" >> "$GITHUB_OUTPUT"
-      echo "Scanning for self-hosted runner lessons updated since $SINCE"
 ---
 
 # Runner Doctor Updater
 
 You are the maintenance agent for the **Self-Hosted Runner Doctor**. Each day you review newly updated issues and pull requests that relate to AWF on non-GitHub-hosted environments — self-hosted runners, ARC + DinD, GHEC (`*.ghe.com`), GHES, and enterprise runners — and you propose concrete updates so the doctor's knowledge base stays current.
 
-You do **not** edit files yourself. Your only output is a single proposed-changes issue (or a `noop`).
+Do **not** edit repository files. Maintain only the shared contract's cache
+receipts; your publishing output is a single proposed-changes issue (or a
+`noop`/`report-incomplete`).
 
 ## Scan window
 
 - **Repository:** ${{ github.repository }}
-- **Since (UTC date):** `${{ steps.window.outputs.since }}`
+- **Since (UTC date):** (read from `/tmp/gh-aw/agent/scan-since.txt` via `cat /tmp/gh-aw/agent/scan-since.txt`)
 
 Consider issues and pull requests **updated on or after** the scan window. The window deliberately overlaps the previous daily run, so de-duplicate against lessons that are already captured.
 
 ## Step 1 — Find relevant issues and PRs
 
-Search this repository for items updated since the scan window that involve non-hosted runner environments. Combine the date qualifier `updated:>=${{ steps.window.outputs.since }}` with these signals (search several; do not assume one query is enough):
+Read the complete merged-PR intake at `/tmp/gh-aw/agent/candidates.json` and maintain review receipts using the shared contract. It enumerates merges without keyword filtering and catches up historical windows. Review `reviewQueue.firstTime` first, then only the bounded `reviewQueue.deferred` rotation if fewer than 50 first-time candidates are available; keep all `pending` items visible and report remaining work. Fetch changed files and key comments for every item you review. Supplement it with issues updated since the scan date using small queries from these signals:
 
 `ARC`, `DinD`, `self-hosted`, `GHES`, `GHEC`, `ghe.com`, `DOCKER_HOST`, `docker-host-path-prefix`, `chroot`, `musl`, `Alpine`, `IPv6`, `corporate proxy`, `cache_peer`, `GH_HOST`, `resolv.conf`, `toolcache`, `_tool`, `one-shot-token`, `capsh`, `passwd`.
 
@@ -71,22 +66,39 @@ For each relevant item, capture: the observable symptom / error string, the affe
 
 ## Step 3 — Compare against the current doctor
 
-The current failure-mode catalog is imported below. Also read the live files to propose precise edits:
+Read canonical runner records and the legacy catalog to identify citations and the next free failure-mode ID per category; reserve IDs appearing in either surface. The catalog is intentionally not inlined. Use targeted searches and read only matching sections:
 
 ```bash
-cat .github/workflows/shared/self-hosted-failure-modes.md
-cat .github/workflows/self-hosted-runner-doctor.md
-cat .github/agents/self-hosted-runner-doctor.md
+grep -n "#<ISSUE_OR_PR_NUMBER>" .github/workflows/shared/self-hosted-failure-modes.md
+grep -n -A30 -B5 "<matching symptom or failure-mode ID>" .github/workflows/self-hosted-runner-doctor.md
+grep -n -A30 -B5 "<matching symptom or failure-mode ID>" .github/agents/self-hosted-runner-doctor.md
 ```
 
 `.github/agents/self-hosted-runner-doctor.md` is the **portable, self-contained doctor agent** that users load directly into their own coding agent (without cloning the repo). It embeds a copy of the failure-mode catalog and the diagnostic playbook. Whenever you propose a change to `shared/self-hosted-failure-modes.md` (catalog rows, error-string lookup, or known-unresolved items) or to the playbook in `self-hosted-runner-doctor.md`, you **must** propose the matching edit to the embedded copy in the portable agent so the two stay in sync.
 
 Classify each lesson as one of:
 
-- **Already covered** — its citation issue/PR numbers already appear in the catalog ⇒ skip.
+- **Already covered** — the finding ID plus source citation is present and the guidance still matches current code ⇒ record confirming evidence and skip.
 - **New failure mode** — assign the next free ID in the correct category (`A` = ARC/DinD, `B` = self-hosted, `C` = GHES/GHEC/data-residency, `D` = runtimes/network) and propose a new table row.
 - **Update to an existing mode** — add a new citation, flip a status (e.g. open → fixed), or improve the fix/probe wording.
 - **New error-string lookup entry** — a recognizable error string that should map to a mode in the doctor's quick-lookup.
+
+## Step 3b — Propose the canonical registry change
+
+`docs/diagnostics/` is the canonical diagnosis state. Follow the shared
+diagnosis-maintenance contract imported below: search the registry first, then
+express every lesson as a canonical record change (new record, or an update to
+an existing record) using the runner ID namespace `A*`/`B*`/`C*`/`D*`.
+
+```bash
+npx tsx scripts/diagnostics/cli.ts search "<redacted symptom>" --boundary runner
+```
+
+Read `docs/diagnostics/schema.json` only when a proposed record change requires checking its fields.
+
+The runner catalog, workflow playbook and portable agent remain in place; your
+proposal must name the canonical record first, then any matching catalog or
+playbook edit.
 
 ## Step 4 — Avoid duplicate proposals
 
@@ -100,6 +112,9 @@ If you found concrete, not-yet-captured updates, call `create-issue` **once** wi
 - scan window and number of items reviewed
 - number of genuinely new lessons
 
+### Proposed canonical registry changes
+For `docs/diagnostics/findings/runner/<ID>.json`: the exact record fields to add or change (id, boundary, symptoms, conditions, affects, versions, status, rootCause, probe, action, references, owner, reviewBy), valid against `docs/diagnostics/schema.json`. Note that a reviewer must run `npm run diagnostics:render` so the generated consumers stay in sync.
+
 ### Proposed knowledge-base changes
 For `.github/workflows/shared/self-hosted-failure-modes.md`: the exact table row(s) to add or modify, including the failure-mode ID, category, and citation numbers.
 
@@ -112,11 +127,12 @@ For `.github/agents/self-hosted-runner-doctor.md`: the matching edits to its emb
 ### Source issues and PRs
 Every proposed change must cite the issue/PR number(s) it derives from, with links.
 
-If there are **no** new lessons, call `noop` with a one-line explanation. Do not open an empty or speculative issue.
+If the bounded review is complete and there are **no** new lessons, call `noop` with coverage/cursors and backlog. Use `report-incomplete` when candidates remain unreviewed. Do not open an empty or speculative issue.
 
 ## Guardrails
 
 - Propose knowledge/documentation edits only — never modify code, never open a pull request.
-- Keep existing failure-mode IDs stable; only append new IDs.
+- Keep existing failure-mode IDs stable; only append new IDs. Supersede in place; never recycle an ID.
+- Never propose a probe that dumps the environment, exchanges a token, or bypasses isolation.
 - Prefer the narrowest change; do not restructure entries that already work.
-- Skip anything whose citation numbers are already present in the catalog.
+- Do not skip a stale finding just because an old citation is already in the catalog.

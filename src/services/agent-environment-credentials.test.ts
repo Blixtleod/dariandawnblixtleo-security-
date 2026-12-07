@@ -1,3 +1,11 @@
+import fs from 'fs';
+import path from 'path';
+
+import { normalizeEnclavesConfig } from '../parsers/enclave-parser';
+import {
+  expectNoHostGitHubTokens,
+  githubTokenEnvNames,
+} from '../test-helpers/github-token-env.test-utils';
 import { generateDockerCompose, WrapperConfig, baseConfig, mockNetworkConfig, useTempWorkDir } from './service-test-setup.test-utils';
 
 // Create mock functions (must remain per-file — jest.mock() is hoisted before imports)
@@ -7,6 +15,31 @@ import { generateDockerCompose, WrapperConfig, baseConfig, mockNetworkConfig, us
 jest.mock('execa', () => require('../test-helpers/mock-execa.test-utils').execaMockFactory());
 
 let mockConfig: WrapperConfig;
+
+function expectOidcCredentialsScrubbed(config: WrapperConfig): void {
+  const origUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const origToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  process.env.ACTIONS_ID_TOKEN_REQUEST_URL = 'https://token.actions.githubusercontent.com/abc';
+  process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = 'test-oidc-token-value';
+
+  try {
+    const result = generateDockerCompose(config, mockNetworkConfig);
+    const env = result.services.agent.environment as Record<string, string>;
+    expect(env.ACTIONS_ID_TOKEN_REQUEST_URL).toBeUndefined();
+    expect(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBeUndefined();
+  } finally {
+    if (origUrl !== undefined) {
+      process.env.ACTIONS_ID_TOKEN_REQUEST_URL = origUrl;
+    } else {
+      delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+    }
+    if (origToken !== undefined) {
+      process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = origToken;
+    } else {
+      delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+    }
+  }
+}
 
 describe('agent environment: credentials', () => {
   useTempWorkDir(
@@ -77,6 +110,20 @@ describe('agent environment: credentials', () => {
     }
   });
 
+  it('should include ANTHROPIC_AUTH_TOKEN in AWF_ONE_SHOT_TOKENS', () => {
+    const result = generateDockerCompose(mockConfig, mockNetworkConfig);
+    const env = result.services.agent.environment as Record<string, string>;
+
+    expect(env.AWF_ONE_SHOT_TOKENS).toContain('ANTHROPIC_AUTH_TOKEN');
+  });
+
+  it('should include ADO_MCP_AUTH_TOKEN in AWF_ONE_SHOT_TOKENS', () => {
+    const result = generateDockerCompose(mockConfig, mockNetworkConfig);
+    const env = result.services.agent.environment as Record<string, string>;
+
+    expect(env.AWF_ONE_SHOT_TOKENS).toContain('ADO_MCP_AUTH_TOKEN');
+  });
+
   it('should pass through GITHUB_TOKEN when present in environment', () => {
     const originalEnv = process.env.GITHUB_TOKEN;
     process.env.GITHUB_TOKEN = 'ghp_testtoken123';
@@ -133,63 +180,73 @@ describe('agent environment: credentials', () => {
     expect(env.GH_TOKEN).not.toBe('ghp_real_secret_token_12345');
   });
 
-  it('should pass through ACTIONS_ID_TOKEN_REQUEST_URL when present in environment', () => {
-    const originalEnv = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
-    process.env.ACTIONS_ID_TOKEN_REQUEST_URL = 'https://token.actions.githubusercontent.com/abc';
-
-    try {
-      const result = generateDockerCompose(mockConfig, mockNetworkConfig);
-      const env = result.services.agent.environment as Record<string, string>;
-      expect(env.ACTIONS_ID_TOKEN_REQUEST_URL).toBe('https://token.actions.githubusercontent.com/abc');
-    } finally {
-      if (originalEnv !== undefined) {
-        process.env.ACTIONS_ID_TOKEN_REQUEST_URL = originalEnv;
-      } else {
-        delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
-      }
-    }
+  it('should never pass Actions OIDC minting variables to the agent', () => {
+    expectOidcCredentialsScrubbed(mockConfig);
   });
 
-  it('should pass through ACTIONS_ID_TOKEN_REQUEST_TOKEN when present in environment', () => {
-    const originalEnv = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-    process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = 'test-oidc-token-value';
-
-    try {
-      const result = generateDockerCompose(mockConfig, mockNetworkConfig);
-      const env = result.services.agent.environment as Record<string, string>;
-      expect(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBe('test-oidc-token-value');
-    } finally {
-      if (originalEnv !== undefined) {
-        process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = originalEnv;
-      } else {
-        delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-      }
-    }
+  it('should exclude Actions OIDC minting variables from --env-all', () => {
+    expectOidcCredentialsScrubbed({ ...mockConfig, envAll: true });
   });
 
-  it('should not pass through OIDC variables when not in environment', () => {
-    const origUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
-    const origToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-    delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
-    delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  it('should reject explicit Actions OIDC minting variables in additionalEnv', () => {
+    const result = generateDockerCompose({
+      ...mockConfig,
+      additionalEnv: {
+        ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/abc',
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'test-oidc-token-value',
+      },
+    }, mockNetworkConfig);
+    const env = result.services.agent.environment as Record<string, string>;
+    expect(env.ACTIONS_ID_TOKEN_REQUEST_URL).toBeUndefined();
+    expect(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBeUndefined();
+  });
 
-    try {
-      const result = generateDockerCompose(mockConfig, mockNetworkConfig);
-      const env = result.services.agent.environment as Record<string, string>;
-      expect(env.ACTIONS_ID_TOKEN_REQUEST_URL).toBeUndefined();
-      expect(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBeUndefined();
-    } finally {
-      if (origUrl !== undefined) {
-        process.env.ACTIONS_ID_TOKEN_REQUEST_URL = origUrl;
-      } else {
-        delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
-      }
-      if (origToken !== undefined) {
-        process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = origToken;
-      } else {
-        delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-      }
-    }
+  it('should exclude Actions OIDC minting variables from env files', () => {
+    const envFile = path.join(mockConfig.workDir, 'oidc.env');
+    fs.writeFileSync(envFile, [
+      'ACTIONS_ID_TOKEN_REQUEST_URL=https://token.actions.githubusercontent.com/abc',
+      'ACTIONS_ID_TOKEN_REQUEST_TOKEN=test-oidc-token-value',
+    ].join('\n'));
+
+    const result = generateDockerCompose({ ...mockConfig, envFile }, mockNetworkConfig);
+    const env = result.services.agent.environment as Record<string, string>;
+    expect(env.ACTIONS_ID_TOKEN_REQUEST_URL).toBeUndefined();
+    expect(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBeUndefined();
+  });
+
+  it('keeps Databricks auth from env files in the sidecar and selects only explicit keyless adapters', () => {
+    const workspace = 'workspace.cloud.databricks.com';
+    const envFile = path.join(mockConfig.workDir, 'databricks.env');
+    const settings = {
+      AWF_AUTH_TYPE: 'github-oidc',
+      AWF_AUTH_PROVIDER: 'databricks',
+      AWF_AUTH_DATABRICKS_HOST: `https://${workspace}`,
+      AWF_AUTH_DATABRICKS_CLIENT_ID: 'file-client',
+      AWF_AUTH_OIDC_AUDIENCE: 'file-audience',
+      AWF_OPENAI_AUTH_HEADER: 'Authorization',
+      AWF_OPENAI_AUTH_SCHEME: 'Bearer',
+      AWF_ANTHROPIC_AUTH_HEADER: 'Authorization',
+      AWF_ANTHROPIC_AUTH_SCHEME: 'Bearer',
+    };
+    fs.writeFileSync(envFile, [
+      ...Object.entries(settings).map(([name, value]) => `${name}=${value}`),
+      `OPENAI_API_TARGET=${workspace}`,
+      `ANTHROPIC_API_TARGET=${workspace}`,
+    ].join('\n'));
+    const result = generateDockerCompose(
+      { ...mockConfig, enableApiProxy: true, envFile },
+      { ...mockNetworkConfig, proxyIp: '172.30.0.30' },
+    );
+    const agent = result.services.agent.environment as Record<string, string>;
+    const sidecar = result.services['api-proxy'].environment as Record<string, string>;
+    expect(sidecar).toMatchObject(settings);
+    for (const name of Object.keys(settings)) expect(agent[name]).toBeUndefined();
+    expect(agent.OPENAI_BASE_URL).toBe('http://172.30.0.30:10000');
+    expect(agent.ANTHROPIC_BASE_URL).toBe('http://172.30.0.30:10001');
+    expect(agent.OPENAI_API_KEY).toBe('sk-placeholder-for-api-proxy');
+    expect(agent.ANTHROPIC_AUTH_TOKEN).toMatch(/^sk-ant-placeholder/);
+    expect(sidecar.OPENAI_API_KEY).toBeUndefined();
+    expect(sidecar.ANTHROPIC_API_KEY).toBeUndefined();
   });
 
   it('should never pass ACTIONS_RUNTIME_TOKEN to agent container', () => {
@@ -278,6 +335,58 @@ describe('agent environment: credentials', () => {
     } finally {
       if (prevToken !== undefined) process.env.GITHUB_TOKEN = prevToken;
       else delete process.env.GITHUB_TOKEN;
+    }
+  });
+
+  it('should keep host GitHub tokens out of the primary container when enclaves are enabled', () => {
+    const names = githubTokenEnvNames();
+    const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+    Object.assign(process.env, {
+      GH_TOKEN: 'host-gh-token',
+      GITHUB_TOKEN: 'host-github-token',
+      GITHUB_PERSONAL_ACCESS_TOKEN: 'host-pat',
+    });
+
+    try {
+      const configWithEnclaves = {
+        ...mockConfig,
+        enableApiProxy: false,
+        envAll: true,
+        enclaves: normalizeEnclavesConfig([
+          { script: {}, repos: [{ repo: 'github/gh-aw-firewall', sensitivity: 'public' }] },
+        ]),
+      };
+      const result = generateDockerCompose(configWithEnclaves, mockNetworkConfig);
+      const env = result.services.agent.environment as Record<string, string>;
+
+      expectNoHostGitHubTokens(env, names);
+    } finally {
+      for (const name of names) {
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+      }
+    }
+  });
+
+  it('should fail closed when a host GitHub token is copied to another environment variable', () => {
+    const originalToken = process.env.GITHUB_PAT;
+    process.env.GITHUB_PAT = 'host-gh-token-value';
+
+    try {
+      const configWithTokenAlias = {
+        ...mockConfig,
+        enableApiProxy: false,
+        additionalEnv: { STAGING_TOKEN_COPY: 'host-gh-token-value' },
+        enclaves: normalizeEnclavesConfig([
+          { script: {}, repos: [{ repo: 'github/gh-aw-firewall', sensitivity: 'public' }] },
+        ]),
+      };
+
+      expect(() => generateDockerCompose(configWithTokenAlias, mockNetworkConfig))
+        .toThrow(/host GitHub token through agent sandbox variable STAGING_TOKEN_COPY/);
+    } finally {
+      if (originalToken === undefined) delete process.env.GITHUB_PAT;
+      else process.env.GITHUB_PAT = originalToken;
     }
   });
 

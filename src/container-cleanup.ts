@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { logger } from './logger';
+import type { ImageManifestConfig } from './image-resolver';
 import { cleanupSslKeyMaterial, unmountSslTmpfs } from './ssl-bump';
 import {
   preserveCleanupArtifacts,
@@ -21,6 +22,8 @@ export async function cleanup(
   imageRegistry?: string,
   imageTag?: string,
   agentImage?: string,
+  images?: ImageManifestConfig['images'],
+  tokenLogDir?: string,
 ): Promise<void> {
   if (keepFiles) {
     logger.debug(`Keeping temporary files in: ${workDir}`);
@@ -35,12 +38,14 @@ export async function cleanup(
 
     preserveCleanupArtifacts(workDir, {
       proxyLogsDir,
+      tokenLogDir,
       auditDir,
       sessionStateDir,
       dockerHostPathPrefix,
       imageRegistry,
       imageTag,
       agentImage,
+      images,
     });
 
     cleanupSslKeyMaterial(workDir);
@@ -55,6 +60,7 @@ export async function cleanup(
       imageRegistry,
       imageTag,
       agentImage,
+      images,
     });
     logger.debug('Temporary files cleaned up');
   } catch (error) {

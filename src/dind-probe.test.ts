@@ -33,6 +33,45 @@ describe('probeSplitFilesystem', () => {
     mockedExeca.mockResolvedValueOnce({ exitCode: 1 } as any);
   }
 
+  it.each([
+    { umask: 0o022, dockerExitCode: 0 },
+    { umask: 0o000, dockerExitCode: 0 },
+    { umask: 0o022, dockerExitCode: 1 },
+    { umask: 0o000, dockerExitCode: 1 },
+  ])('creates private directories with umask $umask and Docker exit code $dockerExitCode', async ({
+    umask,
+    dockerExitCode,
+  }) => {
+    const parentDir = path.join(probeDir, 'new-parent');
+    const workDir = path.join(parentDir, 'work');
+    mockedExeca.mockResolvedValueOnce({ exitCode: dockerExitCode } as Awaited<ReturnType<typeof execa>>);
+    if (dockerExitCode === 0) {
+      mockedExeca.mockResolvedValueOnce({ exitCode: 0 } as Awaited<ReturnType<typeof execa>>);
+    }
+    const previousUmask = process.umask(umask);
+
+    try {
+      const result = await probeSplitFilesystem(workDir);
+
+      expect(result.inconclusive).toBe(dockerExitCode !== 0);
+      expect(fs.statSync(parentDir).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(workDir).mode & 0o777).toBe(0o700);
+      expect(fs.readdirSync(workDir)).toEqual([]);
+    } finally {
+      process.umask(previousUmask);
+    }
+  });
+
+  it.each([0o700, 0o755, 0o777])('preserves existing directory permissions (%i)', async mode => {
+    fs.chmodSync(probeDir, mode);
+    mockDockerReachable();
+    mockedExeca.mockResolvedValueOnce({ exitCode: 0 } as Awaited<ReturnType<typeof execa>>);
+
+    await probeSplitFilesystem(probeDir);
+
+    expect(fs.statSync(probeDir).mode & 0o777).toBe(mode);
+  });
+
   it('returns no prefix when daemon can see runner filesystem directly', async () => {
     mockDockerReachable();
     // Direct mount succeeds (exit code 0)
@@ -63,7 +102,7 @@ describe('probeSplitFilesystem', () => {
     expect(mockedExeca).toHaveBeenCalledTimes(3);
     // Verify /host call uses prefixed path
     const hostCallArgs = mockedExeca.mock.calls[2][1] as string[];
-    expect(hostCallArgs).toContain(`/host${probeDir}:/probe:ro`);
+    expect(hostCallArgs).toContain(`type=bind,source=/host${probeDir},target=/probe,readonly`);
   });
 
   it('returns /runner when /host fails but /runner prefix works', async () => {
@@ -104,7 +143,7 @@ describe('probeSplitFilesystem', () => {
     expect(mockedExeca).toHaveBeenCalledTimes(5);
     // Verify /tmp/gh-aw call uses prefixed path
     const ghAwCallArgs = mockedExeca.mock.calls[4][1] as string[];
-    expect(ghAwCallArgs).toContain(`/tmp/gh-aw${probeDir}:/probe:ro`);
+    expect(ghAwCallArgs).toContain(`type=bind,source=/tmp/gh-aw${probeDir},target=/probe,readonly`);
   });
 
   it('returns splitDetected=true when no candidate prefix works', async () => {
@@ -162,6 +201,42 @@ describe('probeSplitFilesystem', () => {
     expect(result.inconclusive).toBe(true);
     // Stops after infra error — doesn't try prefixes
     expect(mockedExeca).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns inconclusive when the direct probe times out without throwing', async () => {
+    mockDockerReachable();
+    mockedExeca.mockResolvedValueOnce({ timedOut: true, exitCode: undefined } as any);
+
+    expect(await probeSplitFilesystem(probeDir)).toEqual({
+      prefix: undefined, splitDetected: false, inconclusive: true,
+    });
+    expect(mockedExeca).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats a missing daemon-side bind source as a split filesystem without creating it', async () => {
+    mockDockerReachable();
+    mockedExeca.mockResolvedValueOnce({
+      exitCode: 125,
+      stderr: 'docker: Error response from daemon: invalid mount config for type "bind": bind source path does not exist: /missing',
+    } as any);
+    mockedExeca.mockResolvedValueOnce({ exitCode: 0 } as any);
+
+    expect(await probeSplitFilesystem(probeDir)).toEqual({
+      prefix: '/host', splitDetected: true, inconclusive: false,
+    });
+    expect(mockedExeca.mock.calls[1][1]).toContain('--mount');
+  });
+
+  it('escapes commas and quotes in bind source paths', async () => {
+    const workDir = path.join(probeDir, 'comma,quote"');
+    mockDockerReachable();
+    mockedExeca.mockResolvedValueOnce({ exitCode: 0 } as any);
+
+    await probeSplitFilesystem(workDir);
+
+    expect(mockedExeca.mock.calls[1][1]).toContain(
+      `type=bind,"source=${workDir.replace(/"/g, '""')}",target=/probe,readonly`,
+    );
   });
 
   it('returns inconclusive when direct probe throws (timeout/ENOENT)', async () => {
@@ -242,4 +317,3 @@ describe('probeSplitFilesystem', () => {
     expect(probeOptions.reject).toBe(false);
   });
 });
-

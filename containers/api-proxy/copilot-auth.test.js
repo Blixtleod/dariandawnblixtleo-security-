@@ -3,7 +3,9 @@ const {
     resolveCopilotAuthToken,
     resolveApiKey,
     stripBearerPrefix,
+    classifyGithubServerHost,
     isGhesInstance,
+    getGitHubTokenAuthPrefix,
     copilotTargetRequiresGitHubTokenPrefix,
   },
 } = require('./providers/copilot-auth');
@@ -21,6 +23,60 @@ const {
 const bearerSkToken = ['Bearer', 'sk-or-v1-abc'].join(' ');
 const bearerByokToken = ['Bearer', 'sk-byok-key'].join(' ');
 const bearerGithubToken = ['Bearer', 'gho_abc123'].join(' ');
+const { resolveCopilotCredentials } = require('./providers/copilot-auth');
+
+describe('resolveCopilotCredentials', () => {
+  it.each([
+    [{}, undefined, 'none', 'none', 'token'],
+    [{ COPILOT_GITHUB_TOKEN: ' token github-test ' }, 'github-test', 'github_token', 'github_token', 'token'],
+    [{ COPILOT_GITHUB_TOKEN: 'github_pat_test' }, 'github_pat_test', 'github_token', 'fine_grained_pat', 'Bearer'],
+    [{ COPILOT_PROVIDER_API_KEY: ` ${['Bearer', 'byok-test'].join(' ')} `, COPILOT_GITHUB_TOKEN: 'github-test' }, 'byok-test', 'provider_api_key', 'byok', 'Bearer'],
+    [{ COPILOT_PROVIDER_API_KEY: COPILOT_PLACEHOLDER_TOKEN, COPILOT_GITHUB_TOKEN: 'github-test' }, 'github-test', 'github_token', 'github_token', 'token'],
+    [{ COPILOT_PROVIDER_API_KEY: 'dummy-byok-key-for-offline-mode', COPILOT_GITHUB_TOKEN: 'github-test' }, 'github-test', 'github_token', 'github_token', 'token'],
+    [{ COPILOT_PROVIDER_API_KEY: 'placeholder-token-for-credential-isolation', COPILOT_GITHUB_TOKEN: 'github-test' }, 'github-test', 'github_token', 'github_token', 'token'],
+  ])('preserves credential precedence and enterprise auth metadata for %j', (env, token, source, kind, prefix) => {
+    const result = resolveCopilotCredentials(env, 'api.enterprise.githubcopilot.com');
+    expect(result.staticAuthToken).toBe(token);
+    expect(result.inferenceCredentialSource).toBe(source);
+    expect(result.authPrefix).toBe(prefix);
+    expect(result.reflectionExtra).toEqual({
+      credential_kind: kind,
+      selected_scheme: prefix,
+      inference_credential_source: source,
+      inference_selected_scheme: prefix,
+      integration_id_source: 'default',
+    });
+  });
+
+  it.each([
+    [{}, 'agentic-workflows', 'default'],
+    [{ COPILOT_INTEGRATION_ID: ' preferred ', GITHUB_COPILOT_INTEGRATION_ID: 'fallback' }, 'preferred', 'copilot_integration_id'],
+    [{ COPILOT_INTEGRATION_ID: ' ', GITHUB_COPILOT_INTEGRATION_ID: ' fallback ' }, 'fallback', 'github_copilot_integration_id'],
+  ])('preserves integration ID selection for %j', (env, integrationId, integrationIdSource) => {
+    expect(resolveCopilotCredentials(env, 'api.githubcopilot.com')).toEqual(expect.objectContaining({
+      integrationId, integrationIdSource,
+    }));
+  });
+
+  it.each([
+    [{}, false, false, false],
+    [{ COPILOT_API_TARGET: 'https://byok.example.com' }, false, true, false],
+    [{ COPILOT_API_TARGET: 'https://' }, false, false, false],
+    [{ COPILOT_GITHUB_TOKEN: 'github-test' }, false, false, true],
+    [{ AWF_AUTH_TYPE: ' GITHUB-OIDC ', AWF_AUTH_PROVIDER: ' Databricks ', COPILOT_API_TARGET: 'https://workspace.example.com', COPILOT_GITHUB_TOKEN: 'github-test' }, true, true, false],
+    [{ AWF_AUTH_TYPE: 'github-oidc', AWF_AUTH_PROVIDER: 'databricks', COPILOT_API_TARGET: ' ' }, false, false, false],
+  ])('preserves OIDC selection and explicit-target gating for %j', (env, databricksSelected, allowCloudOidc, skipWhen) => {
+    const result = resolveCopilotCredentials(env, 'api.githubcopilot.com');
+    expect(result.databricksSelected).toBe(databricksSelected);
+    expect(result.oidcAuthOptions).toEqual({
+      staticAuthToken: result.staticAuthToken,
+      skipWhen,
+      allowCloudOidc,
+      targetHost: 'api.githubcopilot.com',
+      adapterName: 'copilot',
+    });
+  });
+});
 
 describe('stripBearerPrefix', () => {
   it('strips "Bearer " prefix from a token value', () => {
@@ -144,6 +200,13 @@ describe('resolveCopilotAuthToken', () => {
       COPILOT_PROVIDER_API_KEY: 'dummy-byok-key-for-offline-mode',
     })).toBe('gho_real_token');
   });
+
+  it('uses COPILOT_GITHUB_TOKEN when COPILOT_PROVIDER_API_KEY is the legacy placeholder', () => {
+    expect(resolveCopilotAuthToken({
+      COPILOT_GITHUB_TOKEN: 'github_pat_fine_grained',
+      COPILOT_PROVIDER_API_KEY: 'placeholder-token-for-credential-isolation',
+    })).toBe('github_pat_fine_grained');
+  });
 });
 
 describe('resolveApiKey', () => {
@@ -157,6 +220,10 @@ describe('resolveApiKey', () => {
 
   it('returns undefined when COPILOT_PROVIDER_API_KEY is the offline-mode dummy sentinel', () => {
     expect(resolveApiKey({ COPILOT_PROVIDER_API_KEY: 'dummy-byok-key-for-offline-mode' })).toBeUndefined();
+  });
+
+  it('returns undefined when COPILOT_PROVIDER_API_KEY is the legacy placeholder', () => {
+    expect(resolveApiKey({ COPILOT_PROVIDER_API_KEY: 'placeholder-token-for-credential-isolation' })).toBeUndefined();
   });
 
   it('returns undefined when COPILOT_PROVIDER_API_KEY is not set', () => {
@@ -227,9 +294,53 @@ describe('isGhesInstance', () => {
   });
 });
 
+describe('classifyGithubServerHost', () => {
+  it('classifies github.com as github', () => {
+    expect(classifyGithubServerHost({ GITHUB_SERVER_URL: 'https://github.com' })).toEqual({ kind: 'github' });
+  });
+
+  it('classifies *.ghe.com hosts as ghec and returns the tenant subdomain', () => {
+    expect(classifyGithubServerHost({ GITHUB_SERVER_URL: 'https://myorg.ghe.com' })).toEqual({
+      kind: 'ghec',
+      subdomain: 'myorg',
+    });
+  });
+
+  it('classifies non-ghe.com enterprise hosts as ghes', () => {
+    expect(classifyGithubServerHost({ GITHUB_SERVER_URL: 'https://ghes.mycompany.com' })).toEqual({ kind: 'ghes' });
+  });
+
+  it('classifies invalid or missing values safely', () => {
+    expect(classifyGithubServerHost({ GITHUB_SERVER_URL: 'not-a-url' })).toEqual({ kind: 'invalid' });
+    expect(classifyGithubServerHost({})).toEqual({ kind: 'missing' });
+  });
+});
+
 describe('copilotTargetRequiresGitHubTokenPrefix', () => {
   it('returns true for the Enterprise Copilot endpoint', () => {
     expect(copilotTargetRequiresGitHubTokenPrefix('api.enterprise.githubcopilot.com', {})).toBe(true);
+  });
+
+  describe('getGitHubTokenAuthPrefix', () => {
+    it.each([
+      'api.business.githubcopilot.com',
+      'api.enterprise.githubcopilot.com',
+      'copilot-api.myorg.ghe.com',
+    ])('uses ****** fine-grained PATs on %s', (target) => {
+      expect(getGitHubTokenAuthPrefix('github_pat_fine_grained', target)).toBe('Bearer');
+    });
+
+    it.each([
+      ['api.business.githubcopilot.com', {}],
+      ['api.enterprise.githubcopilot.com', {}],
+      ['custom-proxy.internal', { GITHUB_SERVER_URL: 'https://ghes.example.com' }],
+    ])('uses the Bearer scheme for installation tokens on %s', (target, env) => {
+      expect(getGitHubTokenAuthPrefix('ghs_test_installation', target, env)).toBe('Bearer');
+    });
+
+    it('retains token for a classic PAT on a Business target', () => {
+      expect(getGitHubTokenAuthPrefix('ghp_classic', 'api.business.githubcopilot.com')).toBe('token');
+    });
   });
 
   it('returns true for the Business Copilot endpoint', () => {
@@ -286,10 +397,24 @@ describe('copilotTargetRequiresGitHubTokenPrefix', () => {
     expect(copilotTargetRequiresGitHubTokenPrefix('api.githubcopilot.com', {})).toBe(false);
   });
 
-  it('returns false for a *.ghe.com (GHEC) Copilot target', () => {
+  it('returns false for a GHEC data-residency Copilot target', () => {
     expect(copilotTargetRequiresGitHubTokenPrefix('copilot-api.myorg.ghe.com', {
       GITHUB_SERVER_URL: 'https://myorg.ghe.com',
     })).toBe(false);
+  });
+
+  it('returns false for a GHEC data-residency Copilot target with AWF_PLATFORM_TYPE=ghec', () => {
+    expect(copilotTargetRequiresGitHubTokenPrefix('copilot-api.myorg.ghe.com', {
+      AWF_PLATFORM_TYPE: 'ghec',
+      GITHUB_SERVER_URL: 'https://myorg.ghe.com',
+    })).toBe(false);
+  });
+
+  it('returns false for malformed or non-canonical GHEC data-residency target shapes', () => {
+    const env = { GITHUB_SERVER_URL: 'https://myorg.ghe.com' };
+    expect(copilotTargetRequiresGitHubTokenPrefix('copilot-api..ghe.com', env)).toBe(false);
+    expect(copilotTargetRequiresGitHubTokenPrefix('copilot-api.a.b.ghe.com', env)).toBe(false);
+    expect(copilotTargetRequiresGitHubTokenPrefix('copilot-api.myorg.ghe.com.evil.com', env)).toBe(false);
   });
 
   it('returns false when no token-prefix indicators are present', () => {

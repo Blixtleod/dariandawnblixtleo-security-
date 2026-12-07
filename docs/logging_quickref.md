@@ -4,6 +4,63 @@
 
 The firewall includes a built-in `awf logs` command for viewing and analyzing Squid proxy logs:
 
+### Native Unified Agent Session Evidence
+
+At teardown, AWF writes `awf-session-<unique-run-id>.jsonl` alongside the Squid
+logs: directly in `--proxy-logs-dir`, or in the preserved `squid-logs-<run>`
+directory when no log directory is configured (in the work directory when
+containers are kept). This also applies to the Cloud Hypervisor backend. The
+exact path is logged and exported as `AWF_SESSION_ARTIFACT` through `GITHUB_ENV`
+when available, only after the preserved file is verified. AWF clears that variable on invocation; collectors must use
+this run's path, never a fixed filename or a glob over an old log directory.
+The output is published atomically without overwriting existing files.
+If `GITHUB_ENV` is inaccessible or is not a single-link regular file, AWF
+cannot safely clear workflow-level discovery; disregard any inherited value
+and use legacy logs. AWF does not follow symlinks to write that file.
+
+AWF snapshots existing input before sidecars start and collects only new
+append-only records; replaced or truncated logs and incomplete baselines cause
+publication to be withheld. If the collection lock cannot be acquired, AWF
+stops before starting sidecars, rather than mixing logs from concurrent runs.
+If startup never reaches collection setup, no fragment is published. A stale
+collection lock after an interrupted run also prevents publication until the
+directory is safely cleaned or a fresh log directory is used.
+Private enclave request-level logs are never included in the session fragment.
+The API proxy also persists owner-only `proxy-events.jsonl` metadata in its
+token-log directory so console-only events survive container removal. Its
+existing stdout logging is unchanged.
+
+AWF claims the **P (parser/normalizer) conformance class** for its emitted
+`firewall.http_access`, `firewall.token_usage`, `firewall.model_routing`,
+`firewall.upstream_error`, `firewall.steering`, `firewall.event`,
+`firewall.routing_learning`, `model_routing.outcome`, and `model.inventory` source observations under the
+[Unified Agent Session specification v2.18.0](https://github.github.com/gh-aw/specs/unified-agent-session-specification/).
+Records use compact JSONL with source component, execution phase (from
+`GH_AW_AWF_EXECUTION_COMPONENT`, or `agent` by default), relative source
+path, and a zero-based **normalized event index**, not a raw line number.
+Paths use the logical AWF log layout.
+Observed timestamps are retained; missing timestamps are not invented.
+Only allowlisted identifiers and accounting metadata are exported, not request
+or response bodies, prompts, arbitrary diagnostics, credentials, or URL queries.
+
+This is a **source fragment**, not a collector-owned unified session:
+it intentionally omits `session.format` (T-UAS-064). A collector assembling a
+file-format version 1 session must write its own single header and merge the
+source records. An empty run produces an empty source fragment. Inputs are
+limited to 32 MiB per source file and 1 MiB per JSONL record. AWF withholds the
+entire fragment when a source or line exceeds its limit, when the proxy signals
+`proxy-events.overflow` or `proxy_events_incomplete`, or when enabled proxy
+metadata is unavailable or token-log initialization or writes fail.
+
+The existing `access.log`, `audit.jsonl`, `token-usage.jsonl`, proxy logs, and
+routing/model snapshots remain unchanged for compatibility throughout the
+deprecation window. `awf logs stats` and `awf logs summary` continue reading the
+existing Squid logs. AWF falls back from `audit.jsonl` to `access.log` when
+the audit produces no normalized events. Collectors should prefer this run's
+native evidence when available and otherwise fall back to their legacy parsers;
+they must not
+ingest both representations of the same observations.
+
 ### View Logs in Real-Time
 
 ```bash
@@ -389,7 +446,8 @@ All logs are written under the temporary work directory (`/tmp/awf-<timestamp>/`
 ├── agent-logs/          # Copilot CLI logs (owned by host UID:GID)
 ├── agent-session-state/ # Session events.jsonl (owned by host UID:GID)
 ├── api-proxy-logs/      # API proxy sidecar logs (mode 0777)
-└── cli-proxy-logs/      # CLI proxy logs (mode 0777)
+├── cli-proxy-logs/      # CLI proxy logs (mode 0777)
+└── router-logs/         # Model router logs, saved by AWF at teardown (mode 0700)
 ```
 
 After cleanup, non-empty dirs are preserved to `/tmp/squid-logs-<ts>`, `/tmp/awf-agent-logs-<ts>`, etc.
@@ -402,10 +460,16 @@ When `--proxy-logs-dir` is specified (e.g., in GitHub Actions for artifact uploa
 <proxy-logs-dir>/
 ├── access.log           # Squid writes DIRECTLY here (no subdirectory)
 ├── api-proxy-logs/      # API proxy logs in subdirectory
-└── cli-proxy-logs/      # CLI proxy logs in subdirectory
+├── cli-proxy-logs/      # CLI proxy logs in subdirectory
+└── router-logs/         # Model router logs in subdirectory (model routing only)
 ```
 
-**Note:** Squid logs write directly to `<proxy-logs-dir>` (not a `squid-logs/` subdirectory) for historical compatibility with GitHub Actions workflows that glob `<proxy-logs-dir>/access.log`. The api-proxy and cli-proxy logs use subdirectories to avoid filename collisions.
+**Note:** Squid logs write directly to `<proxy-logs-dir>` (not a `squid-logs/` subdirectory) for historical compatibility with GitHub Actions workflows that glob `<proxy-logs-dir>/access.log`. The api-proxy, cli-proxy and router logs use subdirectories to avoid filename collisions.
+
+`router-logs/router.jsonl` holds the model router's JSON log records. The router writes them
+only to stderr, so AWF stops the router first during teardown and copies its Docker log stream
+there; the directory and file are readable only by the user who ran AWF. See
+[Router Logs](awf-config-spec.md#router-logs).
 
 ### MCP Gateway Logs
 
@@ -425,6 +489,6 @@ AWF uses a triple-layer defense to ensure correct permissions:
 
 1. **Host-side prep** (`workdir-setup.ts`): best-effort `chown` to service UID during workdir setup (runs even if the directory already exists)
 2. **Container preflight** (`squid-service.ts`): `chown`/`chmod` inside the container before the service starts
-3. **Pre-shutdown repair** (`container-stop.ts`): `chmod -R a+rX` while container is still running
+3. **In-container repair** (`container-stop.ts`, `fixSquidLogPermissions()`): `chown` to the runner UID/GID plus `chmod -R a+rX` while the container is still running. Runs both before reading `access.log` for post-run diagnostics and before `docker compose down`
 
 Each layer compensates for the others' failure modes across different topologies.
