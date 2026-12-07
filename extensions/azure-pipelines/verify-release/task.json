@@ -1,0 +1,69 @@
+{
+  "id": "af0302a0-5753-47e2-8553-efbf0c2cf7c0",
+  "name": "VerifySignedRelease",
+  "friendlyName": "Verify signed release",
+  "description": "Verify GitHub build provenance against an approved repository, workflow, ref and commit.",
+  "category": "Utility",
+  "author": "Blixtleod",
+  "version": {
+    "Major": 0,
+    "Minor": 1,
+    "Patch": 0
+  },
+  "instanceNameFormat": "Verify signed release",
+  "inputs": [
+    {
+      "name": "artifact",
+      "label": "Release artifact",
+      "type": "string",
+      "required": true,
+      "helpMarkDown": "Path relative to Pipeline.Workspace."
+    },
+    {
+      "name": "bundle",
+      "label": "Signed Sigstore bundle",
+      "type": "string",
+      "required": true,
+      "helpMarkDown": "Path relative to Pipeline.Workspace."
+    },
+    {
+      "name": "sourceRepository",
+      "label": "Approved repository",
+      "type": "string",
+      "required": true,
+      "helpMarkDown": "GitHub owner/repository."
+    },
+    {
+      "name": "signerWorkflow",
+      "label": "Approved signing workflow",
+      "type": "string",
+      "required": true,
+      "helpMarkDown": "Full owner/repository/.github/workflows/file.yml path."
+    },
+    {
+      "name": "sourceRef",
+      "label": "Approved source ref",
+      "type": "string",
+      "required": true,
+      "helpMarkDown": "Full refs/heads/ or refs/tags/ ref."
+    },
+    {
+      "name": "sourceCommit",
+      "label": "Approved source commit",
+      "type": "string",
+      "required": true,
+      "helpMarkDown": "Full lowercase 40-character Git commit SHA."
+    }
+  ],
+  "outputVariables": [
+    {
+      "name": "report",
+      "description": "Absolute path to the JSON verification report on the agent."
+    }
+  ],
+  "execution": {
+    "Node20_1": {
+      "target": "index.js"
+    }
+  }
+}

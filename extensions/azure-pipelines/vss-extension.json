@@ -1,0 +1,39 @@
+{
+  "manifestVersion": 1,
+  "id": "signed-release-verifier",
+  "version": "0.1.0",
+  "name": "Signed Release Verifier",
+  "publisher": "replace-with-your-publisher-id",
+  "description": "Verify GitHub build attestations in Azure Pipelines.",
+  "public": false,
+  "targets": [
+    {
+      "id": "Microsoft.VisualStudio.Services"
+    }
+  ],
+  "categories": [
+    "Azure Pipelines"
+  ],
+  "files": [
+    {
+      "path": "verify-release"
+    }
+  ],
+  "content": {
+    "details": {
+      "path": "README.md"
+    }
+  },
+  "contributions": [
+    {
+      "id": "verify-release",
+      "type": "ms.vss-distributed-task.task",
+      "targets": [
+        "ms.vss-distributed-task.tasks"
+      ],
+      "properties": {
+        "name": "verify-release"
+      }
+    }
+  ]
+}
