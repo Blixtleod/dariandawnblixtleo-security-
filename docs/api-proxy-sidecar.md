@@ -1581,7 +1581,8 @@ curl http://172.30.0.30:10000/reflect
 Fields:
 - `configured` — `true` if an API key for this provider was found at startup
 - `models` — list of model IDs fetched from the provider at startup; `null` if the provider is not configured or model fetch failed
-- `model_metadata` — sanitized provider metadata, including pricing and provenance when the provider supplies it; currently Copilot supplies runtime pricing
+- `model_metadata` — sanitized provider metadata, including vision capabilities, pricing, and provenance when the provider supplies it; currently Copilot supplies runtime pricing
+- `model_metadata[].capabilities` — preserves upstream `supports.vision` (including explicit `false`) and `limits.vision` when provided. Other capability fields remain private. Both `/reflect` and the startup `models.json` snapshot include this vision metadata
 - `routing_models` — per-discovered-model endpoint, reasoning-effort, and context metadata used by task routing. `source` identifies provider-supplied or maintained fields; `candidate_metadata_complete: false` means the model cannot be offered as a route. `candidate_metadata_reason` explains known exclusions, such as a Copilot model not enabled in the model picker
 - `routing_models[].automatic_selection_eligible` — AWF's shared provider-metadata decision for automatic model selection. It is `false` for Copilot models explicitly disabled in the picker, models whose live `capabilities.type` is not `chat`, models reporting `capabilities.supports.tool_calls: false`, or models whose advertised endpoints include none of Chat Completions, Responses, or Messages (including an empty endpoint list). Missing metadata remains eligible. `automatic_selection_reason`, when present, gives the provider evidence (`model_picker_disabled`, `non_chat_model`, `tool_calls_unsupported`, or `no_agent_endpoint`). This decision uses the run's provider metadata, not model-name exclusions or maintained endpoint guesses. Explicit IDs and literal alias entries remain selectable even when it is `false`. Consumers that resolve `auto` before calling AWF, including gh-aw's Copilot harness, must use this field instead of independently inferring eligibility. A `true` value does not replace request-specific endpoint, capability, policy, or harness checks; it is independent of `candidate_metadata_complete`. See [the configuration spec](awf-config-spec.md#128-automatic-selection-is-restricted-to-models-that-can-serve-an-agent).
 - `copilot_native_auto` — Copilot-only CLI launch compatibility diagnostic, separate from API-level `automatic_model_selection`; currently `supported: false`. See [native Auto limitations](#copilot-cli-native-auto-routing-not-supported)
@@ -1595,7 +1596,10 @@ safe `providers.<provider>.routing_models` projection containing model IDs,
 supported endpoints, reasoning efforts, and context windows. Missing capability
 fields are unknown; an empty array is an explicit empty list. The session
 artifact uses this projection rather than inferring routing capabilities from
-the pricing-only `model_metadata`.
+`model_metadata`.
+
+Live `GET /models` responses are separate from these snapshots: the proxy forwards
+the upstream model list, including its full `capabilities` objects, unchanged.
 
 ### Model selection endpoint (`POST /select-model`)
 
@@ -2522,9 +2526,15 @@ apiProxy:
   maxAiCredits: 25
 ```
 
-`apiProxy.steering.budget` (default `true`) is the single switch for advisory warnings at 80%, 90%, 95%, and 99% of each budget, plus one "little left" notice per kind (see below); `maxAiCredits` does not enable or disable them. Each kind of notice also needs its own budget: credit notices use `maxAiCredits` or the hard cap, and time notices are sent only when `container.agentTimeout` (CLI: `--agent-timeout`) is set. Credit thresholds use the lower of `maxAiCredits` and the operator-controlled hard cap (10,000 credits by default), or the hard cap alone when no credit budget is configured. Runtime steering uses the actual agent start marker, not the first model request. Host timeout enforcement uses a separate host-controlled deadline and does not trust the agent-writable marker.
+`apiProxy.steering.budget` (default `true`) is the single switch for advisory warnings at 80%, 90%, 95%, and 99% of each budget, plus one "little left" notice per kind (see below); `maxAiCredits` does not enable or disable them. Each kind of notice also needs its own budget: credit notices use `maxAiCredits` or the hard cap, and time notices require `container.agentTimeout` (CLI: `--agent-timeout`) or `apiProxy.steering.deadlineMs`. Credit thresholds use the lower of `maxAiCredits` and the operator-controlled hard cap (10,000 credits by default), or the hard cap alone when no credit budget is configured. For Docker and gVisor, runtime steering uses the host start published when enforcement begins, not an entrypoint marker or the first model request. Enforcement never reads the shared marker.
+
+`apiProxy.steering.deadlineMs` is an optional absolute Unix timestamp in milliseconds for advisory notices, for example an earlier GitHub Actions step deadline. Steering uses the earlier of this timestamp and AWF's hard deadline. It works without a hard timeout and does not change AWF's hard-stop duration. Other runtimes retain their advisory start at the host execution handoff. See [the configuration specification](awf-config-spec.md#101-budget-steering).
 
 To turn notices off, set `apiProxy.steering.budget: false` (CLI: `--no-steering-budget`). Omitting the field leaves them on; `apiProxy.steering.budget: true` (CLI: `--steering-budget`) states the default explicitly. `apiProxy.enableTokenSteering` (CLI: `--enable-token-steering`) remains an alias for `apiProxy.steering.budget`; setting the two to different values is a configuration error. The CLI/config value is the only source of the sidecar's `AWF_ENABLE_TOKEN_STEERING` env var, which is emitted only when steering is enabled.
+
+The same switch enables **output-token steering**. When a response uses at least 50% or 75% of its explicit `max_completion_tokens`, `max_output_tokens`, `max_tokens`, or Gemini `generationConfig.maxOutputTokens`, the proxy queues a notice for that conversation. A provider-reported output-limit finish, or a null finish at the cap with no terminal reason, is a hard hit. Unlike time and credit warnings, these notices are not shared with other conversations. The proxy does not infer a cap from a model's maximum output size: if the request has no explicit cap, only a provider-reported hit can be detected. Responses continuations using `previous_response_id` are linked to a known prior response; unknown IDs are not attributed to another conversation. The in-memory tables are bounded and are lost on proxy restart.
+
+Output-token notices use the same tool-result eligibility and success/claim rules described below. Hard hits rank above all time and credit notices, while output percentage notices rank below them. A later notice supersedes an older output-token notice for that conversation. On upstream acknowledgement, the proxy logs `token_steering`, its threshold or `hit` trigger, and the known output count and cap; token usage records include `steering_delivery` when usage is available. The normalized session stream records the steering event, while its pinned upstream schema does not yet represent output-token delivery details in usage events.
 
 Steering is advisory and delivered only in the body of a later eligible outbound model request. It cannot interrupt a running model request or tool, extend the timeout, raise a budget, guarantee a subsequent request, or guarantee completion/submission. Terminal budget exhaustion still rejects requests normally.
 
@@ -2575,7 +2585,7 @@ For Messages, Chat Completions and Gemini, requests whose conversation is empty 
 
 Known limitation: on Anthropic models older than Claude Opus 4.5 (for example Sonnet 4.5 and Haiku 4.5) with extended thinking, a text block in the final user message starts a new assistant loop and Anthropic strips earlier thinking blocks, so the notice request misses the message-prefix cache once (no worse than the previous system-prompt placement). The next request is tool-result-only again and reads the cache normally. Claude Opus 4.5 and later keep earlier thinking blocks by default and are unaffected; AWF does not apply model-specific handling.
 
-`/reflect` exposes AI-credit `thresholds_crossed`, `thresholds_pending` (threshold percentages only) and `little_left_triggered`, and runtime deadline state at `time_steering` (`started_at_ms`, `percent_elapsed`, and the same threshold and `little_left_triggered` fields).
+`/reflect` exposes AI-credit `thresholds_crossed`, `thresholds_pending` (threshold percentages only) and `little_left_triggered`, and runtime deadline state at `time_steering` (`started_at_ms`, `deadline_at_ms`, `percent_elapsed`, and the same threshold and `little_left_triggered` fields).
 
 ### Introspection
 

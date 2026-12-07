@@ -242,6 +242,7 @@ for shell and GitHub Actions examples.
 - `apiProxy.caCert` → `--api-proxy-ca-cert <path>` *(mounts an additional CA certificate into the api-proxy sidecar and sets `NODE_EXTRA_CA_CERTS` for upstream TLS verification)*
 - `apiProxy.steering.budget` → `--steering-budget` / `--no-steering-budget` *(maps to `AWF_ENABLE_TOKEN_STEERING`; AI-credit and time budget notices are on by default; set to `false` to turn them off; see [§10.1](#101-budget-steering))*
 - `apiProxy.enableTokenSteering` → `--enable-token-steering` *(alias for `apiProxy.steering.budget`; setting both to different values is a configuration error)*
+- `apiProxy.steering.deadlineMs` → *(config-only; maps to `AWF_TIMEOUT_STEERING_DEADLINE_MS` — absolute Unix timestamp in milliseconds for an earlier advisory time-notice deadline; never changes AWF's hard-stop duration; see [§10.1](#101-budget-steering))*
 - `apiProxy.anthropicAutoCache` → `--anthropic-auto-cache`
 - `apiProxy.anthropicCacheTailTtl` → `--anthropic-cache-tail-ttl <5m|1h>`
 - `apiProxy.hostedWeb.claude` → *(config-only; maps to `AWF_CLAUDE_HOSTED_WEB_POLICY` — AWF-owned domain policy for Anthropic-hosted `web_search_*`/`web_fetch_*` server tools; see [§9.8 Claude Hosted Web Search and Fetch](#98-claude-hosted-web-search-and-fetch))*
@@ -1528,6 +1529,12 @@ Budget steering is **on by default**. When `apiProxy.steering.budget` is
 turns notices off; thresholds remain observable but no warning messages are
 injected.
 
+The switch also enables per-response output-token notices at 50% and 75% of an
+explicit request output cap and on a provider-reported output-limit hit. They
+are conversation-scoped and use the same tool-result delivery and claim rules.
+See [output-token steering](api-proxy-sidecar.md#runtime-and-ai-credit-steering)
+for cap detection, ranking, and audit details.
+
 ```yaml
 apiProxy:
   maxAiCredits: 300
@@ -1539,6 +1546,12 @@ container:
 
 `steering.budget` is a boolean. Credit notices use `apiProxy.maxAiCredits`, or
 the hard cap when it is not set; time notices use `container.agentTimeout`.
+An optional, config-only `apiProxy.steering.deadlineMs` sets an absolute Unix
+timestamp in milliseconds for an earlier advisory deadline, such as a GitHub
+Actions step timeout. AWF uses the earlier of that timestamp and its own hard
+deadline. This also works without `container.agentTimeout`; it never changes
+AWF's hard-stop duration. Integrations must calculate this timestamp from their
+own timeout's start time, not from the later AWF agent start.
 Thresholds, triggers, wording, and placement are fixed by AWF and are not
 configurable. `apiProxy.steering` is a closed object: unknown keys are rejected.
 
@@ -1552,11 +1565,16 @@ When `steering.budget` is enabled, the proxy tracks AI-credit and runtime
 thresholds at 80%, 90%, 95%, and 99%, plus one "little left" trigger per kind
 (below). Each kind is tracked independently: credit notices are always available
 because the hard cap applies even without `maxAiCredits`, while time notices
-are sent only when `container.agentTimeout` is set. Credit thresholds use the lower of configured
+are sent only when `container.agentTimeout` or `apiProxy.steering.deadlineMs` is set. Credit thresholds use the lower of configured
 `maxAiCredits` and the operator-controlled hard cap (10,000 credits by default; the hard cap is
 the ceiling when `maxAiCredits` is not configured). Runtime thresholds use the
-agent start marker written by the runtime; the host timeout and API proxy use
-that same start time and deadline.
+host start marker published when `runAgentCommand` begins waiting, after
+container startup and harness observation. For Docker and gVisor, the host
+timeout and API proxy use that same start time and deadline, including across
+retries. Other runtimes retain an advisory start at their host execution handoff.
+The agent does not write or receive a dedicated mount of this marker, and enforcement
+never reads it. An earlier advisory deadline changes only the notices and their
+thresholds, measured from that same host start; it does not stop the agent.
 
 Warnings are advisory and are injected into a later eligible outbound model
 request after a threshold crossing. They do not interrupt an in-progress model
@@ -3157,28 +3175,33 @@ The selector uses these rules:
 
 - **Incumbent.** It keeps the summary's incumbent while it is eligible,
   regardless of its own `last_ok` value. Otherwise it chooses among eligible
-  pairs whose `last_ok` is not `false` (`true`, `null`, or omitted): the pair
-  with the lowest expected cost per success among those that have succeeded here
-  and have a measured cost, else the highest-ranked pair that has succeeded
-  here, else the first qualifying eligible pair. If no usable incumbent exists
-  and every eligible ranked pair has `last_ok: false`, the selector uses the
-  first eligible ranked pair as a provisional scoring baseline without
-  installing an incumbent (`incumbent.after` stays equal to `incumbent.before`,
-  so no pair's test budget resets).
-- **Switch.** A rival with its own record and `last_ok !== false` takes over
-  when its expected success rate exceeds its need, the rate at which it would
-  cost no more per success than the incumbent's optimistic rate. Switching needs
-  no permission to explore. A rival that won on an estimate and cannot price
-  itself keeps that estimate.
+  pairs that have at least one counted win (`wins > 0`) and whose `last_ok` is
+  not `false` (`true`, `null`, or omitted): the pair with the lowest expected
+  cost per success among those with a measured cost, else the highest-ranked
+  such pair. If no usable incumbent exists and no eligible ranked pair qualifies
+  for promotion, the selector uses the first eligible ranked pair as a
+  provisional scoring baseline without installing an incumbent
+  (`incumbent.after` stays equal to `incumbent.before`, so no pair's test budget
+  resets) and without running direct takeover comparisons against it.
+- **Switch.** Against an established or promoted incumbent (never a provisional
+  baseline), a rival with its own record, at least one counted win (`wins > 0`),
+  and `last_ok !== false` takes over when its expected success rate exceeds its
+  need, the rate at which it would cost no more per success than the incumbent's
+  optimistic rate. Switching needs no permission to explore. A rival that won on
+  an estimate and cannot price itself keeps that estimate.
 - **Test.** The shortlist is the first effort of up to three distinct base models
   in rank order, with the incumbent (or provisional baseline) representing its
-  own base if that base is on the shortlist. The rival with the best optimistic
-  score is tested if its optimistic rate exceeds its need and it has fewer than
-  20 tests; a rival with `last_ok: false` remains eligible for challenger tests
-  within its 20-test cap. When using an unpriceable provisional baseline (no
-  measurable cost or tokens and `last_ok: false`), the selector instead targets
-  the next eligible distinct ranked shortlist pair with fewer than 20 tests
-  without promoting it.
+  own base if that base is on the shortlist. When the incumbent or provisional
+  baseline has a measured cost or priceable token evidence, the rival with the
+  best optimistic score is tested if its optimistic rate exceeds its need and it
+  has fewer than 20 tests; a rival with `last_ok: false` or zero wins remains
+  eligible for challenger tests within its 20-test cap. On an untried
+  provisional baseline with no cost or token evidence and no counted failure,
+  the selector serves the first eligible ranked pair directly so the opening run
+  establishes baseline evidence. When a provisional baseline has failed without
+  measurable cost or priceable tokens (`last_ok: false` or `losses > 0`), the
+  selector instead targets the next eligible distinct ranked shortlist pair with
+  fewer than 20 tests without promoting it.
 - **Permission.** A test needs `explore.allowed`, attempt 1, a test turn
   (`explore.turn`), and zero earlier turn-holders in flight
   (`explore.in_flight === 0`), with a fixed recorded concurrency `capacity` of
@@ -3195,7 +3218,9 @@ at the pair's own tariff and scales only the incumbent model's share of the cost
 If the incumbent has a measured total `credits` and `model_credits` exceeds
 `credits`, or if a computed estimate is negative or non-finite, the selector
 refuses the estimate (returning no cost for that rival) without invalidating the
-summary. Prices use the meter's semantics at the default tier and list price,
+summary. A zero baseline tariff permits token-only estimates for an unmeasured
+provisional baseline, but not for an incumbent or for repricing measured cost.
+Prices use the meter's semantics at the default tier and list price,
 with one cross-family adjustment for `cache_write` tokens: when the incumbent
 has non-zero `cache_write` tokens and a challenger's verified tariff has an
 explicit `cacheWrite` rate, `cache_write` tokens are priced at that rate; when
