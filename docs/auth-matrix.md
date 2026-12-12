@@ -161,6 +161,10 @@ AWF follows Anthropic's SDK behavior: JWT-bearer `POST /v1/oauth/token` exchange
 
 **Official references:** [Anthropic WIF documentation](https://platform.claude.com/docs/en/manage-claude/workload-identity-federation) · [Anthropic TypeScript SDK federation exchange](https://raw.githubusercontent.com/anthropics/anthropic-sdk-typescript/3b45cd3b69c956ac63384fdb09ce1d8109f3fa80/src/lib/credentials/oidc-federation.ts)
 
+### Azure GitHub OIDC
+
+With `AWF_AUTH_TYPE=github-oidc`, `AWF_AUTH_PROVIDER=azure`, and both `AWF_AUTH_AZURE_TENANT_ID` and `AWF_AUTH_AZURE_CLIENT_ID` set, configure `apiProxy.targets.anthropic.host` to point to your Entra-protected Anthropic Messages gateway. Claude receives the sidecar URL and a placeholder; the Entra access token stays in the sidecar. No `ANTHROPIC_API_KEY` is needed. Without an explicit target, Azure OIDC does not enable the Anthropic route.
+
 ### Custom Auth Header
 
 `AWF_ANTHROPIC_AUTH_HEADER` overrides the header name (default: `x-api-key`). Useful for enterprise gateways that expect a different header. The reserved trace headers `traceparent`, `tracestate` and `baggage` are rejected at startup (`Invalid AWF_ANTHROPIC_AUTH_HEADER value: trace context headers are reserved`).
@@ -749,14 +753,14 @@ Azure, AWS, GCP and Databricks OIDC credentials (`AWF_AUTH_PROVIDER=azure|aws|gc
 **Token exchange:** `GET https://sts.<region>.amazonaws.com/?Action=AssumeRoleWithWebIdentity`  
 **Result:** Temporary credentials (AccessKeyId, SecretAccessKey, SessionToken), cached and refreshed by `AwsOidcTokenProvider`
 
-**Request signing:** SigV4 with service `bedrock-runtime`, applied after body transforms and repeated for retries
+**Request signing:** SigV4 with service `bedrock`, applied after body transforms and repeated for retries
 
 **Implementation:** `containers/api-proxy/aws-oidc-token-provider.js`, `containers/api-proxy/aws-sigv4.js`
 
 **Official docs:** https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_oidc.html
 
 :::note[Signing boundary and fail-closed behavior]
-The request layer signs the HTTP method, canonical path and sorted query, final body SHA-256, exact regional Bedrock Runtime host, region, and `bedrock-runtime` service. It includes the STS session token and re-signs retries. Missing/expired credentials return `503` without opening an upstream connection. To prevent credential disclosure, other target hosts and WebSocket upgrades are rejected.
+The request layer signs the HTTP method, canonical path and sorted query, final body SHA-256, exact regional Bedrock Runtime host, region, and `bedrock` service. It includes the STS session token and re-signs retries. Missing/expired credentials return `503` without opening an upstream connection. To prevent credential disclosure, other target hosts and WebSocket upgrades are rejected.
 :::
 
 ### GCP (Workload Identity Federation)

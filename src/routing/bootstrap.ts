@@ -9,18 +9,25 @@ import { resolveRuntimeImageFor } from '../image-resolver';
 import { runtimeUsesComposeAgent } from '../container-runtime';
 import { findDockerSocketExposingMount } from '../enclave/mount-policy';
 import { applyHostPathPrefixToVolumes } from '../services/host-path-prefix';
-import { HOME_TOOL_SUBDIRS } from '../config/mount-policy';
+import { buildSystemMounts } from '../services/agent-volumes/system-mounts';
+import { buildContainerWorkDirMounts } from '../services/agent-volumes/workspace-mounts';
+import { etcAllowlist, HOME_TOOL_SUBDIRS } from '../config/mount-policy';
+import { resolveCloudHypervisorToolCacheSource } from '../cloud-hypervisor/exports';
+import { resolveRunnerToolCachePath } from '../runner-tool-cache';
 
-// Import the proxy-owned validator through its declaration file so the host and
-// proxy keep one contract for the staged planning conversation.
+// Import the proxy-owned validators through their declaration file so the host and
+// proxy keep one contract for staged routing inputs.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { validateConversation } = require('../../containers/api-proxy/routing-contract') as typeof import('../../containers/api-proxy/routing-contract');
+const routingContract = require('../../containers/api-proxy/routing-contract') as typeof import('../../containers/api-proxy/routing-contract');
+const { MAX_SUBAGENTS_FILE_BYTES, validateConversation, validateSubagents } = routingContract;
 
 export const ROUTING_CONTAINER_INPUT_DIR = '/run/awf-routing/input';
 export const ROUTING_CONTAINER_OUTPUT_DIR = '/run/awf-routing/output';
 export const ROUTING_CONTAINER_CONVERSATION_FILE = `${ROUTING_CONTAINER_INPUT_DIR}/conversation.json`;
 export const ROUTING_CONTAINER_ADAPTIVE_FILE = `${ROUTING_CONTAINER_INPUT_DIR}/adaptive-summary.json`;
+export const ROUTING_CONTAINER_SUBAGENTS_FILE = `${ROUTING_CONTAINER_INPUT_DIR}/subagents.json`;
 export const ROUTING_SELECTION_TIMEOUT_MS = 90_000;
+export const ROUTING_SUBAGENTS_WAIT_TIMEOUT_MS = 45_000;
 const MAX_CONVERSATION_BYTES = 1_048_576;
 const MAX_RESULT_BYTES = 16_384;
 // The proxy enforces the 16 KiB summary bound; the host only refuses to stage anything larger than this.
@@ -88,16 +95,33 @@ function overlapsAgentVisiblePath(config: WrapperConfig, root: string): boolean 
   )[0];
   const daemonRoot = normalizeForOverlap(parseMountSource(translatedRootMount) ?? root);
   const home = resolveAgentHome(config);
+  const workspaceDir = process.env.GITHUB_WORKSPACE || process.cwd();
+  const composeAgent = runtimeUsesComposeAgent(config.containerRuntime);
+  let toolCache: string | undefined;
+  if (composeAgent) {
+    // The tool cache can also be copied into the chroot home instead of bind-mounted on NFS.
+    toolCache = resolveRunnerToolCachePath(config, home);
+  } else if (config.containerRuntime === 'cloud-hypervisor') {
+    toolCache = resolveCloudHypervisorToolCacheSource(process.env, config.cloudHypervisor?.mountPolicy);
+  }
+  const composeMounts = composeAgent ? [
+    ...buildSystemMounts(workspaceDir, config.chrootBinariesSourcePath),
+    ...buildContainerWorkDirMounts({ config, workspaceDir, effectiveHome: home }),
+  ] : [];
   const visibleSources = [
     config.workDir,
     `${config.workDir}-chroot-home`,
-    process.env.GITHUB_WORKSPACE || process.cwd(),
+    workspaceDir,
     '/tmp',
-    // Mounted into every agent: the home tool directories and gh-aw's runner temp tree.
+    // Mounted into every agent: the home tool directories, gh-aw's runner temp tree,
+    // and (for compose runtimes) read-only system directories and /etc allowlist entries.
     ...HOME_TOOL_SUBDIRS.map((subdir) => path.join(home, subdir)),
+    ...(composeAgent ? etcAllowlist() : []),
+    ...(toolCache ? [toolCache] : []),
     ...(process.env.RUNNER_TEMP ? [path.join(process.env.RUNNER_TEMP, 'gh-aw')] : []),
     ...(config.sessionStateDir ? [config.sessionStateDir] : []),
-    ...(config.volumeMounts ?? []).map((volume) => parseMountSource(volume)).filter((value): value is string => !!value),
+    ...[...composeMounts, ...(config.volumeMounts ?? [])]
+      .map(parseMountSource).filter((value): value is string => value !== undefined),
   ];
 
   for (const visible of visibleSources) {
@@ -118,6 +142,56 @@ function assertRoutingRootDoesNotOverlapAgentMounts(config: WrapperConfig, root:
   }
 }
 
+type PrivateRoutingJsonRead =
+  | { status: 'present'; value: unknown; rawBytes: Buffer }
+  | { status: 'missing' | 'open-error' | 'not-regular' | 'oversized' | 'short-read' | 'invalid-json' }
+  | { status: 'read-error'; error: unknown };
+
+function readPrivateRoutingJson(
+  filename: string,
+  maxBytes: number,
+  policy: 'stat-sized' | 'detect-growth',
+): PrivateRoutingJsonRead {
+  let descriptor: number;
+  try {
+    descriptor = fs.openSync(
+      filename,
+      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0),
+    );
+  } catch (error) {
+    return { status: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'open-error' };
+  }
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile() || stat.nlink !== 1) return { status: 'not-regular' };
+    if (stat.size > maxBytes) return { status: 'oversized' };
+
+    const detectGrowth = policy === 'detect-growth';
+    const buffer = Buffer.alloc(detectGrowth ? maxBytes + 1 : stat.size);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = fs.readSync(descriptor, buffer, length, buffer.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    if (detectGrowth && length > maxBytes) return { status: 'oversized' };
+    // The zero-filled tail of a short stat-sized result could never parse as JSON.
+    if (!detectGrowth && length !== buffer.length) return { status: 'short-read' };
+
+    const bytes = detectGrowth ? buffer.subarray(0, length) : buffer;
+    try {
+      const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      return { status: 'present', value, rawBytes: bytes };
+    } catch {
+      return { status: 'invalid-json' };
+    }
+  } catch (error) {
+    return { status: 'read-error', error };
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
 type StagedAdaptiveSummary =
   | { status: 'present'; summary: unknown }
   | { status: 'missing' }
@@ -128,35 +202,9 @@ type StagedAdaptiveSummary =
  * the proxy's decision; the host records only whether it found a parsable file.
  */
 function readAdaptiveSummary(source: string): StagedAdaptiveSummary {
-  let descriptor: number;
-  try {
-    descriptor = fs.openSync(
-      source,
-      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0),
-    );
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { status: 'missing' } : { status: 'invalid' };
-  }
-  try {
-    const stat = fs.fstatSync(descriptor);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_ADAPTIVE_SUMMARY_BYTES) return { status: 'invalid' };
-    const buffer = Buffer.alloc(MAX_ADAPTIVE_SUMMARY_BYTES + 1);
-    let length = 0;
-    while (length < buffer.length) {
-      const count = fs.readSync(descriptor, buffer, length, buffer.length - length, null);
-      if (count === 0) break;
-      length += count;
-    }
-    if (length > MAX_ADAPTIVE_SUMMARY_BYTES) return { status: 'invalid' };
-    return {
-      status: 'present',
-      summary: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length))),
-    };
-  } catch {
-    return { status: 'invalid' };
-  } finally {
-    fs.closeSync(descriptor);
-  }
+  const read = readPrivateRoutingJson(source, MAX_ADAPTIVE_SUMMARY_BYTES, 'detect-growth');
+  if (read.status === 'present') return { status: 'present', summary: read.value };
+  return { status: read.status === 'missing' ? 'missing' : 'invalid' };
 }
 
 /**
@@ -230,45 +278,42 @@ function assertRoutingHostSupported(config: WrapperConfig): void {
   }
 }
 
+function readValidatedPrivateRoutingJson<T>(
+  source: string,
+  maxBytes: number,
+  label: string,
+  validate: (value: unknown) => T,
+): { value: T; rawBytes: Buffer } {
+  const read = readPrivateRoutingJson(source, maxBytes, 'stat-sized');
+  switch (read.status) {
+    case 'missing':
+    case 'open-error':
+    case 'short-read':
+      throw new Error(`The ${label} is unavailable`);
+    case 'not-regular':
+      throw new Error(`The ${label} must be a regular file`);
+    case 'oversized':
+      throw new Error(`The ${label} exceeds ${maxBytes} bytes`);
+    case 'read-error':
+      throw read.error;
+    case 'present':
+      try {
+        return { value: validate(read.value), rawBytes: read.rawBytes };
+      } catch {
+        break;
+      }
+    case 'invalid-json':
+      break;
+  }
+  throw new Error(`The ${label} is invalid`);
+}
+
 function readPrivateConversation(source: string): unknown {
-  let descriptor: number;
-  try {
-    descriptor = fs.openSync(
-      source,
-      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0),
-    );
-  } catch {
-    throw new Error('The routing conversation is unavailable');
-  }
-  try {
-    const stat = fs.fstatSync(descriptor);
-    if (!stat.isFile() || stat.nlink !== 1) {
-      throw new Error('The routing conversation must be a regular file');
-    }
-    if (stat.size > MAX_CONVERSATION_BYTES) {
-      throw new Error(`The routing conversation exceeds ${MAX_CONVERSATION_BYTES} bytes`);
-    }
-    const buffer = Buffer.alloc(stat.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const count = fs.readSync(descriptor, buffer, offset, buffer.length - offset, null);
-      if (count === 0) break;
-      offset += count;
-    }
-    if (offset !== buffer.length) {
-      throw new Error('The routing conversation is unavailable');
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer));
-      validateConversation(parsed);
-    } catch {
-      throw new Error('The routing conversation is invalid');
-    }
-    return parsed;
-  } finally {
-    fs.closeSync(descriptor);
-  }
+  return readValidatedPrivateRoutingJson(source, MAX_CONVERSATION_BYTES, 'routing conversation', validateConversation).value;
+}
+
+function readPrivateSubagents(source: string): { value: Record<string, { provider: 'copilot' | 'openai' | 'anthropic'; conversation: unknown }>; rawBytes: Buffer } {
+  return readValidatedPrivateRoutingJson(source, MAX_SUBAGENTS_FILE_BYTES, 'routing sub-agents file', validateSubagents);
 }
 
 function ensurePrivateDir(dir: string): void {
@@ -288,23 +333,36 @@ function chownToSafeIdentity(target: string): void {
   }
 }
 
-function writeJsonNoFollow(filename: string, value: unknown): void {
-  const content = `${JSON.stringify(value)}\n`;
+function writeBytesNoFollow(filename: string, content: string | Buffer): void {
   const descriptor = fs.openSync(
     filename,
     fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0),
     0o600,
   );
   try {
-    fs.writeFileSync(descriptor, content, 'utf8');
+    if (typeof content === 'string') {
+      fs.writeFileSync(descriptor, content, 'utf8');
+    } else {
+      fs.writeFileSync(descriptor, content);
+    }
     fs.fsyncSync(descriptor);
   } finally {
     fs.closeSync(descriptor);
   }
 }
 
+function writeJsonNoFollow(filename: string, value: unknown): void {
+  writeBytesNoFollow(filename, `${JSON.stringify(value)}\n`);
+}
+
 export function stageRoutingConversation(config: WrapperConfig): ModelRoutingBootstrapState | undefined {
   if (config.experimentalModelRouting !== true || !config.modelRouting) return undefined;
+
+  const hasMainTask = config.modelRouting.task !== undefined;
+  const subagentsFile = config.modelRouting.subagentsFile;
+  if (!hasMainTask && subagentsFile === undefined) {
+    throw new Error('apiProxy.routing requires task or subagentsFile');
+  }
 
   assertRoutingHostSupported(config);
   const root = routingRootForWorkDir(config.workDir, resolveAgentHome(config));
@@ -313,8 +371,14 @@ export function stageRoutingConversation(config: WrapperConfig): ModelRoutingBoo
   if (adaptiveSummaryFile !== undefined && overlapsAgentVisiblePath(config, adaptiveSummaryFile)) {
     throw new Error('apiProxy.routing.adaptiveSummaryFile must not be in an agent-visible path');
   }
+  if (subagentsFile !== undefined && overlapsAgentVisiblePath(config, subagentsFile)) {
+    throw new Error('apiProxy.routing.subagentsFile must not be in an agent-visible path');
+  }
 
-  const conversation = readPrivateConversation(config.modelRouting.task.conversationFile);
+  const conversation = hasMainTask
+    ? readPrivateConversation(config.modelRouting.task!.conversationFile)
+    : undefined;
+  const subagents = subagentsFile === undefined ? undefined : readPrivateSubagents(subagentsFile);
   const inputDir = path.join(root, 'input');
   const outputDir = path.join(root, 'output');
   fs.rmSync(root, { recursive: true, force: true });
@@ -323,70 +387,65 @@ export function stageRoutingConversation(config: WrapperConfig): ModelRoutingBoo
   ensurePrivateDir(outputDir);
   for (const dir of [root, inputDir, outputDir]) chownToSafeIdentity(dir);
 
-  const inputFile = path.join(inputDir, 'conversation.json');
+  const inputFile = conversation === undefined ? undefined : path.join(inputDir, 'conversation.json');
   const adaptiveInputFile = adaptiveSummaryFile === undefined ? undefined : path.join(inputDir, 'adaptive-summary.json');
+  const subagentsInputFile = subagents === undefined ? undefined : path.join(inputDir, 'subagents.json');
   try {
-    writeJsonNoFollow(inputFile, conversation);
-    chownToSafeIdentity(inputFile);
+    if (inputFile !== undefined) {
+      writeJsonNoFollow(inputFile, conversation);
+      chownToSafeIdentity(inputFile);
+    }
     if (adaptiveInputFile !== undefined) {
       writeJsonNoFollow(adaptiveInputFile, readAdaptiveSummary(adaptiveSummaryFile!));
       chownToSafeIdentity(adaptiveInputFile);
+    }
+    if (subagentsInputFile !== undefined) {
+      // Stage the exact validated bytes so a 1 MiB file never grows past the proxy cap.
+      writeBytesNoFollow(subagentsInputFile, subagents!.rawBytes);
+      chownToSafeIdentity(subagentsInputFile);
     }
   } catch (error) {
     fs.rmSync(root, { recursive: true, force: true });
     throw error;
   }
 
-  const state = Object.freeze({
+  const state: ModelRoutingBootstrapState = Object.freeze({
     root,
     inputDir,
     outputDir,
-    inputFile,
-    containerInputFile: ROUTING_CONTAINER_CONVERSATION_FILE,
     containerOutputDir: ROUTING_CONTAINER_OUTPUT_DIR,
+    ...(inputFile === undefined ? {} : {
+      inputFile,
+      containerInputFile: ROUTING_CONTAINER_CONVERSATION_FILE,
+    }),
     ...(adaptiveInputFile === undefined ? {} : {
       adaptiveInputFile,
       containerAdaptiveInputFile: ROUTING_CONTAINER_ADAPTIVE_FILE,
+    }),
+    ...(subagentsInputFile === undefined ? {} : {
+      subagentsInputFile,
+      containerSubagentsInputFile: ROUTING_CONTAINER_SUBAGENTS_FILE,
     }),
   });
   config.modelRoutingBootstrap = state;
   config.modelRouting = {
     ...config.modelRouting,
-    task: { conversationFile: ROUTING_CONTAINER_CONVERSATION_FILE },
+    ...(hasMainTask ? { task: { conversationFile: ROUTING_CONTAINER_CONVERSATION_FILE } } : {}),
+    ...(subagentsFile === undefined ? {} : { subagentsFile: ROUTING_CONTAINER_SUBAGENTS_FILE }),
   };
   return state;
 }
 
 function readRoutingResultFile(filename: string): RoutingResultRead {
-  let descriptor: number;
-  try {
-    descriptor = fs.openSync(
-      filename,
-      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0),
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { found: false };
+  const read = readPrivateRoutingJson(filename, MAX_RESULT_BYTES, 'stat-sized');
+  if (read.status === 'missing') return { found: false };
+  if (read.status === 'open-error') {
     throw toRoutingFailureExit('Model routing result could not be read');
   }
-  try {
-    const stat = fs.fstatSync(descriptor);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_RESULT_BYTES) {
-      throw toRoutingFailureExit('Model routing result is invalid');
-    }
-    const buffer = Buffer.alloc(stat.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const count = fs.readSync(descriptor, buffer, offset, buffer.length - offset, null);
-      if (count === 0) break;
-      offset += count;
-    }
-    return { found: true, value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer)) };
-  } catch (error) {
-    if (error instanceof RoutingFailureExitError) throw error;
+  if (read.status !== 'present') {
     throw toRoutingFailureExit('Model routing result is invalid');
-  } finally {
-    fs.closeSync(descriptor);
   }
+  return { found: true, value: read.value };
 }
 
 function isFailureRecord(value: unknown): value is RoutingFailureRecord {
@@ -424,8 +483,22 @@ function isSelectionRecord(value: unknown): boolean {
     sourceValid && reasonValid && tierValid;
 }
 
-function routingFailureMessage(record: RoutingFailureRecord): string {
-  return `Model routing failed (${record.code}): ${record.detail}`;
+function checkRoutingFailure(outputDir: string, filename: 'failure.json' | 'runtime-failure.json'): void {
+  const failure = readRoutingResultFile(path.join(outputDir, filename));
+  if (!failure.found) return;
+  if (!isFailureRecord(failure.value)) {
+    const kind = filename === 'runtime-failure.json' ? 'runtime failure' : 'failure';
+    throw toRoutingFailureExit(`Model routing ${kind} result is invalid`);
+  }
+  const { code, detail } = failure.value;
+  throw toRoutingFailureExit(`Model routing failed (${code}): ${detail}`);
+}
+
+function isSubagentsReadyRecord(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return record.schema === 'awf-routing-subagents-ready/v1' &&
+    (record.status === 'ready' || record.status === 'degraded');
 }
 
 function sleep(ms: number): Promise<void> {
@@ -435,39 +508,52 @@ function sleep(ms: number): Promise<void> {
 export async function waitForRoutingSelection(
   state: ModelRoutingBootstrapState | undefined,
   timeoutMs = ROUTING_SELECTION_TIMEOUT_MS,
+  subagentsTimeoutMs = ROUTING_SUBAGENTS_WAIT_TIMEOUT_MS,
 ): Promise<void> {
   if (!state) return;
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const failure = readRoutingResultFile(path.join(state.outputDir, 'failure.json'));
-    if (failure.found) {
-      if (isFailureRecord(failure.value)) throw toRoutingFailureExit(routingFailureMessage(failure.value));
-      throw toRoutingFailureExit('Model routing failure result is invalid');
+  const needsMain = state.inputFile !== undefined;
+  const needsSubagents = state.subagentsInputFile !== undefined;
+  const startedAt = Date.now();
+
+  if (needsMain) {
+    const mainDeadline = startedAt + timeoutMs;
+    for (;;) {
+      checkRoutingFailure(state.outputDir, 'failure.json');
+      const selection = readRoutingResultFile(path.join(state.outputDir, 'selection.json'));
+      if (selection.found) {
+        if (!isSelectionRecord(selection.value)) throw toRoutingFailureExit('Model routing selection result is invalid');
+        break;
+      }
+      if (Date.now() >= mainDeadline) {
+        throw toRoutingFailureExit('Model routing selection timed out');
+      }
+      await sleep(POLL_INTERVAL_MS);
     }
-    const selection = readRoutingResultFile(path.join(state.outputDir, 'selection.json'));
-    if (selection.found) {
-      if (!isSelectionRecord(selection.value)) throw toRoutingFailureExit('Model routing selection result is invalid');
-      return;
+  }
+
+  if (needsSubagents) {
+    const subagentsDeadline = startedAt + Math.min(timeoutMs, subagentsTimeoutMs);
+    for (;;) {
+      const ready = readPrivateRoutingJson(path.join(state.outputDir, 'subagents-ready.json'), MAX_RESULT_BYTES, 'stat-sized');
+      if (ready.status === 'present' && isSubagentsReadyRecord(ready.value)) {
+        return;
+      }
+      if (ready.status !== 'missing') {
+        // Sub-agent startup classification degrades non-fatally; never fail the job on a corrupt readiness signal.
+        return;
+      }
+      if (Date.now() >= subagentsDeadline) {
+        return;
+      }
+      await sleep(POLL_INTERVAL_MS);
     }
-    if (Date.now() >= deadline) {
-      throw toRoutingFailureExit('Model routing selection timed out');
-    }
-    await sleep(POLL_INTERVAL_MS);
   }
 }
 
 export function verifyRoutingCompletion(state: ModelRoutingBootstrapState | undefined): void {
-  if (!state) return;
-  const failure = readRoutingResultFile(path.join(state.outputDir, 'failure.json'));
-  if (failure.found) {
-    if (isFailureRecord(failure.value)) throw toRoutingFailureExit(routingFailureMessage(failure.value));
-    throw toRoutingFailureExit('Model routing failure result is invalid');
-  }
-  const runtimeFailure = readRoutingResultFile(path.join(state.outputDir, 'runtime-failure.json'));
-  if (runtimeFailure.found) {
-    if (isFailureRecord(runtimeFailure.value)) throw toRoutingFailureExit(routingFailureMessage(runtimeFailure.value));
-    throw toRoutingFailureExit('Model routing runtime failure result is invalid');
-  }
+  if (!state || state.inputFile === undefined) return;
+  checkRoutingFailure(state.outputDir, 'failure.json');
+  checkRoutingFailure(state.outputDir, 'runtime-failure.json');
   const selection = readRoutingResultFile(path.join(state.outputDir, 'selection.json'));
   if (!selection.found || !isSelectionRecord(selection.value)) {
     throw toRoutingFailureExit('Model routing selection result is invalid');

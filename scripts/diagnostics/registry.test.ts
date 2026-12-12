@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { validateDomainOrPattern } from '../../src/domain-validation';
 
 import {
@@ -127,6 +127,13 @@ describe('diagnosis registry', () => {
     const doctor = fs.readFileSync(
       path.join(REPO_ROOT, '.github/workflows/self-hosted-runner-doctor.md'), 'utf8'
     );
+    const b3 = catalog.split('\n').find((line) => line.startsWith('| B3 |'));
+    expect(b3?.match(/(?<!\\)\|/g)).toHaveLength(7);
+    for (const note of [catalog.match(/^\| B9 \|.*$/m)?.[0], doctor.match(/^B9 \/.*$/m)?.[0]]) {
+      expect(note).toContain('/run/awf-lib/trust');
+      expect(note).toContain('SSL_CERT_DIR');
+      expect(note).not.toContain('/tmp/awf-lib/system-ca-certificates.crt');
+    }
     for (const id of ['A30', 'A31', 'C11']) {
       const row = catalog.split('\n').find((line) => line.startsWith(`| ${id} |`))!;
       expect(row).toBeDefined();
@@ -260,6 +267,42 @@ describe('diagnosis registry', () => {
     expect(finding.probe.command).toContain('.primaryFailure');
     expect(finding.probe.command).toContain('.stages');
     expect(finding.probe.command).not.toContain('enclave-session.log');
+  });
+
+  it('routes RT-011 for gVisor and probes the initialized command environment', () => {
+    const finding = loaded.find((entry) => entry.finding.id === 'RT-011')!.finding;
+    expect(searchFindings(loaded, {
+      text: finding.symptoms[0], boundary: 'runtime', runtime: 'gvisor',
+    }).map(({ id }) => id)).toContain('RT-011');
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-011-probe-'));
+    try {
+      fs.chmodSync(root, 0o755);
+      const writable = path.join(root, 'writable');
+      const readonly = path.join(root, 'readonly');
+      const file = path.join(root, 'file');
+      fs.mkdirSync(writable, { mode: 0o777 });
+      fs.chmodSync(writable, 0o777);
+      fs.mkdirSync(readonly, { mode: 0o555 });
+      fs.writeFileSync(file, '');
+      const identity = process.getuid?.() === 0 ? { uid: 65534, gid: 65534 } : {};
+      for (const [value, status, message] of [
+        ['', 1, 'chrome-config-home-missing'],
+        ['relative/path', 1, 'chrome-config-home-not-absolute'],
+        [path.join(root, 'missing'), 1, 'chrome-config-home-not-writable-directory'],
+        [file, 1, 'chrome-config-home-not-writable-directory'],
+        [readonly, 1, 'chrome-config-home-not-writable-directory'],
+        [writable, 0, 'chrome-config-home-ready'],
+      ] as const) {
+        const result = spawnSync('sh', ['-c', finding.probe.command], {
+          ...identity, env: { CHROME_CONFIG_HOME: value }, encoding: 'utf8',
+        });
+        expect(result.status).toBe(status);
+        expect(result.stdout.trim()).toBe(message);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('limits CI-004 to validated invocation results and non-result finalization failures', () => {

@@ -43,11 +43,15 @@ function passesStaticModelPreflight(wireModel, provider, options = {}) {
 }
 
 function resolveEffectiveFallbackObjective(objective, classification) {
-  if (typeof objective === 'string') return objective;
-  if (!objective || typeof objective !== 'object') return 'default';
-  const effectiveMode = objective.mode === 'auto' &&
-    classification?.mode && classification.mode !== 'unknown'
+  const recommendedMode = classification?.mode && classification.mode !== 'unknown'
     ? classification.mode
+    : null;
+  if (typeof objective === 'string') {
+    return objective === 'auto' && recommendedMode ? recommendedMode : objective;
+  }
+  if (!objective || typeof objective !== 'object') return 'default';
+  const effectiveMode = objective.mode === 'auto' && recommendedMode
+    ? recommendedMode
     : objective.mode;
   return { ...objective, mode: effectiveMode };
 }
@@ -108,18 +112,7 @@ function rankTierFallbackPool(pool, options = {}) {
   return Object.freeze(ranked);
 }
 
-/**
- * Run the shared read-only admission, effort/protocol, preflight, and
- * coding-tier fallback selection core over a normalized catalogue snapshot.
- *
- * Returns the full guarded ranked array (`[]` when no candidate passes) so
- * both single-pick endpoints and proxy retry loops share the exact same pool
- * and ordering.
- *
- * @param {object} options
- * @returns {ReadonlyArray<object>}
- */
-function selectTierFallbackCandidates(options) {
+function buildSelectorCandidatePool(options) {
   const {
     catalogue,
     policy = {},
@@ -128,13 +121,9 @@ function selectTierFallbackCandidates(options) {
     supportedEfforts,
     allowNoEffort = true,
     effortOverride = null,
-    objective = 'default',
-    classification = null,
-    codingTiers = DEFAULT_CODING_TIERS,
     eligibilityStore = proxyEligibilityStore,
     eligibilityScope,
     eligibilityRequest: suppliedEligibilityRequest,
-    runtimeCatalog,
     allowEmptySupportedEfforts = false,
     allowUnknownNoEffort = false,
     allowSelectorEndpoints = false,
@@ -142,7 +131,7 @@ function selectTierFallbackCandidates(options) {
   } = options;
 
   if (catalogue?.discovery === 'complete' && Array.isArray(catalogue.models) && catalogue.models.length === 0) {
-    return EMPTY_CANDIDATES;
+    return null;
   }
 
   const eligibilityRequest = suppliedEligibilityRequest || {
@@ -151,9 +140,8 @@ function selectTierFallbackCandidates(options) {
   };
   pinRequestEligibility(eligibilityRequest);
 
-  let pool;
   try {
-    pool = buildRoutingCandidates({
+    const pool = buildRoutingCandidates({
       catalogue,
       policy,
       candidateModels,
@@ -167,20 +155,45 @@ function selectTierFallbackCandidates(options) {
       requiresTools,
       eligibilityRequest,
     });
+    return { pool, eligibilityRequest };
   } catch (error) {
     if (error instanceof RoutingError &&
         (error.code === 'model_policy_violation' || error.code === 'no_route')) {
-      return EMPTY_CANDIDATES;
+      return null;
     }
     throw error;
   }
+}
 
-  return rankTierFallbackPool(pool, {
+/**
+ * Run the shared read-only admission, effort/protocol, preflight, and
+ * coding-tier fallback selection core over a normalized catalogue snapshot.
+ *
+ * Returns the full guarded ranked array (`[]` when no candidate passes) so
+ * both single-pick endpoints and proxy retry loops share the exact same pool
+ * and ordering.
+ *
+ * @param {object} options
+ * @returns {ReadonlyArray<object>}
+ */
+function selectTierFallbackCandidates(options) {
+  const {
+    policy = {},
+    objective = 'default',
+    classification = null,
+    codingTiers = DEFAULT_CODING_TIERS,
+    runtimeCatalog,
+  } = options;
+
+  const built = buildSelectorCandidatePool(options);
+  if (!built) return EMPTY_CANDIDATES;
+
+  return rankTierFallbackPool(built.pool, {
     objective,
     classification,
     codingTiers,
     policy,
-    eligibilityRequest,
+    eligibilityRequest: built.eligibilityRequest,
     ...(Object.hasOwn(options, 'pricingCatalogue') ? { pricingCatalogue: options.pricingCatalogue } : {}),
     runtimeCatalog,
     applyPreflight: true,
@@ -189,6 +202,7 @@ function selectTierFallbackCandidates(options) {
 
 module.exports = {
   EMPTY_CANDIDATES,
+  buildSelectorCandidatePool,
   passesStaticModelPreflight,
   rankTierFallbackPool,
   resolveEffectiveFallbackObjective,

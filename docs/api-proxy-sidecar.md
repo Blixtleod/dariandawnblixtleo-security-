@@ -980,7 +980,7 @@ for the configuration and enforcement contract.
 
 The sidecar container:
 - **Image**: `ghcr.io/github/gh-aw-firewall/api-proxy:latest`
-- **Base**: `node:22-alpine`
+- **Base**: `node:26.14.0-alpine3.24` (pinned by digest in `containers/api-proxy/Dockerfile`)
 - **Network**: `awf-net` at `172.30.0.30`
 - **Ports**: 10000 (OpenAI), 10001 (Anthropic), 10002 (GitHub Copilot), 10003 (Google Gemini), 10004 (Google Vertex AI), 10005 (Azure Foundry, optional: binds only when `FOUNDRY_API_TARGET` and `FOUNDRY_API_KEY` are set)
 - **Proxy**: Routes via Squid at `http://172.30.0.10:3128`
@@ -1588,8 +1588,25 @@ Fields:
 - `copilot_native_auto` — Copilot-only CLI launch compatibility diagnostic, separate from API-level `automatic_model_selection`; currently `supported: false`. See [native Auto limitations](#copilot-cli-native-auto-routing-not-supported)
 - `model_api_mapping` — maintained endpoint and routing metadata, with source references, for model families where provider `/models` APIs do not publish those limits
 - `models_fetch_complete` — `true` once the startup model-fetch pass has finished
-- `model_selector` — advertises the management-port tier-fallback selection endpoint (`{ endpoint: "/select-model", method: "POST", supported_providers: [...] }`), listing the native/Copilot providers supported on this proxy instance (`copilot`, native `openai` on `api.openai.com`, native `anthropic` on `api.anthropic.com`, and native `gemini` on `generativelanguage.googleapis.com` using a static API key)
+- `model_selector` — advertises the management-port model selection endpoint (`{ endpoint: "/select-model", method: "POST", supported_providers: [...], router_backed: true|false }`), listing the native/Copilot providers supported on this proxy instance (`copilot`, native `openai` on `api.openai.com`, native `anthropic` on `api.anthropic.com`, and native `gemini` on `generativelanguage.googleapis.com` using a static API key). `router_backed` is a stable startup protocol capability indicating whether this proxy instance is configured for router-backed selection (independent of transient `awf-router` health), including sub-agent-only routing runs where `routing` itself is `null`.
 - `models_url` — URL to query for the live model list
+
+**Startup sub-agent classification:** When `AWF_ROUTING_CONFIG` includes a
+host-staged `subagentsFile` (with or without a main-agent `task`), the API
+proxy classifies each staged role's static prompt conversation once during
+startup after key validation and model discovery finish. Classification reuses
+the existing router classifier pipeline against each role's explicitly bound
+provider catalogue (`copilot`, `openai`, or `anthropic`) under bounded
+concurrency (up to 4 in-flight roles), a boot-anchored 30-second startup
+budget, and a `maxRuns` reservation checked before each attempt, including
+fallbacks, to preserve the main agent's turn budget. Results are cached as `{ provider,
+conversation, classification }` in proxy memory keyed by role name, and
+`subagents-ready.json` is published before the agent container launches. Any
+classification error, provider-catalogue gap, budget reservation, or timeout
+degrades non-fatally to `classification: null` while retaining the role's
+staged conversation in memory, without affecting main-agent strict startup
+gates. In sub-agent-only mode (no `task`), `GET /reflect` keeps `routing: null`
+while advertising `model_selector.router_backed: true`.
 
 The startup `models.json` snapshot also records `models_fetch_complete` and a
 safe `providers.<provider>.routing_models` projection containing model IDs,
@@ -1603,9 +1620,11 @@ the upstream model list, including its full `capabilities` objects, unchanged.
 
 ### Model selection endpoint (`POST /select-model`)
 
-The management port (10000) exposes a sandbox-local, read-only `POST /select-model` endpoint backed by the same static-admission, preflight, and deterministic coding-tier fallback core used by `apiProxy.routing` fallback. Non-routed callers can query it at startup to choose a model and endpoint, with or without negotiating a reasoning effort, without starting the router container.
+The management port (10000) exposes a sandbox-local, read-only `POST /select-model` endpoint backed by the same static-admission, preflight, and deterministic coding-tier fallback core used by `apiProxy.routing` fallback. Non-routed callers can query it at startup to choose a model and endpoint, with or without negotiating a reasoning effort, without starting the router container. When `awf-router` is configured for the run (`model_selector.router_backed: true` on `GET /reflect`), requests with an explicit routing `objective` (`"auto"`, `"economy"`, `"balanced"`, or `"robust"`) also rank the same tool-capable eligible candidate pool through `awf-router`'s read-only `POST /route` endpoint before falling back by coding tier.
 
-`POST /select-model` is strictly read-only over the pinned discovery catalogue and server-derived policy: it never triggers upstream catalogue refreshes, inference calls, routing state commits, or credit debits, and never invokes live per-invocation dispatch counters. If discovery for a supported provider is still `pending`, the endpoint awaits the bounded discovery readiness window before returning `catalog_unavailable`.
+`POST /select-model` is strictly read-only over the pinned discovery catalogue and server-derived policy: it never triggers upstream catalogue refreshes, classifier or upstream inference calls, routing state commits, or credit debits, and never invokes live per-invocation dispatch counters. If discovery for a supported provider is still `pending`, the endpoint awaits the bounded discovery readiness window before returning `catalog_unavailable`.
+
+**Router-backed ranking and fallback:** When `router_backed` is `true` and `objective` is `"auto"`, `"economy"`, `"balanced"`, or `"robust"`, the proxy sends the selector's tool-capable eligible candidate pool to `awf-router` `POST /route`, translating selector provider identities to router-table identities (including native Gemini `gemini/...` to `google/...` and back). When `role` names a host-staged sub-agent whose bound provider matches `provider`, the proxy supplies that role's staged conversation and startup-cached classification (if available) to `POST /route` with zero LLM inference calls on port 10000, and resolves `"auto"` to the cached classification's recommended level for both router ranking and coding-tier fallback. When `role` is omitted, not host-staged, or bound to a different provider, the proxy falls back cleanly to a fixed neutral message and no classification (unclassified `"auto"` routes as `"balanced"`). Management router lookups use an independent concurrency cap (4 in-flight requests; busy requests fall back immediately without starving main-agent routing), a short 1.5-second timeout, and cancel immediately on client disconnect. The proxy checks static admission and budget preflight on the router's ranked choices and returns the first passing choice with `selection_source: "router"`. If `awf-router` is unreachable, busy, times out, returns an error or `no_route`, or no ranked choice passes preflight, the proxy falls straight through to coding-tier fallback over the same candidate pool (`selection_source: "tier_fallback"`). Requests with `objective: "default"` (including omitted `objective`) or no router-compatible candidate with an explicit reasoning effort stay on tier fallback without contacting `awf-router`. For host-staged roles whose bound provider matches `provider`, each `selected` response appends a protected `stage: "subagent_selection"` audit record to `model-routing.jsonl` outside the agent container; unstaged or provider-mismatched roles write no `subagent_selection` record.
 
 **Supported providers:** `copilot` (GitHub Copilot catalog target), native `openai` (`https://api.openai.com`), native `anthropic` (`https://api.anthropic.com`), and native `gemini` (`https://generativelanguage.googleapis.com` with static `GEMINI_API_KEY` and no custom base path). Custom or unsupported deployments (Vertex, Gemini GCP OIDC, custom Gemini/OpenAI/Anthropic hosts, Foundry, Copilot BYOK) return `unsupported_provider` and never inherit native provider facts. Native Gemini selection is scoped to `POST /select-model` and does not extend `apiProxy.routing` router classification.
 
@@ -1653,10 +1672,11 @@ curl -sS -X POST http://172.30.0.30:10000/select-model \
 - `candidate_models` *(optional)*: `null` or non-empty array of literal wildcard narrowing patterns (intersected with server `allowedModels` / `disallowedModels`; never widens server policy)
 - `allow_no_effort` *(optional, default `true`)*: when `false`, excludes omitted-effort choices and models that forbid reasoning effort; when `true` and `effort_override` is `null`, effort-optional models (`mode: "optional"`) with no overlap with `supported_efforts` yield a valid omitted-effort (`effort: null`) choice
 - `effort_override` *(optional)*: `null` or a single effort level validated against `supported_efforts` and the model's reasoning capabilities before protocol selection
-- `objective` *(optional, default `"default"`)*: `"default"`, `"balanced"`, `"economy"`, `"robust"`, or `"auto"` (`"robust"` orders `premium` before `standard`; other modes order `standard` before `premium`)
+- `objective` *(optional, default `"default"`)*: `"default"`, `"balanced"`, `"economy"`, `"robust"`, or `"auto"`. When `model_selector.router_backed` is `true`, `"auto"`, `"economy"`, `"balanced"`, and `"robust"` rank via `awf-router` `POST /route` first, while `"default"` (or omitted) stays tier-only. For coding-tier fallback, `"economy"` orders `lightweight`, `standard`, `unclassified`, `premium`, `none`; `"robust"` orders `premium`, `standard`, `unclassified`, `lightweight`, `none`; and `"balanced"`, unclassified `"auto"`, and `"default"` order `standard`, `premium`, `unclassified`, `lightweight`, `none`. When `"auto"` matches a host-staged `role` with a cached classification mode (`"economy"`, `"balanced"`, or `"robust"`), both router ranking and tier fallback use that classified mode.
+- `role` *(optional)*: `null` or a bounded sub-agent role identifier (`^[A-Za-z0-9_.:/-]+$`, 1 to 128 characters, excluding reserved `"main"` case-insensitively). When `role` matches a host-staged sub-agent in `apiProxy.routing.subagentsFile` with the same bound `provider`, `POST /select-model` reuses that role's cached startup conversation and classification (without running classification on port 10000) and appends one protected `stage: "subagent_selection"` record to `model-routing.jsonl` on `selected` outcomes. Unstaged or provider-mismatched roles degrade to the neutral conversation and `null` classification and write no `subagent_selection` record.
 
 **Response statuses (HTTP `200`):**
-- `selected`: one concrete validated tuple:
+- `selected`: one concrete validated tuple (`selection_source` is `"router"` when chosen from `awf-router`'s validated rank, or `"tier_fallback"` when chosen by coding-tier fallback):
   ```json
   {
     "status": "selected",
@@ -1883,6 +1903,12 @@ unchanged, and only an unrecovered failure publishes the terminal private result
 and primary `stage: "failure"` record. Independent nonzero harness exits remain
 nonzero.
 
+The host reads private routing JSON from a validated file descriptor.
+Conversation (1 MiB) and proxy result (16 KiB) reads stop at the size reported
+by the descriptor. Adaptive summary staging rejects files over its 32 KiB
+limit, including those that grow past it during the read. The proxy
+separately enforces its 16 KiB limit on the serialized evidence.
+
 ### Task classification
 
 When a v3 router table lists decision classifiers, the proxy can try Copilot's
@@ -1932,7 +1958,8 @@ owner-only file permissions (`0600`) and refuses symbolic links.
 
 Every record includes `_schema: "model-routing/v<AWF_VERSION>"`, an ISO 8601
 UTC `timestamp`, `event: "model_routing"`, and a `stage` of `classification`,
-`selection`, `failure`, or `request`.
+`selection`, `subagent_classification`, `subagent_selection`, `failure`, or
+`request`.
 
 If startup cannot load a configured provider's model catalogue and key validation
 reports an authentication rejection, the CLI and the failure record report
@@ -1959,6 +1986,18 @@ Selection records describe the decision, not merely the winning model:
 | `conversation_sha256` | SHA-256 digest of `JSON.stringify` of the validated staged conversation, not the original file bytes. |
 | `interaction_id` | ID produced by the existing Copilot interaction-ID builder. |
 | `github_repository`, `github_workflow_ref` | GitHub run context, when available. |
+
+Protected `subagent_selection` records are appended by `POST /select-model` only
+for host-staged roles whose bound provider matches the request and only on
+`selected` outcomes:
+
+| Field | Meaning |
+|-------|---------|
+| `role` | Host-staged sub-agent role name. |
+| `provider` | Selected provider matching the role's trusted startup binding. |
+| `wire_model` | Concrete wire model returned by `POST /select-model`. |
+| `effort` | Selected reasoning effort, or `null` when omitted. |
+| `selection_source` | `router` when `awf-router`'s validated rank chose, or `tier_fallback` when coding-tier fallback chose. |
 
 Request records retain `routed` (`as_selected`, `deviated`, or `unobserved`),
 `deviations`, and `unavailable`. If a request is rejected before its body is
@@ -2314,7 +2353,7 @@ Exchanges the GitHub OIDC JWT for temporary AWS credentials via STS `AssumeRoleW
 Default OIDC audience: `sts.amazonaws.com`
 
 :::note[SigV4 signing]
-The OpenAI and Copilot adapters sign each final outbound HTTP request with the temporary STS access key, secret key, and session token. Signing covers the method, canonical path/query, transformed body hash, regional target host, `AWF_AUTH_AWS_REGION`, and the `bedrock-runtime` service. Credentials remain inside the sidecar, retries are re-signed, and requests fail closed with `503` while credentials are unavailable.
+The OpenAI and Copilot adapters sign each final outbound HTTP request with the temporary STS access key, secret key, and session token. Signing covers the method, canonical path/query, transformed body hash, regional target host, `AWF_AUTH_AWS_REGION`, and the `bedrock` service. Credentials remain inside the sidecar, retries are re-signed, and requests fail closed with `503` while credentials are unavailable.
 
 For credential-leak prevention, the target must exactly match `bedrock-runtime.<region>.amazonaws.com` (or `bedrock-runtime.<region>.amazonaws.com.cn` in China). Configure that host through `OPENAI_API_TARGET` or `COPILOT_PROVIDER_BASE_URL`. Adding it to the agent allowlist may document the intended policy, but does not constrain sidecar egress.
 :::
@@ -2526,7 +2565,7 @@ apiProxy:
   maxAiCredits: 25
 ```
 
-`apiProxy.steering.budget` (default `true`) is the single switch for advisory warnings at 80%, 90%, 95%, and 99% of each budget, plus one "little left" notice per kind (see below); `maxAiCredits` does not enable or disable them. Each kind of notice also needs its own budget: credit notices use `maxAiCredits` or the hard cap, and time notices require `container.agentTimeout` (CLI: `--agent-timeout`) or `apiProxy.steering.deadlineMs`. Credit thresholds use the lower of `maxAiCredits` and the operator-controlled hard cap (10,000 credits by default), or the hard cap alone when no credit budget is configured. For Docker and gVisor, runtime steering uses the host start published when enforcement begins, not an entrypoint marker or the first model request. Enforcement never reads the shared marker.
+`apiProxy.steering.budget` (default `true`) is the single switch for advisory warnings at 80%, 90%, 95%, and 99% of each budget, plus one "little left" notice per kind (see below); `maxAiCredits` does not enable or disable them. Each kind of notice also needs its own budget: credit notices use `maxAiCredits` or the hard cap, and time notices require `container.agentTimeout` (CLI: `--agent-timeout`) or `apiProxy.steering.deadlineMs`. Credit thresholds use the lower of `maxAiCredits` and the operator-controlled hard cap (10,000 credits by default), or the hard cap alone when no credit budget is configured. For Docker and gVisor, runtime steering uses the host start published when enforcement begins, not an entrypoint marker or the first model request. Enforcement never reads the shared marker. Alongside `host-started-at-ms`, on agent-isolated runtimes and log destinations (Docker/gVisor, Cloud Hypervisor, and NVX; omitted for `sbx` and agent-writable `--proxy-logs-dir` paths), AWF clears any prior record after acquiring the log-directory lock, writes `api-proxy-logs/agent-runtime/host-outcome.json` on the host with the per-invocation `invocationId`, authoritative termination `outcome` (`exited`, `timed_out`, or `cancelled`), `exitCode`, and configured `agentTimeoutMinutes` (when set), and publishes `AWF_AGENT_RUNTIME_INVOCATION_ID` in `GITHUB_ENV` (cleared at startup so consumers can reject stale records).
 
 `apiProxy.steering.deadlineMs` is an optional absolute Unix timestamp in milliseconds for advisory notices, for example an earlier GitHub Actions step deadline. Steering uses the earlier of this timestamp and AWF's hard deadline. It works without a hard timeout and does not change AWF's hard-stop duration. Other runtimes retain their advisory start at the host execution handoff. See [the configuration specification](awf-config-spec.md#101-budget-steering).
 

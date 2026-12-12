@@ -434,6 +434,7 @@ describe('applyGeneralWorkflowPatches published AWF maintenance workflows', () =
     'test-quality-improver.lock.yml',
     'update-release-notes.lock.yml',
     'daily-agent-runtime-triage.lock.yml',
+    'weekly-package-boundaries.lock.yml',
   ])('preserves the published release for %s', workflowFile => {
     const workflowPath = `/tmp/workflows/${workflowFile}`;
     const { content, log } = applyGeneralWorkflowPatches(compilerOutput, workflowPath);
@@ -445,9 +446,15 @@ describe('applyGeneralWorkflowPatches published AWF maintenance workflows', () =
     expect(log).toContain('  Preserved published AWF binary and images for maintenance workflow');
   });
 
-  it('keeps the dispatcher lock compatible with its compiler-pinned image manifest', () => {
+  it.each([
+    'firewall-issue-dispatcher',
+    'weekly-package-boundaries',
+    'weekly-proxy-typecheck',
+    'weekly-registry-refactorer',
+    'weekly-utility-consolidator',
+  ])('keeps the %s lock compatible with its compiler-pinned image manifest', workflow => {
     const lock = fs.readFileSync(
-      path.join(__dirname, '../../.github/workflows/firewall-issue-dispatcher.lock.yml'),
+      path.join(__dirname, `../../.github/workflows/${workflow}.lock.yml`),
       'utf8',
     );
 
@@ -455,6 +462,22 @@ describe('applyGeneralWorkflowPatches published AWF maintenance workflows', () =
     expect(lock).toContain('install_awf_binary.sh" v');
     expect(lock).not.toContain('--build-local');
     expect(lock).not.toContain('Install awf binary (local)');
+    expect(applyGeneralWorkflowPatches(lock, `${workflow}.lock.yml`).content).toBe(lock);
+  });
+
+  it('keeps the package overlap searches and release-mode detector in the compiled workflow', () => {
+    const lock = fs.readFileSync(
+      path.join(__dirname, '../../.github/workflows/weekly-package-boundaries.lock.yml'),
+      'utf8',
+    );
+    const prefix = '# gh-aw-manifest: ';
+    const manifest = JSON.parse(lock.split('\n').find(line => line.startsWith(prefix))!.slice(prefix.length));
+    expect(manifest.mcp_servers).toContainEqual({
+      name: 'github', tools: ['list_issues', 'pull_request_read', 'search_pull_requests'],
+    });
+    expect(lock).toContain('"GITHUB_TOOLSETS": "",\n                  "GITHUB_TOOLS": "list_issues,pull_request_read,search_pull_requests"');
+    expect(manifest.threat_detection.mode).toBe('enabled');
+    expect(lock).not.toContain('--build-local');
   });
 
   it('continues using local builds for validation workflows', () => {

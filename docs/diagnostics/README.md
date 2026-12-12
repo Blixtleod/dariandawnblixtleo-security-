@@ -199,6 +199,18 @@ manual invocation. Overdue records fail with a JSON artifact/step summary naming
 their owner; dates are never automatically extended. `reviewBy` is inclusive in
 UTC, and superseded records are excluded from deadline alerts.
 
+### Review snapshot: 2026-12-10 (network)
+
+Reviewed against default-branch source revision
+`5afc737`. NET-002, NET-003 and NET-004 were overdue (`reviewBy` 2026-12-09);
+their claims were re-confirmed in code and tests, so only `reviewBy` moved to
+2027-06-10. Status, version scope (`unknown`) and probes are unchanged.
+Backing tests: `src/squid/config-sections.test.ts`,
+`src/host-iptables-shared.test.ts`, `src/squid/api-proxy-upstreams.test.ts` and
+`src/trusted-service.test.ts` (146 passing). The network intake batch of merged
+PRs was not reviewed in this run; it remains pending in the `diagnosis-intake`
+artifact.
+
 ### Review snapshot: 2026-11-09
 
 Reviewed against default-branch source revision
@@ -267,6 +279,7 @@ npm run diagnostics:freshness -- --as-of 2026-11-09 # reproducible UTC deadline 
 | RT-008 | runtime | Private host socket isolation fails closed on unsupported runtime topology | unresolved | [`findings/runtime/RT-008.json`](./findings/runtime/RT-008.json) |
 | RT-009 | runtime | Root-owned ~/.gradle blocks the Gradle wrapper lock on fresh agent homes | fixed | [`findings/runtime/RT-009.json`](./findings/runtime/RT-009.json) |
 | RT-010 | runtime | pnpm from pnpm/action-setup is not visible inside the Compose agent sandbox | workaround | [`findings/runtime/RT-010.json`](./findings/runtime/RT-010.json) |
+| RT-011 | runtime | Chromium Crashpad fails when the agent config home is read-only | fixed | [`findings/runtime/RT-011.json`](./findings/runtime/RT-011.json) |
 | NET-001 | network | Squid denies a request because the domain is not in the allowlist | workaround | [`findings/network/NET-001.json`](./findings/network/NET-001.json) |
 | NET-002 | network | DNS resolution fails because the resolver is not in the trusted DNS server list | workaround | [`findings/network/NET-002.json`](./findings/network/NET-002.json) |
 | NET-003 | network | Custom provider upstream port is lost or rejected by Squid | fixed | [`findings/network/NET-003.json`](./findings/network/NET-003.json) |
@@ -355,6 +368,8 @@ npm run diagnostics:freshness -- --as-of 2026-11-09 # reproducible UTC deadline 
 | ./gradlew --version fails before downloading the Gradle distribution | RT-009 | runtime | fixed |
 | pnpm: command not found inside the agent after pnpm/action-setup ran in pre-agent steps | RT-010 | runtime | workaround |
 | corepack pnpm fails to download pnpm through the sandbox proxy | RT-010 | runtime | workaround |
+| Playwright or Chromium exits during startup before a page loads, with a Crashpad or database initialization error | RT-011 | runtime | fixed |
+| Chromium cannot create its default config database even though a temporary --user-data-dir was supplied | RT-011 | runtime | fixed |
 | TCP_DENIED | NET-001 | network | workaround |
 | 403 Forbidden returned by the proxy for an outbound request | NET-001 | network | workaround |
 | curl: (56) Received HTTP code 403 from proxy after CONNECT | NET-001 | network | workaround |

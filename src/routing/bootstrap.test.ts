@@ -48,10 +48,25 @@ function workDirFor(tempDir: string): string {
   return path.join(tempDir, `work-${path.basename(tempDir)}`);
 }
 
+const conversation = [{ role: 'user', parts: [{ text: 'please fix the tests' }] }];
+
 function writeConversation(filename: string): void {
-  fs.writeFileSync(filename, JSON.stringify([
-    { role: 'user', parts: [{ text: 'please fix the tests' }] },
-  ]));
+  fs.writeFileSync(filename, JSON.stringify(conversation));
+}
+
+function changeFileAfterStat(filename: string, before: string, after: string): void {
+  fs.writeFileSync(filename, before);
+  const { dev, ino } = fs.statSync(filename);
+  const nodeFs = jest.requireActual<typeof fs>('fs');
+  const fstat = nodeFs.fstatSync;
+  const spy = jest.spyOn(nodeFs, 'fstatSync').mockImplementation((...args) => {
+    const stat = fstat(...args);
+    if (stat.dev === dev && stat.ino === ino) {
+      spy.mockRestore();
+      fs.writeFileSync(filename, after);
+    }
+    return stat;
+  });
 }
 
 describe('routing bootstrap', () => {
@@ -70,6 +85,7 @@ describe('routing bootstrap', () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -94,12 +110,12 @@ describe('routing bootstrap', () => {
     const state = stageRoutingConversation(config)!;
 
     expect(state.inputFile).toBe(path.join(state.inputDir, 'conversation.json'));
-    expect(config.modelRouting?.task.conversationFile).toBe('/run/awf-routing/input/conversation.json');
+    expect(config.modelRouting?.task?.conversationFile).toBe('/run/awf-routing/input/conversation.json');
     expect(config.modelRoutingBootstrap).toBe(state);
-    expect(JSON.parse(fs.readFileSync(state.inputFile, 'utf8'))).toEqual([
+    expect(JSON.parse(fs.readFileSync(state.inputFile!, 'utf8'))).toEqual([
       { role: 'user', parts: [{ text: 'please fix the tests' }] },
     ]);
-    expect(fs.statSync(state.inputFile).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(state.inputFile!).mode & 0o777).toBe(0o600);
     expect(state.root.startsWith(os.homedir())).toBe(true);
 
     cleanupRoutingState(config);
@@ -157,6 +173,19 @@ describe('routing bootstrap', () => {
       expect(stageWithSummary(prepare)).toEqual(envelope);
     });
 
+    it('stages the available JSON when the summary shrinks after stat', () => {
+      expect(stageWithSummary(file => changeFileAfterStat(file, '{} ', '{}')))
+        .toEqual({ status: 'present', summary: {} });
+    });
+
+    it('stages a 32 KiB summary but rejects it if it grows past that cap after stat', () => {
+      const atCap = '{}'.padEnd(32_768);
+      expect(stageWithSummary(file => fs.writeFileSync(file, atCap)))
+        .toEqual({ status: 'present', summary: {} });
+      expect(stageWithSummary(file => changeFileAfterStat(file, atCap, `${atCap} `)))
+        .toEqual({ status: 'invalid' });
+    });
+
     it('refuses a summary in an agent-visible path', () => {
       const conversationFile = path.join(tempDir, 'conversation.json');
       writeConversation(conversationFile);
@@ -199,7 +228,7 @@ describe('routing bootstrap', () => {
     try {
       const state = stageRoutingConversation(config)!;
       expect(path.dirname(state.root)).toBe(fs.realpathSync(home));
-      expect(fs.statSync(state.inputFile).isFile()).toBe(true);
+      expect(fs.statSync(state.inputFile!).isFile()).toBe(true);
     } finally {
       cleanupRoutingState(config);
       fs.rmSync(home, { recursive: true, force: true });
@@ -215,6 +244,21 @@ describe('routing bootstrap', () => {
 
     fs.writeFileSync(conversationFile, Buffer.alloc(1_048_577, 65));
     expect(() => stageRoutingConversation(config)).toThrow('The routing conversation exceeds 1048576 bytes');
+  });
+
+  it('reports a conversation that shrinks after stat as unavailable', () => {
+    const file = path.join(tempDir, 'conversation.json');
+    const json = JSON.stringify(conversation);
+    changeFileAfterStat(file, `${json} `, json);
+    expect(() => routingBootstrapTestHelpers.readPrivateConversation(file))
+      .toThrow(new Error('The routing conversation is unavailable'));
+  });
+
+  it('only reads the stat-sized conversation when it grows past 1 MiB after stat', () => {
+    const file = path.join(tempDir, 'conversation.json');
+    const atCap = JSON.stringify(conversation).padEnd(1_048_576);
+    changeFileAfterStat(file, atCap, `${atCap} `);
+    expect(routingBootstrapTestHelpers.readPrivateConversation(file)).toEqual(conversation);
   });
 
   it('refuses an unpinned default router image before staging', () => {
@@ -395,6 +439,44 @@ describe('routing bootstrap', () => {
     expect(() => verifyRoutingCompletion(state)).not.toThrow();
   });
 
+  it.each([
+    ['failure.json', '{}', 'Model routing failure result is invalid'],
+    ['runtime-failure.json', '{}', 'Model routing runtime failure result is invalid'],
+    ['failure.json', '{', 'Model routing result is invalid'],
+    ['runtime-failure.json', '{', 'Model routing result is invalid'],
+  ])('reports %s containing %p with exit 78', async (filename, contents, message) => {
+    const state = {
+      root: tempDir,
+      inputDir: path.join(tempDir, 'input'),
+      outputDir: tempDir,
+      inputFile: path.join(tempDir, 'input/conversation.json'),
+      containerInputFile: '/run/awf-routing/input/conversation.json',
+      containerOutputDir: '/run/awf-routing/output',
+    };
+    fs.writeFileSync(path.join(state.outputDir, filename), contents);
+    await expect(waitForRoutingSelection(state, 0)).rejects.toMatchObject({
+      exitCode: 78,
+      message: filename === 'failure.json' ? message : 'Model routing selection timed out',
+    });
+    await expect(async () => verifyRoutingCompletion(state)).rejects.toMatchObject({ exitCode: 78, message });
+  });
+
+  it('reports a routing result that shrinks after stat as invalid', () => {
+    const file = path.join(tempDir, 'selection.json');
+    changeFileAfterStat(file, '{} ', '{}');
+    expect(() => routingBootstrapTestHelpers.readRoutingResultFile(file))
+      .toThrow(new RoutingFailureExitError('Model routing result is invalid'));
+  });
+
+  it('only reads the stat-sized result when it grows past 16 KiB after stat', () => {
+    const file = path.join(tempDir, 'selection.json');
+    const atCap = '{}'.padEnd(16_384);
+    changeFileAfterStat(file, atCap, `${atCap} `);
+    expect(routingBootstrapTestHelpers.readRoutingResultFile(file)).toEqual({ found: true, value: {} });
+    expect(() => routingBootstrapTestHelpers.readRoutingResultFile(file))
+      .toThrow(new RoutingFailureExitError('Model routing result is invalid'));
+  });
+
   it('keeps result-file validation helpers closed to malformed records', () => {
     expect(routingBootstrapTestHelpers.isSelectionRecord({ schema: 'awf-routing-selection/v1' })).toBe(false);
     expect(routingBootstrapTestHelpers.isFailureRecord({ schema: 'awf-routing-failure/v1' })).toBe(false);
@@ -449,6 +531,207 @@ describe('routing bootstrap', () => {
       selection_source: 'fallback',
       fallback_tier: 'invalid-tier',
     })).toBe(false);
+  });
+
+  describe('sub-agent startup staging and readiness', () => {
+    let privateDir: string;
+
+    beforeEach(() => {
+      privateDir = fs.mkdtempSync('/var/tmp/awf-routing-subagents-');
+    });
+
+    afterEach(() => {
+      fs.rmSync(privateDir, { recursive: true, force: true });
+    });
+
+    const subagentsPayload = {
+      'failure-classifier': { provider: 'copilot', conversation },
+      'codex-helper': { provider: 'openai', conversation },
+    };
+
+    it('stages subagentsFile alone without main task and rewrites config to container path', () => {
+      const subagentsFile = path.join(privateDir, 'subagents.json');
+      fs.writeFileSync(subagentsFile, JSON.stringify(subagentsPayload));
+      const config = makeConfig(workDirFor(tempDir), path.join(tempDir, 'unused.json'));
+      config.modelRouting = { subagentsFile };
+
+      const state = stageRoutingConversation(config)!;
+      try {
+        expect(state.inputFile).toBeUndefined();
+        expect(state.containerInputFile).toBeUndefined();
+        expect(state.subagentsInputFile).toBe(path.join(state.inputDir, 'subagents.json'));
+        expect(state.containerSubagentsInputFile).toBe('/run/awf-routing/input/subagents.json');
+        expect(config.modelRouting?.subagentsFile).toBe('/run/awf-routing/input/subagents.json');
+        expect(config.modelRouting?.task).toBeUndefined();
+        expect(JSON.parse(fs.readFileSync(state.subagentsInputFile!, 'utf8'))).toEqual(subagentsPayload);
+        expect(fs.statSync(state.subagentsInputFile!).mode & 0o777).toBe(0o600);
+        expect(fs.existsSync(path.join(state.inputDir, 'conversation.json'))).toBe(false);
+      } finally {
+        cleanupRoutingState(config);
+      }
+    });
+
+    it('stages both task conversation and subagentsFile in combined mode', () => {
+      const conversationFile = path.join(tempDir, 'conversation.json');
+      writeConversation(conversationFile);
+      const subagentsFile = path.join(privateDir, 'subagents.json');
+      fs.writeFileSync(subagentsFile, JSON.stringify(subagentsPayload));
+      const config = makeConfig(workDirFor(tempDir), conversationFile);
+      config.modelRouting = { ...config.modelRouting!, subagentsFile };
+
+      const state = stageRoutingConversation(config)!;
+      try {
+        expect(state.inputFile).toBe(path.join(state.inputDir, 'conversation.json'));
+        expect(state.subagentsInputFile).toBe(path.join(state.inputDir, 'subagents.json'));
+        expect(config.modelRouting?.task?.conversationFile).toBe('/run/awf-routing/input/conversation.json');
+        expect(config.modelRouting?.subagentsFile).toBe('/run/awf-routing/input/subagents.json');
+      } finally {
+        cleanupRoutingState(config);
+      }
+    });
+
+    it('rejects agent-visible, implicit-system-mount, oversized, reserved-main, and invalid subagentsFile inputs', () => {
+      const config = makeConfig(workDirFor(tempDir), path.join(tempDir, 'unused.json'));
+      for (const visiblePath of [
+        path.join(config.workDir, 'subagents.json'),
+        '/opt/subagents.json',
+        '/etc/ssl/subagents.json',
+      ]) {
+        config.modelRouting = { subagentsFile: visiblePath };
+        expect(() => stageRoutingConversation(config))
+          .toThrow('apiProxy.routing.subagentsFile must not be in an agent-visible path');
+      }
+
+      const badPayloads = [
+        {},
+        { main: { provider: 'copilot', conversation } },
+        { helper: { provider: 'gemini', conversation } },
+        { helper: { conversation } },
+        Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`role-${i}`, { provider: 'copilot', conversation }])),
+      ];
+      for (const payload of badPayloads) {
+        const file = path.join(privateDir, 'bad.json');
+        fs.writeFileSync(file, JSON.stringify(payload));
+        config.modelRouting = { subagentsFile: file };
+        expect(() => stageRoutingConversation(config)).toThrow('The routing sub-agents file is invalid');
+      }
+
+      const oversized = path.join(privateDir, 'oversized.json');
+      fs.writeFileSync(oversized, Buffer.alloc(1_048_577, 65));
+      config.modelRouting = { subagentsFile: oversized };
+      expect(() => stageRoutingConversation(config)).toThrow('The routing sub-agents file exceeds 1048576 bytes');
+    });
+
+    it.each(['runnerToolCachePath', 'containerWorkDir', 'chrootBinariesSourcePath'] as const)(
+      'rejects subagentsFile exposed by an implicit %s mount',
+      mountOption => {
+        const subagentsFile = path.join(privateDir, 'subagents.json');
+        fs.writeFileSync(subagentsFile, JSON.stringify(subagentsPayload));
+        const config = makeConfig(workDirFor(tempDir), path.join(tempDir, 'unused.json'));
+        config[mountOption] = privateDir;
+        config.modelRouting = { subagentsFile };
+
+        expect(() => stageRoutingConversation(config))
+          .toThrow('apiProxy.routing.subagentsFile must not be in an agent-visible path');
+      },
+    );
+
+    it.each(['RUNNER_TOOL_CACHE', 'AGENT_TOOLSDIRECTORY'])(
+      'rejects subagentsFile under the Cloud Hypervisor %s export only when enabled',
+      cacheEnv => {
+        const env = { ...process.env };
+        delete env.RUNNER_TOOL_CACHE;
+        delete env.AGENT_TOOLSDIRECTORY;
+        jest.replaceProperty(process, 'env', { ...env, [cacheEnv]: privateDir });
+        const subagentsFile = path.join(privateDir, 'subagents.json');
+        fs.writeFileSync(subagentsFile, JSON.stringify(subagentsPayload));
+        const config = makeConfig(workDirFor(tempDir), path.join(tempDir, 'unused.json'));
+        config.containerRuntime = 'cloud-hypervisor';
+        config.cloudHypervisor = {
+          previewEnabled: true, mountPolicy: 'workspace-and-tool-cache', cloudHypervisorBinary: '/usr/local/bin/cloud-hypervisor',
+          vcpuCount: 2, memoryMib: 512, apiTimeoutMs: 5_000,
+        };
+        config.modelRouting = { subagentsFile };
+
+        expect(() => stageRoutingConversation(config))
+          .toThrow('apiProxy.routing.subagentsFile must not be in an agent-visible path');
+        config.cloudHypervisor.mountPolicy = 'workspace-only';
+        try {
+          expect(stageRoutingConversation(config)?.subagentsInputFile).toBeDefined();
+        } finally {
+          cleanupRoutingState(config);
+        }
+      },
+    );
+
+    it('stages an exact 1 MiB subagentsFile without growing past the proxy byte limit', () => {
+      const prefix = '{"failure-classifier":{"provider":"copilot","conversation":[{"role":"user","parts":[{"text":"';
+      const suffix = '"}]}]}}';
+      const exactJson = `${prefix}${'a'.repeat(1_048_576 - prefix.length - suffix.length)}${suffix}`;
+      expect(Buffer.byteLength(exactJson, 'utf8')).toBe(1_048_576);
+      const subagentsFile = path.join(privateDir, 'exact-limit.json');
+      fs.writeFileSync(subagentsFile, exactJson, 'utf8');
+      const config = makeConfig(workDirFor(tempDir), path.join(tempDir, 'unused.json'));
+      config.modelRouting = { subagentsFile };
+
+      const state = stageRoutingConversation(config)!;
+      try {
+        expect(fs.statSync(state.subagentsInputFile!).size).toBe(1_048_576);
+      } finally {
+        cleanupRoutingState(config);
+      }
+    });
+
+    it('waits for subagents-ready.json in sub-agent-only and combined modes and degrades non-fatally on timeout', async () => {
+      const outputDir = path.join(tempDir, 'output-subagents');
+      fs.mkdirSync(outputDir);
+      const subagentOnlyState = {
+        root: tempDir,
+        inputDir: path.join(tempDir, 'input'),
+        outputDir,
+        containerOutputDir: '/run/awf-routing/output',
+        subagentsInputFile: path.join(tempDir, 'input/subagents.json'),
+        containerSubagentsInputFile: '/run/awf-routing/input/subagents.json',
+      };
+
+      // Sub-agent-only timeout is non-fatal and verifyRoutingCompletion is a no-op.
+      await expect(waitForRoutingSelection(subagentOnlyState, 1, 1)).resolves.toBeUndefined();
+      expect(() => verifyRoutingCompletion(subagentOnlyState)).not.toThrow();
+
+      // Combined mode waits for both selection.json and subagents-ready.json before returning.
+      const combinedDir = path.join(tempDir, 'output-combined');
+      fs.mkdirSync(combinedDir);
+      const combinedState = {
+        ...subagentOnlyState,
+        outputDir: combinedDir,
+        inputFile: path.join(tempDir, 'input/conversation.json'),
+        containerInputFile: '/run/awf-routing/input/conversation.json',
+      };
+      jest.useFakeTimers();
+      try {
+        let settled = false;
+        const waiting = waitForRoutingSelection(combinedState, 5_000, 5_000).then(() => { settled = true; });
+        fs.writeFileSync(path.join(combinedDir, 'selection.json'), JSON.stringify({
+          schema: 'awf-routing-selection/v1',
+          engine: 'copilot',
+          provider: 'copilot',
+          choice: { id: 'one', model: 'copilot/gpt-5', effort: 'medium' },
+          wire_model: 'gpt-5',
+        }));
+        await jest.advanceTimersByTimeAsync(200);
+        expect(settled).toBe(false);
+
+        fs.writeFileSync(path.join(combinedDir, 'subagents-ready.json'), JSON.stringify({
+          schema: 'awf-routing-subagents-ready/v1',
+          status: 'ready',
+        }));
+        await jest.advanceTimersByTimeAsync(200);
+        await expect(waiting).resolves.toBeUndefined();
+        expect(settled).toBe(true);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
   });
 });
 

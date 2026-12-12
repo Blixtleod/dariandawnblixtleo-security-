@@ -14,12 +14,20 @@ import type { MainActionLifecycleState } from './exit-handling';
 export function initializeRuntimePreflight(config: WrapperConfig, state: MainActionLifecycleState): void {
   updateEnclaveStartupProgress(config, { stage: 'runtime-preflight' });
   state.externalRuntimeBackend = resolveExternalRuntimeBackend(config, startContainers);
-  state.performCleanup = buildCleanupFn(
-    config,
-    () => state.containersStarted,
-    () => state.hostIptablesSetup,
-    state.externalRuntimeBackend,
-  );
+  state.performCleanup = state.runtimeOutcome
+    ? buildCleanupFn(
+      config,
+      () => state.containersStarted,
+      () => state.hostIptablesSetup,
+      state.externalRuntimeBackend,
+      () => state.runtimeOutcome?.endOwnedSession(),
+    )
+    : buildCleanupFn(
+      config,
+      () => state.containersStarted,
+      () => state.hostIptablesSetup,
+      state.externalRuntimeBackend,
+    );
 }
 
 export async function runRuntimePreflight(config: WrapperConfig, state: MainActionLifecycleState): Promise<void> {
@@ -37,17 +45,26 @@ export async function runRuntimePreflight(config: WrapperConfig, state: MainActi
       if (
         state.externalRuntimeBackend.runtime === 'cloud-hypervisor' &&
         !config.enclaves?.enabled &&
+        !config.cloudHypervisor?.selfHosted &&
         isCloudHypervisorUnsupportedHostError(error)
       ) {
         logger.warn(formatCloudHypervisorDockerFallbackWarning(error));
         config.containerRuntime = undefined;
         config.cloudHypervisor = undefined;
         state.externalRuntimeBackend = undefined;
-        state.performCleanup = buildCleanupFn(
-          config,
-          () => state.containersStarted,
-          () => state.hostIptablesSetup,
-        );
+        state.performCleanup = state.runtimeOutcome
+          ? buildCleanupFn(
+            config,
+            () => state.containersStarted,
+            () => state.hostIptablesSetup,
+            undefined,
+            () => state.runtimeOutcome?.endOwnedSession(),
+          )
+          : buildCleanupFn(
+            config,
+            () => state.containersStarted,
+            () => state.hostIptablesSetup,
+          );
       } else {
         throw error;
       }

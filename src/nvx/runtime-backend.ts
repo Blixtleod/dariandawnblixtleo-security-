@@ -1,8 +1,10 @@
 import * as path from 'path';
 import { randomBytes } from 'crypto';
 import type { WorkflowDependencies } from '../cli-workflow';
+import type { AgentRuntimeOutcome } from '../agent-runtime-start';
 import type { ExternalAgentRuntimeBackend } from '../external-runtime-backend';
 import { getSafeHostGid, getSafeHostUid } from '../host-identity';
+import { resolveOperatorIdentity } from '../sudo-identity';
 import { logger } from '../logger';
 import { withInputPreflight } from '../input-preflight';
 import {
@@ -10,6 +12,7 @@ import {
   type MicrovmInfrastructureSnapshot,
 } from '../microvm/infrastructure';
 import { createMicrovmNetworkPlan, type MicrovmControlPeer } from '../microvm/network';
+import { isSelfHostedActionsRunner } from '../microvm/self-hosted-runner';
 import { MCP_GATEWAY_PORT } from '../cloud-hypervisor/backend-utils';
 import type { NvxOptions, WrapperConfig } from '../types';
 import {
@@ -19,6 +22,7 @@ import {
   type NvxOneShotExecutionResult,
 } from '../nvx';
 import { resolveTrustedNvxHostTool } from './preflight';
+import { checkNvxSelfHostedHost } from './self-hosted-host';
 import {
   assertNvxRuntimeCompatibility,
   assertNvxContainerWorkDirResolvesWithinWorkspace,
@@ -60,6 +64,9 @@ export interface NvxRuntimeBackendDependencies {
     config: ConstructorParameters<typeof NvxGuestConfigLayer>[0],
   ): NvxGuestConfigLayer;
   identity(): { uid: number; gid: number };
+  isSelfHostedRunner(): boolean;
+  assertSelfHostedOperatorIdentity(): void;
+  checkSelfHostedHost(): Promise<void>;
   randomRunId(): string;
   logger: {
     debug(message: string, ...args: unknown[]): void;
@@ -84,6 +91,14 @@ function defaultDependencies(
       uid: Number(getSafeHostUid()),
       gid: Number(getSafeHostGid()),
     }),
+    isSelfHostedRunner: () => isSelfHostedActionsRunner(),
+    assertSelfHostedOperatorIdentity: () => {
+      const identity = resolveOperatorIdentity();
+      if (!identity || identity.uid !== Number(getSafeHostUid()) || identity.gid !== Number(getSafeHostGid())) {
+        throw new Error('Self-hosted NVX requires an operator UID and GID that are not remapped');
+      }
+    },
+    checkSelfHostedHost: () => checkNvxSelfHostedHost(),
     randomRunId: () => randomBytes(16).toString('hex'),
     logger,
   };
@@ -158,6 +173,11 @@ export class NvxRuntimeBackend implements ExternalAgentRuntimeBackend {
     // Without this, an auto-detected ARC/DinD configuration that NVX
     // explicitly rejects could slip through undetected.
     assertNvxRuntimeCompatibility(this.config, nvx);
+    if (this.dependencies.isSelfHostedRunner()) {
+      this.dependencies.logger.info('Self-hosted GitHub Actions runner detected; running self-hosted NVX host checks');
+      this.dependencies.assertSelfHostedOperatorIdentity();
+      await this.dependencies.checkSelfHostedHost();
+    }
   }
 
   readonly start: WorkflowDependencies['startContainers'] = async (
@@ -331,7 +351,12 @@ export class NvxRuntimeBackend implements ExternalAgentRuntimeBackend {
         `[nvx] Agent command exited with code ${result.exitCode}` +
         (result.signal ? ` (${result.signal})` : ''),
       );
-      return { exitCode: result.exitCode };
+      const outcome: AgentRuntimeOutcome = this.stopped || result.category === 'cancelled'
+        ? 'cancelled'
+        : agentTimeoutMinutes !== undefined && (result.timedOut || result.category === 'timeout')
+          ? 'timed_out'
+          : 'exited';
+      return { exitCode: result.exitCode, outcome };
     } finally {
       this.activeExecution = undefined;
       this.abortController = undefined;

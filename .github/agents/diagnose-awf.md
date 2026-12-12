@@ -129,6 +129,8 @@ Reuse these instead of duplicating their commands:
 | ./gradlew --version fails before downloading the Gradle distribution | RT-009 | runtime | fixed |
 | pnpm: command not found inside the agent after pnpm/action-setup ran in pre-agent steps | RT-010 | runtime | workaround |
 | corepack pnpm fails to download pnpm through the sandbox proxy | RT-010 | runtime | workaround |
+| Playwright or Chromium exits during startup before a page loads, with a Crashpad or database initialization error | RT-011 | runtime | fixed |
+| Chromium cannot create its default config database even though a temporary --user-data-dir was supplied | RT-011 | runtime | fixed |
 | TCP_DENIED | NET-001 | network | workaround |
 | 403 Forbidden returned by the proxy for an outbound request | NET-001 | network | workaround |
 | curl: (56) Received HTTP code 403 from proxy after CONNECT | NET-001 | network | workaround |
@@ -295,8 +297,8 @@ Reuse these instead of duplicating their commands:
 - **Safe probe:** `docker info --format '{{.OperatingSystem}}'` → Read the configured daemon's OS label and compare with the operator-managed DinD image. A generic label is inconclusive; starting an Alpine probe container would describe that container, not prove the daemon host's libc.
 - **Action:** Use a glibc DinD image such as ghcr.io/github/gh-aw-firewall/dind-ubuntu:latest for the Docker-in-Docker sidecar.
 - **Related:** A1
-- **Provenance:** doc: DinD image requirements (docs/arc-dind.md) · doc: Runner failure-mode catalog (A4) (.github/workflows/shared/self-hosted-failure-modes.md) · code: chroot setup (containers/agent/entrypoint.sh)
-- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2026-12-09
+- **Provenance:** doc: DinD image requirements (docs/arc-dind.md) · doc: Runner failure-mode catalog (A4) (.github/workflows/shared/self-hosted-failure-modes.md) · code: run_chroot_command capsh chain (reviewed at b95840e) (containers/agent/lib/execution.sh) · test: tests/integration/chroot-capsh-chain.test.ts
+- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2027-03-31
 
 ### B36 — setup-uv paths under RUNNER_TEMP are unwritable with --env-all
 
@@ -478,6 +480,20 @@ Reuse these instead of duplicating their commands:
 - **Provenance:** pull-request: Document pnpm tool-cache setup and cover sandbox visibility (https://github.com/github/gh-aw-firewall/pull/12463) · issue: [awf] agent sandbox: pnpm from pnpm/action-setup not visible to agent (https://github.com/github/gh-aw-firewall/issues/12441) · doc: pnpm / Corepack issues: pnpm/action-setup tool-cache workaround (docs/troubleshooting.md) · test: pnpm in the tool cache is exposed without exposing ~/setup-pnpm (src/services/agent-volumes-toolchain.test.ts)
 - **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2026-12-09
 
+### RT-011 — Chromium Crashpad fails when the agent config home is read-only
+
+- **Boundary:** runtime · **Status:** fixed
+- **Affects:** runner=github-hosted, runtime=chroot|docker|gvisor, provider=any, auth=any
+- **Versions:** introduced=unknown, fixed=unknown
+- **Symptoms:** Playwright or Chromium exits during startup before a page loads, with a Crashpad or database initialization error · Chromium cannot create its default config database even though a temporary --user-data-dir was supplied
+- **Discriminating conditions:** The agent runs a Chromium-based browser (for example Playwright) inside the Compose Docker, chroot or gVisor runtime · Host-executable protection makes the covering home .config bind read-only, so the default Chromium config root under it is not writable · Chromium's Crashpad uses the default config root even when a temporary user-data-dir is passed, so the per-run profile does not avoid the failure
+- **Root cause:** Chromium resolves its config root from the home-relative default, which sits under a home .config bind that executable protection can make read-only. The fix initializes CHROME_CONFIG_HOME after privilege drop in the command's filesystem view: it uses a unique mode-0700 directory under sandbox-private /tmp unless an explicit absolute override is supplied, and rejects an unusable override with an actionable diagnostic. XDG_CONFIG_HOME and executable protection are left unchanged. The fix is on the default branch via #12717; release scope and hosted browser acceptance are not verified here.
+- **Safe probe:** `sh -c 'case "${CHROME_CONFIG_HOME:-}" in "") echo chrome-config-home-missing; exit 1 ;; /*) ;; *) echo chrome-config-home-not-absolute; exit 1 ;; esac; if [ ! -d "$CHROME_CONFIG_HOME" ] || [ ! -w "$CHROME_CONFIG_HOME" ] || [ ! -x "$CHROME_CONFIG_HOME" ]; then echo chrome-config-home-not-writable-directory; exit 1; fi; echo chrome-config-home-ready'` → Run this as the agent command or within its shell, after entrypoint initialization and privilege drop; a fresh docker exec does not inherit the command's initialized environment or necessarily its filesystem and identity. On fixed source the entrypoint supplies an absolute, writable directory when unset. Missing, relative, non-directory or inaccessible paths return nonzero. If startup fails before the probe runs, inspect the entrypoint diagnostic. This read-only permissions check cannot guarantee a write will succeed (for example, on a full filesystem) or prove Crashpad succeeds; confirm browser startup separately. It does not print credentials or inspect host Chrome state.
+- **Action:** Use source containing configure_chromium_config() in containers/agent/lib/agent-config.sh, invoked after privilege drop in chroot-env.sh and execution.sh. Set CHROME_CONFIG_HOME to an absolute, sandbox-writable directory (for example --env CHROME_CONFIG_HOME=/tmp/browser-config) when browser state must persist for a run, or leave it unset to use the private default. Do not chmod or chown the host .config tree, do not widen executable protection to make .config writable, and do not map the host /tmp into the sandbox. If the failure persists on fixed source, collect the Chromium startup error and the CHROME_CONFIG_HOME value before asserting a cause.
+- **Related:** RT-007, RT-009
+- **Provenance:** pull-request: Give Chromium private writable config without weakening executable protection (https://github.com/github/gh-aw-firewall/pull/12717) · code: configure_chromium_config() post-privilege-drop initialization (containers/agent/lib/agent-config.sh) · code: Emits configure_chromium_config after chroot identity overrides (containers/agent/lib/chroot-env.sh) · code: Runs configure_chromium_config before the non-chroot user command (containers/agent/lib/execution.sh) · test: Private default, override preservation, relative and file rejection, write check and ordering (src/agent-chromium-config.test.ts) · test: Chromium against a read-only narrowed .config bind (integration; needs Docker) (tests/integration/chroot-browser.test.ts) · doc: CHROME_CONFIG_HOME precedence, storage lifetime and override failures (docs/environment.md)
+- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2027-03-11
+
 ## Boundary: network
 
 ### NET-001 — Squid denies a request because the domain is not in the allowlist
@@ -505,8 +521,8 @@ Reuse these instead of duplicating their commands:
 - **Safe probe:** `docker exec awf-agent sh -c 'if [ -f /host/etc/resolv.conf ]; then cat /host/etc/resolv.conf; else cat /etc/resolv.conf; fi'` → Read the chroot-visible resolver file when present and compare with the explicit trusted DNS list. A matching resolver rules out this particular mismatch; EAI_AGAIN or SERVFAIL alone does not establish a filtering cause.
 - **Action:** For a proven resolver-list mismatch, pass the environment's resolver explicitly with --dns-servers instead of disabling DNS filtering. If resolvers match, investigate reachability, daemon topology and upstream SERVFAIL separately. Current Squid config limits negative DNS caching to one second and DNS timeout to ten seconds; an allowlisted-domain failure is not automatically an ACL denial.
 - **Related:** NET-001
-- **Provenance:** doc: Network issues (docs/troubleshooting.md) · code: DNS restriction rules (src/host-iptables.ts) · code: AWF_DNS_SERVERS handling (containers/agent/setup-iptables.sh) · test: src/host-iptables-network.test.ts · pull-request: https://github.com/github/gh-aw-firewall/pull/8171 · code: src/squid/config-sections.ts · test: src/squid/config-sections.test.ts
-- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2026-12-09
+- **Provenance:** doc: Network issues (docs/troubleshooting.md) · code: addDnsRules() UDP/TCP port-53 ACCEPT pair (src/host-iptables-shared.ts) · code: setupHostIptables() DNS allowlist for --dns-servers (src/host-iptables-rules.ts) · code: AWF_DNS_SERVERS handling (containers/agent/setup-iptables.sh) · test: addDnsRules() rule pairing and rollback (src/host-iptables-shared.test.ts) · pull-request: https://github.com/github/gh-aw-firewall/pull/8171 · code: src/squid/config-sections.ts · test: src/squid/config-sections.test.ts
+- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2027-06-10
 
 ### NET-003 — Custom provider upstream port is lost or rejected by Squid
 
@@ -520,7 +536,7 @@ Reuse these instead of duplicating their commands:
 - **Action:** Use source containing end-to-end scheme/port/base-path preservation and exact API-proxy-source host/port ACLs, then regenerate configuration. Keep Safe_ports, dangerous-port rejection, agent isolation, destination blocklists and DLP unchanged. A denial from an untrusted source or mismatched host/port is not this regression.
 - **Related:** NET-001
 - **Provenance:** pull-request: https://github.com/github/gh-aw-firewall/pull/10776 · code: src/squid/api-proxy-upstreams.ts · test: src/squid/api-proxy-upstreams.test.ts · test: containers/api-proxy/server.target-ports.test.js · doc: docs/awf-config-spec.md · pull-request: Trusted LLM service routing keeps the sidecar upstream exact and proxy-only (https://github.com/github/gh-aw-firewall/pull/11345) · pull-request: Azure Foundry target shares the exact custom-port sidecar upstream path (https://github.com/github/gh-aw-firewall/pull/11363) · code: resolveApiProxyUpstreams() emits custom-port and trusted-service proxyOnly upstreams (src/services/api-proxy-env-config.ts) · test: Trusted service admits only the proxy source to the exact HTTPS service (src/trusted-service.test.ts)
-- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2026-12-09
+- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2027-06-10
 
 ### NET-004 — Proxy-unaware HTTPS client sends raw TLS to the forward proxy
 
@@ -530,11 +546,11 @@ Reuse these instead of duplicating their commands:
 - **Symptoms:** TLS handshake fails when the client ignores HTTPS_PROXY · Raw ClientHello reaches Squid instead of an HTTP CONNECT request
 - **Discriminating conditions:** The Compose runtime uses iptables DNAT for port 443 as defense in depth · The client does not use the configured forward proxy; this is not the gVisor proxy-only path · A TLS error alone does not prove a domain ACL denial or certificate failure
 - **Root cause:** Squid's explicit forward-proxy listener expects HTTP CONNECT, not a raw TLS ClientHello. DNAT blocks bypass attempts but cannot translate TLS into CONNECT.
-- **Safe probe:** `grep -nE 'HTTPS_PROXY|https_proxy|JAVA_TOOL_OPTIONS' containers/agent/entrypoint.sh` → Review checked-in proxy setup and the client's documented proxy support without dumping its environment or sending traffic; verify whether the client uses CONNECT.
+- **Safe probe:** `grep -nE 'HTTPS_PROXY|https_proxy|JAVA_TOOL_OPTIONS' containers/agent/lib/agent-config.sh src/services/agent-environment/core-environment.ts` → Review checked-in proxy setup and the client's documented proxy support without dumping its environment or sending traffic; verify whether the client uses CONNECT.
 - **Action:** Configure the client to use AWF's explicit HTTPS forward proxy. JVM clients can use injected system properties, while Maven needs settings.xml proxy configuration. Do not treat raw-TLS rejection as a reason to bypass Squid, open direct egress or disable certificate checks.
 - **Related:** NET-001, RT-001
-- **Provenance:** code: containers/agent/setup-iptables.sh · code: containers/agent/entrypoint.sh · code: src/services/agent-environment/core-environment.ts · doc: docs/troubleshooting.md
-- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2026-12-09
+- **Provenance:** code: containers/agent/setup-iptables.sh · code: containers/agent/entrypoint.sh · code: Java and sbt proxy setup (JAVA_TOOL_OPTIONS) (containers/agent/lib/agent-config.sh) · code: src/services/agent-environment/core-environment.ts · doc: docs/troubleshooting.md
+- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2027-06-10
 
 ### NET-005 — Published host-service port is rejected after Docker DNAT despite --allow-host-service-ports
 
@@ -642,7 +658,7 @@ Reuse these instead of duplicating their commands:
 - **Affects:** runner=any, runtime=any, provider=copilot, auth=github-token
 - **Versions:** introduced=unknown, fixed=unknown
 - **Symptoms:** 400 Bad Request: Authorization header is badly formatted · Copilot requests fail immediately against api.enterprise.githubcopilot.com or api.business.githubcopilot.com
-- **Discriminating conditions:** The resolved Copilot target is the enterprise or business host, or GHES is detected (AWF_PLATFORM_TYPE=ghes, or GITHUB_SERVER_URL is neither github.com nor *.ghe.com) · A classic PAT or OAuth GitHub token is used (fine-grained github_pat_* tokens and BYOK keys always use Bearer)
+- **Discriminating conditions:** The resolved Copilot target is the enterprise or business host, or GHES is detected (AWF_PLATFORM_TYPE=ghes, or GITHUB_SERVER_URL is neither github.com nor *.ghe.com) · A classic PAT or OAuth GitHub token is used (fine-grained github_pat_* tokens, GitHub App installation tokens such as ghs_* including Actions job tokens, and BYOK keys always use Bearer)
 - **Root cause:** The enterprise and business Copilot targets require the 'token' Authorization prefix for classic PAT/OAuth tokens; AWF selects the prefix in copilotTargetRequiresGitHubTokenPrefix(), so a target or platform-type misdetection produces the wrong prefix.
 - **Safe probe:** `awf --version && server_url=${GITHUB_SERVER_URL:-} && server_host=${server_url#*://} && server_host=${server_host%%/*} && echo "GITHUB_SERVER_URL host: ${server_host:-unset}" && echo "AWF_PLATFORM_TYPE is ghes: $([ "${AWF_PLATFORM_TYPE:-}" = ghes ] && echo yes || echo no)"` → Shows the AWF version, parsed server host, and whether AWF_PLATFORM_TYPE explicitly selects GHES. Never print token values or Authorization headers.
 - **Action:** Confirm the target host and platform detection inputs (AWF_PLATFORM_TYPE, GITHUB_SERVER_URL) are set for the enterprise/GHES deployment so the documented prefix is selected. See docs/auth-matrix.md for the supported combinations; do not paste tokens into the diagnosis.
@@ -690,7 +706,7 @@ Reuse these instead of duplicating their commands:
 - **Action:** Use source with the primary API-proxy healthy-Squid dependency and regenerate Compose. Do not increase agent permissions, expose OIDC variables to the agent, or assume every 503 is an auth failure. This does not diagnose the dedicated enclave proxy or prove a released fixed version.
 - **Related:** AUTH-002
 - **Provenance:** pull-request: https://github.com/github/gh-aw-firewall/pull/10495 · code: src/services/api-proxy-service-config.ts · test: src/services/api-proxy-service-config.test.ts · test: src/compose-generator.test.ts · doc: docs/auth-matrix.md
-- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2026-12-09
+- **Owner:** @github/gh-aw-firewall-maintainers · **Review by:** 2027-03-31
 
 ### AUTH-005 — API-proxy refuses an upstream response it cannot safely inspect for credential echoes
 

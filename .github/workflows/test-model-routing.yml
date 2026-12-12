@@ -16,6 +16,10 @@ on:
       - 'containers/api-proxy/guards/model-policy-guard.js'
       - 'containers/api-proxy/proxy-guards.js'
       - 'containers/api-proxy/proxy-request.js'
+      - 'containers/api-proxy/proxy-request-context.js'
+      - 'containers/api-proxy/proxy-request-dispatch.js'
+      - 'containers/api-proxy/proxy-request-telemetry.js'
+      - 'containers/api-proxy/proxy-request-transform-error.js'
       - 'containers/api-proxy/body-handler.js'
       - 'containers/api-proxy/body-collection.js'
       - 'containers/api-proxy/request-body-pipeline.js'
@@ -30,11 +34,13 @@ on:
       - 'containers/api-proxy/upstream-attempt-recovery.js'
       - 'containers/api-proxy/attempt-recovery-eligibility.js'
       - 'containers/api-proxy/attempt-recovery-fallback.js'
+      - 'containers/api-proxy/fallback-dispatch.js'
+      - 'containers/api-proxy/fallback-exhaustion.js'
       - 'containers/api-proxy/fallback-origin.js'
       - 'containers/api-proxy/fallback-candidate-selection.js'
       - 'containers/api-proxy/upstream-protocol-translation.js'
       - 'containers/api-proxy/upstream-auth.js'
-      - 'containers/api-proxy/upstream-fallback.js'
+      - 'containers/api-proxy/upstream-fallback*.js'
       - 'containers/api-proxy/upstream-request-utils.js'
       - 'containers/api-proxy/upstream-response.js'
       - 'containers/api-proxy/upstream-error-classification.js'
@@ -51,7 +57,11 @@ on:
       - 'containers/api-proxy/server.js'
       - 'containers/api-proxy/server-factory.js'
       - 'containers/api-proxy/startup.js'
+      - 'containers/api-proxy/startup-oidc.js'
+      - 'containers/api-proxy/startup-shutdown.js'
+      - 'containers/api-proxy/startup-validation.js'
       - 'containers/api-proxy/providers/copilot.js'
+      - 'containers/api-proxy/providers/copilot/**'
       - 'containers/router/**'
       - 'src/routing/**'
       - 'src/cli-workflow.ts'
@@ -98,7 +108,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -929,7 +939,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm

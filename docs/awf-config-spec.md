@@ -144,11 +144,16 @@ PCI-capable guest kernel, rootfs, and shared AWF guest supervisor to one
 release-pinned GitHub-attested manifest. It requires explicit
 `--cloud-hypervisor-preview` opt-in plus
 `container.containerRuntime:
-"cloud-hypervisor"` to execute a workload. The supported host target is
+"cloud-hypervisor"` to execute the primary workload. The default host target is
 GitHub-hosted Ubuntu `x86_64` runners with KVM. Runner eligibility, missing KVM
 access, and unsupported host-policy failures warn and fall back to the standard
 Docker backend; invalid configuration and artifact trust, integrity, digest, or
-version failures remain fatal. Host eligibility is enforced by
+version failures remain fatal. On self-hosted Actions runners, direct AWF
+invocations automatically use the
+[self-hosted primary-agent profile](cloud-hypervisor-runner-guide.md), which is
+shared with NVX; `cloudHypervisor.selfHosted: true` additionally requires a
+self-hosted runner. The profile requires Ubuntu 24.04 x86_64 with KVM and
+attested release artifacts, excludes enclaves, and never falls back to Docker. Host eligibility is enforced by
 [`src/cloud-hypervisor/host-eligibility.ts`](../src/cloud-hypervisor/host-eligibility.ts).
 See
 [`src/cloud-hypervisor/preflight.ts`](../src/cloud-hypervisor/preflight.ts)
@@ -271,6 +276,7 @@ for shell and GitHub Actions examples.
 - `apiProxy.routing.allowNoEffort` → *(optional boolean, default `true`; set to `false` to exclude naturally effort-free models from the router and fallback candidate pool)*
 - `apiProxy.routing.topK` → *(optional integer from 1 to 32; request this many distinct primary models in the private result, or fewer if the rank runs out)*
 - `apiProxy.routing.adaptiveSummaryFile` → *(optional host path to gh-aw's evidence summary; enables adaptive selection and the selection receipt, see §13a.2)*
+- `apiProxy.routing.subagentsFile` → *(optional host path to a private JSON file mapping routed sub-agent role names to their static prompt conversation and explicit provider binding; may be used with or without `task`)*
 - `apiProxy.modelRouter.providerType` → *(config-only; maps to `COPILOT_PROVIDER_TYPE`)*
 - `apiProxy.modelRouter.baseUrl` → *(config-only; maps to `COPILOT_PROVIDER_BASE_URL`)*
 - `apiProxy.allowedModels` → *(config-only; maps to `AWF_ALLOWED_MODELS` — JSON array of glob patterns; only matching models are permitted)*
@@ -345,10 +351,11 @@ for shell and GitHub Actions examples.
 - `container.dockerHostPathPrefix` → `--docker-host-path-prefix`
 - `container.runnerToolCachePath` → *(config-only; checked first for optional read-only runner tool cache mount, before `RUNNER_TOOL_CACHE` and `~/work/_tool` auto-detection under the effective home; see [`runner-tool-cache.ts`](../src/runner-tool-cache.ts))*
 - `container.mounts[]` → `-v, --mount` *(repeatable; each array entry maps to one Docker volume mount in `/host_path:/container_path[:ro|rw]` format (both paths must be absolute; host path must exist); in chroot mode, container paths are automatically prefixed with `/host`. With ARC/DinD, `--docker-host-path-prefix` translates the bind-mount host source only, not the container destination or paths in the agent command. Sysroot staging can drop automatic mounts whose sources are not daemon-visible; explicitly mount required shared paths. See [docs/arc-dind.md](./arc-dind.md#staging-recipe))*
-- `container.containerRuntime` → `--container-runtime` *(user-facing runtime name: `"gvisor"` for an OCI runtime in Compose, `"sbx"` for a Docker sbx microVM, `"cloud-hypervisor"` for the explicit Cloud Hypervisor v53.0 workload preview (GitHub-hosted Ubuntu x86_64 KVM runners only; see §4.2), or `"nvx"` for the explicit NVX/OpenVMM one-shot workload preview (Linux x86_64 KVM-only; see [docs/nvx-security-design.md](./nvx-security-design.md#runtime-registration-opt-in-preview)). gVisor translates to `"runsc"` and injects `extra_hosts` for its DNS workaround. For sbx, Cloud Hypervisor, and NVX, infrastructure stays in Compose while the primary agent runs in a microVM.)*
+- `container.containerRuntime` → `--container-runtime` *(user-facing runtime name: `"gvisor"` for an OCI runtime in Compose, `"sbx"` for a Docker sbx microVM, `"cloud-hypervisor"` for the explicit Cloud Hypervisor v53.0 workload preview (Ubuntu x86_64 KVM; see §4.2), or `"nvx"` for the explicit NVX/OpenVMM one-shot workload preview (Linux x86_64 KVM-only; see [docs/nvx-security-design.md](./nvx-security-design.md#runtime-registration-opt-in-preview)). gVisor translates to `"runsc"` and injects `extra_hosts` for its DNS workaround. For sbx, Cloud Hypervisor, and NVX, infrastructure stays in Compose while the primary agent runs in a microVM.)*
 - `filesystem.allowWrite[]` → *(config-only; no CLI equivalent; narrows existing writable host binds to the listed guest-visible absolute paths, see §4.1)*
 - `filesystem.privateHostSocketDirs[]` → `--private-host-socket-dir` *(repeatable; each entry is an existing absolute trusted host socket directory that must not overlap any final agent mount, including read-only binds and aliases. Supported only by local Linux Docker/runc without Docker-in-Docker or host-path translation; other topologies fail closed. Protects the AWF agent boundary, not other same-UID host processes. See [docs/mount-policy.md](./mount-policy.md).)*
-- `cloudHypervisor.previewEnabled` → `--cloud-hypervisor-preview` *(requires `container.containerRuntime: "cloud-hypervisor"` or at least one `enclaves[].runtime: "cloud-hypervisor"` entry, plus a GitHub-hosted Ubuntu x86_64 KVM runner to execute a workload)*
+- `cloudHypervisor.previewEnabled` → `--cloud-hypervisor-preview` *(requires `container.containerRuntime: "cloud-hypervisor"` or at least one `enclaves[].runtime: "cloud-hypervisor"` entry; uses the GitHub-hosted runner profile, or the self-hosted profile automatically on self-hosted runners)*
+- `cloudHypervisor.selfHosted` → `--cloud-hypervisor-self-hosted` *(optional; the profile is auto-selected on self-hosted runners, and this field makes a self-hosted runner mandatory. Requires a self-hosted Ubuntu 24.04 x86_64 KVM Actions runner, primary Cloud Hypervisor, `previewEnabled`, and attested artifacts; no enclaves or Docker fallback)*
 - `cloudHypervisor.mountPolicy` → `--cloud-hypervisor-mount-policy` *(`workspace-only` by default; use `workspace-and-tool-cache` only when the workload needs the runner tool cache)*
 - `cloudHypervisor.cloudHypervisorBinary` → `--cloud-hypervisor-binary`
 - `cloudHypervisor.kernelPath` → `--cloud-hypervisor-kernel`
@@ -2804,9 +2811,12 @@ fallback order:
 
 1. Coding tier from `shared/model-information/sources/coding-tiers.json`
    (looked up by normalized lookup ID): `standard`, `premium`, `unclassified`,
-   `lightweight`, `none`; or `premium`, `standard`, `unclassified`,
-   `lightweight`, `none` when the objective mode is `robust` (configured
-   explicitly or chosen by classification under `mode: auto`).
+   `lightweight`, `none` for `balanced` and unclassified `auto`; `lightweight`,
+   `standard`, `unclassified`, `premium`, `none` when the objective mode is
+   `economy` (configured explicitly or chosen by classification under
+   `mode: auto`); or `premium`, `standard`, `unclassified`, `lightweight`,
+   `none` when the objective mode is `robust` (configured explicitly or chosen
+   by classification under `mode: auto`).
 2. Within a tier: buckets come from each model's recorded vendor in
    `shared/model-information/sources/coding-tiers.json`: OpenAI and Anthropic
    first in a shared bucket, then Google (Gemini), then all other vendors
@@ -2852,7 +2862,8 @@ apiProxy:
 | `supportedEfforts` | non-empty array of unique reasoning efforts (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | Unordered allowlist of reasoning effort values the engine driver accepts. Keeps only reasoning choices whose effort is in this list across both router ranking and fallback, while still admitting naturally effort-free models unless `allowNoEffort` is `false`. Omit to keep all provider-supported efforts. |
 | `allowNoEffort` | boolean (default `true`) | Whether naturally effort-free models remain eligible in the candidate pool. Set to `false` when the engine driver cannot omit reasoning effort. |
 | `topK` | integer from 1 to 32 | Reports up to K distinct eligible models in the private result. The pilot requests `3`. Omit for no list. |
-| `adaptiveSummaryFile` | non-empty string | Host path to gh-aw's evidence summary. Enables adaptive selection (§13a.2); must not be in an agent-visible path. |
+| `adaptiveSummaryFile` | non-empty string | Host path to gh-aw's evidence summary. Enables adaptive selection (§13a.2); must not be in an agent-visible path. Requires `task`. |
+| `subagentsFile` | non-empty string | Host path to a private JSON file mapping routed sub-agent role names (1 to 16 entries, excluding reserved `main`) to `{ provider, conversation }` where `provider` is explicitly `copilot`, `openai`, or `anthropic` and `conversation` matches the router conversation contract. Must not be in an agent-visible path. May be configured alongside `task` or on its own without `task`. |
 | `objective.goal` | `cost` | Optimization goal used by the router; `cost-speed` is unsupported and MUST NOT be aliased to `cost` |
 | `objective.mode` | `economy`, `balanced`, `robust`, `auto` | Fixed routing profile, or `auto` classification |
 | `task.conversationFile` | non-empty string | Host path to the task conversation whose description the router classifies |
@@ -2874,11 +2885,28 @@ least one non-blank `user` message and at most 1 MiB. Its user messages form the
 task **description**, which the router classifies once per run. The resulting
 **classification** (task type, scope, complexity, and, for `mode: auto`, the
 routing profile) selects the one model and effort the agent is seeded with for
-the whole run. The router is not invoked again per request or per sub-agent.
+the whole run.
 
-The routing object is closed: `objective` and `task` are required; `provider`,
-`candidateModels`, `endpoints`, `supportedEfforts`, `allowNoEffort`, `topK` and
-`adaptiveSummaryFile` are optional.
+When `subagentsFile` is configured (either alongside `task` or on its own for a
+pinned main agent), AWF stages a private copy in the same routing input
+directory (up to 1 MiB total, 1 to 16 role entries, role names matching
+`^[A-Za-z0-9_.:/-]{1,128}$` and excluding reserved `main`). Each staged role
+must declare its own explicit `provider` (`copilot`, `openai`, or `anthropic`)
+with no implicit inheritance from `apiProxy.routing.provider`. During API-proxy
+startup, AWF starts the same `router` service, classifies each staged sub-agent
+prompt once in parallel (under bounded concurrency and startup timeout) using
+the role's bound provider catalogue, caches `{ provider, conversation,
+classification }` in proxy memory, and signals readiness (`subagents-ready.json`)
+before the agent container launches. Sub-agent classification failures or
+timeouts degrade non-fatally to a `null` classification while keeping the staged
+conversation in memory; when `task` is configured, main-agent routing retains
+its existing strict startup and completion gates unchanged.
+
+The routing object is closed: at least one of `task` (paired with `objective`)
+or `subagentsFile` is required. Main-agent fields (`provider`, `candidateModels`,
+`endpoints`, `supportedEfforts`, `allowNoEffort`, `topK`, and
+`adaptiveSummaryFile`) require `task`; `provider` defaults to `copilot` when
+`task` is present.
 Unknown properties are rejected.
 Omitting `provider` preserves Copilot routing. OpenAI and Anthropic routing
 require the matching provider to be configured for the agent and currently
@@ -3012,12 +3040,12 @@ for the exact input and output pairs.
 
 ### 13a.1 Model-routing audit records
 
-When task-level routing is active, the proxy MUST attempt to persist `model-routing.jsonl`
+When task-level or sub-agent routing is active, the proxy MUST attempt to persist `model-routing.jsonl`
 in `apiProxy.logging.tokenLogDir` (`AWF_TOKEN_LOG_DIR`, default
 `/var/log/api-proxy`) independently of diagnostic logging. Records MUST include
 `_schema: "model-routing/v<AWF_VERSION>"`, `timestamp` as specified in §13.4,
 `event: "model_routing"`, and `stage` equal to `classification`, `selection`,
-`failure`, or `request`.
+`subagent_classification`, `subagent_selection`, `failure`, or `request`.
 
 Every selection record MUST include:
 
@@ -3048,6 +3076,12 @@ Every selection record MUST include:
 `ranked_choices` records the original router order, not the bounded options.
 Inspect `selected_model` and `selected_effort`
 for the guarded primary pick.
+
+Protected `subagent_selection` records are written only by `POST /select-model`
+when a `selected` response matches a host-staged role in `subagentsFile` on its
+bound provider, carrying `role`, `provider`, `wire_model`, `effort` (or `null`),
+and `selection_source` (`router` or `tier_fallback`). Unstaged or
+provider-mismatched roles MUST NOT write `subagent_selection` records.
 
 Every request record MUST retain the advisory comparison (`routed`,
 `deviations`, `unavailable`, `selected_model`, `selected_effort`, `selected_provider`,

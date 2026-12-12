@@ -10,6 +10,8 @@ const {
   MAX_SELECT_MODEL_BODY_BYTES,
   SELECT_MODEL_BODY_READ_TIMEOUT_MS,
   SELECT_MODEL_DISCOVERY_WAIT_MS,
+  SELECT_MODEL_ROUTER_MAX_CONCURRENCY,
+  SELECT_MODEL_ROUTER_TIMEOUT_MS,
   SelectModelValidationError,
   selectModelForManagement,
   validateSelectModelRequest,
@@ -26,9 +28,10 @@ class ManagementRequestError extends Error {
 }
 
 function writeJson(res, statusCode, payload, extraHeaders = {}) {
-  if (res.destroyed || res.writableEnded || res.headersSent) return;
+  if (res.destroyed || res.writableEnded || res.headersSent || res.socket?.destroyed) return false;
   res.writeHead(statusCode, { 'Content-Type': 'application/json', ...extraHeaders });
   res.end(JSON.stringify(payload));
+  return true;
 }
 
 function readBoundedJsonBody(req, maxBytes, timeoutMs) {
@@ -145,13 +148,35 @@ function createSelectModelHandler({
   selectModelDiscoveryWaitMs = SELECT_MODEL_DISCOVERY_WAIT_MS,
   selectModelBodyReadTimeoutMs = SELECT_MODEL_BODY_READ_TIMEOUT_MS,
   selectModelMaxBodyBytes = MAX_SELECT_MODEL_BODY_BYTES,
+  routerClient = null,
+  selectModelRouterTimeoutMs = SELECT_MODEL_ROUTER_TIMEOUT_MS,
+  getSubagentClassification = null,
+  recordSubagentSelection = null,
   codingTiers,
   eligibilityStore,
 }) {
+  let inFlightRouterLookups = 0;
+  const tryAcquireRouterSlot = () => {
+    if (inFlightRouterLookups >= SELECT_MODEL_ROUTER_MAX_CONCURRENCY) return null;
+    inFlightRouterLookups += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      inFlightRouterLookups -= 1;
+    };
+  };
+  const routerTimeoutMs = typeof selectModelRouterTimeoutMs === 'number' &&
+    Number.isFinite(selectModelRouterTimeoutMs) && selectModelRouterTimeoutMs > 0
+    ? selectModelRouterTimeoutMs
+    : SELECT_MODEL_ROUTER_TIMEOUT_MS;
+
   return async function handleSelectModel(req, res) {
     const controller = new AbortController();
     const onClose = () => controller.abort();
+    if (res.destroyed || res.writableEnded || res.socket?.destroyed) controller.abort();
     res.once('close', onClose);
+    let pendingSubagentSelection = null;
     try {
       const rawBody = await readBoundedJsonBody(req, selectModelMaxBodyBytes, selectModelBodyReadTimeoutMs);
       const request = validateSelectModelRequest(rawBody);
@@ -165,10 +190,25 @@ function createSelectModelHandler({
         waitForPricingCatalogue,
         modelPolicy,
         discoveryWaitMs: selectModelDiscoveryWaitMs,
+        routerClient,
+        tryAcquireRouterSlot,
+        routerTimeoutMs,
+        getSubagentClassification,
+        recordSubagentSelection: typeof recordSubagentSelection === 'function'
+          ? (record) => { pendingSubagentSelection = record; }
+          : null,
+        signal: controller.signal,
         ...(codingTiers !== undefined ? { codingTiers } : {}),
         ...(eligibilityStore !== undefined ? { eligibilityStore } : {}),
       });
-      writeJson(res, 200, result);
+      if (controller.signal.aborted || !result) return;
+      if (writeJson(res, 200, result) && pendingSubagentSelection) {
+        try {
+          recordSubagentSelection(pendingSubagentSelection);
+        } catch {
+          // Observability must not change the selection result.
+        }
+      }
     } catch (error) {
       if (error instanceof ManagementRequestError || error instanceof SelectModelValidationError) {
         const shouldClose = error.statusCode === 413 || error.statusCode === 408;

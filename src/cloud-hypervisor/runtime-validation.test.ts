@@ -2,7 +2,9 @@ import type { WrapperConfig } from '../types';
 import { normalizeEnclavesConfig } from '../parsers/enclave-parser';
 import { validateEnclavesConfig } from '../enclave/preflight';
 import * as hostEligibility from './host-eligibility';
+import { makeCloudHypervisorPreviewConfig } from './test-fixtures.test-utils';
 import {
+  applyDetectedSelfHostedCloudHypervisorProfile,
   assertCloudHypervisorPreSecurityCompatibility,
   assertCloudHypervisorRuntimeCompatibility,
   assertCloudHypervisorSelection,
@@ -24,30 +26,14 @@ function config(overrides: Partial<WrapperConfig> = {}): WrapperConfig {
     enableDind: false,
     enableHostAccess: false,
     tty: false,
-    cloudHypervisor: {
-      previewEnabled: true,
-      mountPolicy: 'workspace-only',
-      cloudHypervisorBinary: '/opt/cloud-hypervisor',
-      kernelPath: '/opt/kernel',
-      rootfsPath: '/opt/rootfs',
-      supervisorPath: '/opt/supervisor',
-      artifactManifestPath: '/opt/manifest.json',
-      artifactManifestBundlePath: '/opt/manifest.sigstore.jsonl',
-      artifactReleaseTag: 'v0.23.1',
-      vcpuCount: 2,
-      memoryMib: 512,
-      apiTimeoutMs: 5000,
-    },
+    cloudHypervisor: makeCloudHypervisorPreviewConfig({ artifactReleaseTag: 'v0.23.1' }),
     ...overrides,
   } as WrapperConfig;
 }
 
 function acceptanceConfig(artifactReleaseTag: string): WrapperConfig {
   return config({
-    cloudHypervisor: {
-      ...config().cloudHypervisor!,
-      artifactReleaseTag,
-    },
+    cloudHypervisor: makeCloudHypervisorPreviewConfig({ artifactReleaseTag }),
     enclaves: normalizeEnclavesConfig([{
       script: {},
       runtime: 'cloud-hypervisor',
@@ -208,6 +194,51 @@ describe('Cloud Hypervisor runtime validation', () => {
     });
     expect(() => assertCloudHypervisorRuntimeCompatibility(config()))
       .toThrow(/supported only inside GitHub Actions runs/);
+  });
+
+  it('uses the self-hosted gate for the explicit primary profile', () => {
+    const selfHostedEligibility = jest.spyOn(hostEligibility, 'assertSelfHostedRunnerEligibility')
+      .mockImplementation(() => undefined);
+    const environment = jest.replaceProperty(process, 'env', { ...process.env });
+    try {
+      delete process.env.DOCKER_CONTEXT;
+      expect(() => assertCloudHypervisorRuntimeCompatibility(config({
+        awfDockerHost: 'unix:///run/docker.sock',
+        cloudHypervisor: { ...config().cloudHypervisor!, selfHosted: true },
+      }))).not.toThrow();
+      expect(selfHostedEligibility).toHaveBeenCalledTimes(1);
+      expect(eligibilitySpy).not.toHaveBeenCalled();
+    } finally {
+      environment.restore();
+      selfHostedEligibility.mockRestore();
+    }
+  });
+
+  it('does not open the self-hosted profile to enclaves or unattested artifacts', () => {
+    const enclave = acceptanceConfig('v0.23.1');
+    expect(() => assertCloudHypervisorRuntimeCompatibility({
+      ...enclave,
+      cloudHypervisor: { ...enclave.cloudHypervisor!, selfHosted: true },
+    })).toThrow(/without enclaves/);
+    expect(() => assertCloudHypervisorRuntimeCompatibility(config({
+      cloudHypervisor: { ...config().cloudHypervisor!, selfHosted: true, developmentAllowUnattestedArtifacts: true },
+    }))).toThrow(/requires attested release artifacts/);
+  });
+
+  it('selects the self-hosted profile automatically only for a primary agent on a self-hosted runner', () => {
+    const selfHosted = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'self-hosted' };
+    const primary = config();
+    expect(applyDetectedSelfHostedCloudHypervisorProfile(primary, selfHosted)).toBe(true);
+    expect(primary.cloudHypervisor?.selfHosted).toBe(true);
+    for (const [candidate, env] of [
+      [config(), { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' }],
+      [config(), { RUNNER_ENVIRONMENT: 'self-hosted' }],
+      [acceptanceConfig('v0.23.1'), selfHosted],
+      [config({ containerRuntime: undefined }), selfHosted],
+    ] as const) {
+      expect(applyDetectedSelfHostedCloudHypervisorProfile(candidate, env)).toBe(false);
+      expect(candidate.cloudHypervisor?.selfHosted).toBeUndefined();
+    }
   });
 
   it('validates artifact configuration before runner eligibility', () => {

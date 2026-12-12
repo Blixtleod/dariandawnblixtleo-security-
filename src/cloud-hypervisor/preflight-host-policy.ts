@@ -1,5 +1,9 @@
 import { constants, promises as fs } from 'fs';
 import execa from 'execa';
+import { getLocalDockerEnv } from '../docker-host';
+import {
+  SelfHostedRequirementError, assertHostCharacterDevice, assertRootfulDockerSecurityOptions, selfHostedHostChecks,
+} from '../microvm/self-hosted-runner';
 import { CloudHypervisorUnsupportedHostError } from './errors';
 import {
   HostPreflightReporter, hostPreflightReason, markHostPreflightError,
@@ -15,7 +19,7 @@ const CLOUD_HYPERVISOR_HOST_TOOLS: (keyof CloudHypervisorNonDockerHostToolPaths)
 ];
 
 export const defaultHostPolicyDependencies: Pick<CloudHypervisorPreflightDependencies,
-  'assertToolAvailable' | 'assertHostPolicy' | 'assertDockerInfrastructure' | 'resolveKvmGid'
+  'assertToolAvailable' | 'assertHostPolicy' | 'assertHostCharacterDevice' | 'assertDockerInfrastructure' | 'resolveKvmGid'
 > = {
   assertToolAvailable: (tool) => resolveTrustedHostTool(tool, process.env),
   assertHostPolicy: async (report = new HostPreflightReporter('bounded-runtime')) => {
@@ -48,8 +52,7 @@ export const defaultHostPolicyDependencies: Pick<CloudHypervisorPreflightDepende
       // fallback would need separate per-controller mount points
       // (`memory`, `cpu,cpuacct`, `pids`) that this launcher does not
       // manage, so it is rejected explicitly rather than silently
-      // constructing a broken cgroup. GitHub-hosted Ubuntu runners (the
-      // only supported host) always run cgroup v2.
+      // constructing a broken cgroup.
       throw markHostPreflightError(new CloudHypervisorUnsupportedHostError(
         'Cloud Hypervisor requires the cgroup v2 unified hierarchy ' +
         '(/sys/fs/cgroup/cgroup.controllers); cgroup v1-only hosts are not supported: ' +
@@ -58,10 +61,13 @@ export const defaultHostPolicyDependencies: Pick<CloudHypervisorPreflightDepende
       ), hostPreflightReason(error));
     }
   },
-  assertDockerInfrastructure: async (dockerBinaryPath, report = new HostPreflightReporter('bounded-runtime')) => {
-    for (const args of [['info'], ['compose', 'version']] as const) {
+  assertHostCharacterDevice: (device) => markSelfHostedRequirement(assertHostCharacterDevice(device)),
+  assertDockerInfrastructure: async (dockerBinaryPath, report = new HostPreflightReporter('bounded-runtime'), selfHosted) => {
+    const infoArgs = selfHosted ? ['info', '--format', '{{json .SecurityOptions}}'] : ['info'];
+    for (const args of [infoArgs, ['compose', 'version']]) {
       await report.check(args[0] === 'info' ? 'docker-info' : 'docker-compose', async () => {
         const result = await execa(dockerBinaryPath, [...args], {
+          ...(selfHosted ? { env: getLocalDockerEnv() } : {}),
           reject: false,
           timeout: 10_000,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -71,6 +77,10 @@ export const defaultHostPolicyDependencies: Pick<CloudHypervisorPreflightDepende
             `${dockerBinaryPath} ${args.join(' ')} failed with code ${result.exitCode}: ${result.stderr.trim()}`,
           ), 'command-failed');
         }
+        if (selfHosted && args[0] === 'info') {
+          await markSelfHostedRequirement(Promise.resolve().then(() =>
+            assertRootfulDockerSecurityOptions(result.stdout, 'Cloud Hypervisor')));
+        }
       });
     }
   },
@@ -79,6 +89,32 @@ export const defaultHostPolicyDependencies: Pick<CloudHypervisorPreflightDepende
     return stat.gid;
   },
 };
+
+async function markSelfHostedRequirement(check: Promise<void>): Promise<void> {
+  try {
+    await check;
+  } catch (error) {
+    throw error instanceof SelfHostedRequirementError ? markHostPreflightError(error, 'requirement-not-met') : error;
+  }
+}
+
+async function checkSelfHostedHostPolicy(
+  report: HostPreflightReporter,
+  dependencies: CloudHypervisorPreflightDependencies,
+): Promise<void> {
+  for (const check of selfHostedHostChecks(dependencies, 'Cloud Hypervisor')) {
+    await report.check(check.id, () => markSelfHostedRequirement(check.run()));
+    if (check.id === 'ubuntu-distribution') {
+      // The Cloud Hypervisor launcher confines the VMM with Landlock; NVX does not.
+      await report.check('landlock', async () => {
+        const lsms = (await dependencies.readFile('/sys/kernel/security/lsm')).trim().split(',');
+        if (!lsms.includes('landlock')) {
+          throw markHostPreflightError(new Error('Self-hosted Cloud Hypervisor requires enabled Landlock'), 'requirement-not-met');
+        }
+      });
+    }
+  }
+}
 
 export async function resolvePreflightHostTools(
   report: HostPreflightReporter,
@@ -101,6 +137,7 @@ export async function resolvePreflightHostTools(
 export async function checkPreflightHostPolicy(
   report: HostPreflightReporter,
   dependencies: CloudHypervisorPreflightDependencies,
+  selfHosted = false,
 ): Promise<{ dockerBinaryPath: string; kvmGid: number; cgroupVersion: 2 }> {
   await report.check('platform', () => {
     if (dependencies.platform !== 'linux') {
@@ -112,7 +149,7 @@ export async function checkPreflightHostPolicy(
   await report.check('architecture', () => {
     if (dependencies.arch !== 'x64') {
       throw markHostPreflightError(new CloudHypervisorUnsupportedHostError(
-        `Cloud Hypervisor is supported only on x86_64 GitHub-hosted runners; found Node architecture ${dependencies.arch}`,
+        `Cloud Hypervisor requires x86_64 runners; found Node architecture ${dependencies.arch}`,
       ), 'requirement-not-met');
     }
   });
@@ -137,6 +174,7 @@ export async function checkPreflightHostPolicy(
         error,
       );
   }
+  if (selfHosted) await checkSelfHostedHostPolicy(report.fork('self-hosted-host'), dependencies);
   let dockerBinaryPath: string;
   try {
     dockerBinaryPath = await report.check('tool-docker', () => dependencies.assertToolAvailable('docker'));
@@ -146,6 +184,6 @@ export async function checkPreflightHostPolicy(
       `${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  await report.check('docker-infrastructure', () => dependencies.assertDockerInfrastructure(dockerBinaryPath, report));
+  await report.check('docker-infrastructure', () => dependencies.assertDockerInfrastructure(dockerBinaryPath, report, selfHosted));
   return { dockerBinaryPath, kvmGid, cgroupVersion };
 }

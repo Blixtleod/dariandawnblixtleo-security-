@@ -33,8 +33,8 @@ existing stdout logging is unchanged.
 AWF claims the **P (parser/normalizer) conformance class** for its emitted
 `firewall.http_access`, `firewall.token_usage`, `firewall.model_routing`,
 `firewall.upstream_error`, `firewall.steering`, `firewall.event`,
-`firewall.routing_learning`, `model_routing.outcome`, and `model.inventory` source observations under the
-[Unified Agent Session specification v2.18.0](https://github.github.com/gh-aw/specs/unified-agent-session-specification/).
+`firewall.adaptive_routing`, `model_routing.outcome`, and `model.inventory` source observations under the
+[Unified Agent Session specification v2.20.2](https://github.github.com/gh-aw/specs/unified-agent-session-specification/).
 Records use compact JSONL with source component, execution phase (from
 `GH_AW_AWF_EXECUTION_COMPONENT`, or `agent` by default), relative source
 path, and a zero-based **normalized event index**, not a raw line number.
@@ -463,6 +463,8 @@ When `--proxy-logs-dir` is specified (e.g., in GitHub Actions for artifact uploa
 ├── cli-proxy-logs/      # CLI proxy logs in subdirectory
 └── router-logs/         # Model router logs in subdirectory (model routing only)
 ```
+
+- `api-proxy-logs/agent-runtime/host-outcome.json`: Host-owned termination outcome record written by AWF before teardown for agent-isolated runtimes and log destinations (Docker/gVisor, Cloud Hypervisor, and NVX under AWF-masked firewall directories or non-agent-exposed log paths; omitted on `sbx` and agent-writable `--proxy-logs-dir` destinations). AWF clears `AWF_AGENT_RUNTIME_INVOCATION_ID` in `GITHUB_ENV` at startup, clears any prior outcome file after acquiring the exclusive log-directory lock, and writes a fresh JSON record (`schemaVersion`, `invocationId`, `outcome` of `exited`, `timed_out`, or `cancelled`, `exitCode`, optional `agentTimeoutMinutes`, and `recordedAt`) using component-by-component no-symlink traversal and read-only (`0444`) file publication inside the owner-writable `agent-runtime/` directory, exporting `AWF_AGENT_RUNTIME_INVOCATION_ID` in `GITHUB_ENV` on success. Only genuine expiry of AWF's configured agent timeout records `timed_out`; external `SIGTERM`/`SIGINT` cancellation records `cancelled`, and backends without authoritative timeout tracking never infer `timed_out` from exit code `124`.
 
 **Note:** Squid logs write directly to `<proxy-logs-dir>` (not a `squid-logs/` subdirectory) for historical compatibility with GitHub Actions workflows that glob `<proxy-logs-dir>/access.log`. The api-proxy, cli-proxy and router logs use subdirectories to avoid filename collisions.
 
